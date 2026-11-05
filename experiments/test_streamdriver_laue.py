@@ -502,10 +502,10 @@ def _same_metric(A, B, tol=1e-6):
     return np.allclose(La, Lb, atol=tol) and np.allclose(Ca, Cb, atol=tol)
 
 
-def _is_lattice_basis_of(B, M, n=1):
-    """B = M @ T with T integral and |det T| = n."""
+def _is_lattice_basis_of(B, M):
+    """B = M @ T with T integral and |det T| = 1."""
     T = np.linalg.solve(M, B)
-    return np.allclose(T, np.round(T), atol=1e-6) and round(abs(np.linalg.det(np.round(T)))) == n
+    return np.allclose(T, np.round(T), atol=1e-6) and round(abs(np.linalg.det(np.round(T)))) == 1
 
 
 SHEARS = [np.array(t, float) for t in (
@@ -532,12 +532,6 @@ def test_rebase_like_recovers_the_reference_setting_from_a_general_integer_basis
             assert _same_metric(B, ref), (_metric(B)[0], _metric(ref)[0])
             assert np.linalg.det(B) * np.linalg.det(ref) > 0, "handedness of the reference"
             assert _is_lattice_basis_of(B, M), "must stay a basis of the frame's own lattice"
-    # a C-centered conventional reference vs a primitive frame basis: |det T| = 2
-    conv = cell_to_Ar(60.0, 34.0, 41.0, 90, 105.0, 90)
-    P = conv @ np.array([[0.5, 0.5, 0], [-0.5, 0.5, 0], [0, 0, 1]])  # primitive of the C lattice
-    M = _rot(rng) @ P
-    B = sd._rebase_like(M, conv)
-    assert B is not None and _same_metric(B, conv) and _is_lattice_basis_of(B, M, n=2)
     # A reduced monoclinic basis can require a coefficient larger than two to recover the
     # reference setting (here c is replaced by c + 3a).
     ref_large = cell_to_Ar(10.0, 30.0, 100.0, 90.0, 110.0, 90.0)

@@ -237,93 +237,6 @@ def test_setting_incompatible_blind_candidates_do_not_stop_the_cascade():
     assert drv.stats()["n_cascade_by_arm"] == {"known_perframe": 1}
 
 
-def test_primitive_blind_candidate_rescues_a_centered_reference():
-    """A primitive candidate for a centered reference must pass the live rescue gate and reach the
-    integration grid in the conventional reference setting, both in the cascade and watchdog."""
-    ref = cell_to_Ar(60.0, 34.0, 41.0, 90.0, 105.0, 90.0)
-    primitive = ref @ np.array([[0.5, 0.5, 0], [-0.5, 0.5, 0], [0, 0, 1]])
-    assert not same_lattice(primitive, ref), "the volume-sensitive gate must reject the primitive basis"
-    rng = np.random.default_rng(SEED + 31)
-
-    def run(retry_cascade, adaptive_relock):
-        drv = StreamDriver(ref, PANELS, CLEN, WAVE, (NPX, NPX), dtype=np.uint16, B=8, dmin=DMIN,
-                           use_gpu=False, retry_cascade=retry_cascade, adaptive_relock=adaptive_relock,
-                           laue="2/m_uab", stream_symmetry=dict(lattice_type="monoclinic", centering="C",
-                                                                unique_axis="b"))
-        drv._blind_index = lambda q, k: [(primitive.copy(), 0.9)]
-        q = frame_on(primitive, rng)
-        seen = {}
-        predict = drv.grid.predict
-
-        def capture(M, *args, **kwargs):
-            seen["M"] = np.asarray(M, float).copy()
-            return predict(M, *args, **kwargs)
-
-        drv.grid.predict = capture
-        _load(drv, [q])
-        rebase = sd._rebase_like
-        rebase_calls = []
-
-        def count_rebase(*args, **kwargs):
-            rebase_calls.append(1)
-            return rebase(*args, **kwargs)
-
-        sd._rebase_like = count_rebase
-        try:
-            drv.flush()
-        finally:
-            sd._rebase_like = rebase
-        assert "M" in seen, "the primitive candidate should rescue the missed frame"
-        assert np.allclose(seen["M"].T @ seen["M"], ref.T @ ref, rtol=0.03, atol=1e-6)
-        assert drv.n_indexed == 1
-        assert len(rebase_calls) == 1, "the accepted rebased matrix must be reused for integration"
-        return drv
-
-    cascade = run(True, False)
-    assert cascade.stats()["n_cascade_rescued"] == 1
-    watchdog = run(False, True)
-    assert watchdog.stats()["n_watchdog_rescued"] == 1
-
-
-def test_centered_rescue_checks_translations_and_active_reference_convention():
-    """Volume alone cannot distinguish the named centered lattice from an equal-metric alias.
-    Blind locks and relocks are primitive references even when the stream header names a centering."""
-    ref = cell_to_Ar(60.0, 34.0, 41.0, 90.0, 105.0, 90.0)
-    drv = StreamDriver(ref, PANELS, CLEN, WAVE, (NPX, NPX), dtype=np.uint16, B=8, dmin=DMIN,
-                       use_gpu=False, retry_cascade=True, laue="2/m_uab",
-                       stream_symmetry=dict(lattice_type="monoclinic", centering="C", unique_axis="b"))
-    assert drv.grid.reference_centering == "C"
-    drv._fits = lambda q, M: True
-    alias = ref @ np.diag([0.5, 1, 1])
-    assert drv._rescue_matrix(np.zeros((1, 3)), alias, ref, drv.grid) == (None, False)
-
-    primitive_ref = ref @ np.array([[0.5, 0.5, 0], [-0.5, 0.5, 0], [0, 0, 1]])
-    # A blind candidate carries its frame's orientation, which the stored reference does not.
-    rotation, _ = np.linalg.qr(np.random.default_rng(0).normal(size=(3, 3)))
-    rotation = rotation * np.sign(np.linalg.det(rotation))
-    assert drv._rescue_matrix(np.zeros((1, 3)), rotation @ alias, ref, drv.grid) == (None, False)
-    rescued, reference_setting = drv._rescue_matrix(np.zeros((1, 3)), rotation @ primitive_ref, ref, drv.grid)
-    assert reference_setting and same_lattice(rescued, ref)
-
-    drv._blind = True
-    drv._lock(primitive_ref, standardize=True)
-    assert drv.grid.reference_centering == "P"
-    smaller = primitive_ref @ np.diag([0.5, 1, 1])
-    assert drv._rescue_matrix(np.zeros((1, 3)), smaller, primitive_ref, drv.grid) == (None, False)
-
-    ref = cell_to_Ar(20.0, 30.0, 20.0, 90.0, 90.0, 90.0)
-    sym = dict(lattice_type="orthorhombic", centering="C", unique_axis="*")
-    drv = StreamDriver(ref, PANELS, CLEN, WAVE, (NPX, NPX), dtype=np.uint16, B=8, dmin=DMIN,
-                       use_gpu=False, retry_cascade=True, stream_symmetry=sym)
-    drv._fits = lambda q, M: True
-    primitive = ref @ np.array([[0.5, 0.5, 0], [-0.5, 0.5, 0], [0, 0, 1]], float)
-    unfiltered = sd._rebase_like(primitive, ref)
-    assert unfiltered is not None and not sd._has_centering_translations(primitive, unfiltered, "C")
-    rescued, reference_setting = drv._rescue_matrix(np.zeros((1, 3)), primitive, ref, drv.grid)
-    assert reference_setting and rescued is not None and same_lattice(rescued, ref)
-    assert sd._has_centering_translations(primitive, rescued, "C")
-
-
 def test_rebased_candidate_must_still_pass_the_fit_gate():
     """The componentwise fit gate is basis-dependent, so check the reference-setting result too."""
     ref = cell_to_Ar(10.0, 30.0, 100.0, 90.0, 110.0, 90.0)
@@ -334,18 +247,18 @@ def test_rebased_candidate_must_still_pass_the_fit_gate():
     assert drv._rescue_matrix(np.zeros((1, 3)), candidate, ref, drv.grid) == (None, False)
 
 
-def test_smaller_candidate_is_refused_unless_the_header_names_a_centering():
-    """Without a centering in the stream header, a candidate of 1/2, 1/3 or 1/4 the reference volume
-    is a superlattice, not a primitive basis of a centered cell. Its peaks cannot tell the
+def test_smaller_candidate_is_refused():
+    """A candidate of 1/2, 1/3 or 1/4 the reference volume is a superlattice. Its peaks cannot tell the
     metric-equal index-n sublattices apart (the index-2 alias case), so neither the cascade nor the
-    watchdog may rebase it into the reference and integrate it."""
+    watchdog may rebase it into the reference and integrate it, whatever the header says."""
     ref = cell_to_Ar(50.0, 30.0, 32.0, 90.0, 100.0, 90.0)
     rng = np.random.default_rng(SEED + 32)
     for T in (np.diag([0.5, 1, 1]), np.diag([1, 0.5, 1]), np.diag([1 / 3, 1, 1]),
               np.array([[0.5, 0.5, 0], [-0.5, 0.5, 0], [0, 0, 1]])):
         small = ref @ T
-        assert sd._rebase_like(small, ref) is not None, "fixture: an integer basis to the reference exists"
-        for sym in (None, dict(lattice_type="monoclinic", centering="P", unique_axis="b")):
+        assert sd._rebase_like(small, ref) is None
+        for sym in (None, dict(lattice_type="monoclinic", centering="P", unique_axis="b"),
+                    dict(lattice_type="monoclinic", centering="C", unique_axis="b")):
             for retry_cascade, adaptive_relock in ((True, False), (False, True)):
                 drv = StreamDriver(ref, PANELS, CLEN, WAVE, (NPX, NPX), dtype=np.uint16, B=8, dmin=DMIN,
                                    use_gpu=False, retry_cascade=retry_cascade,
@@ -577,10 +490,8 @@ def test_default_off_touches_nothing():
 TESTS = (test_fixture_is_a_real_gate_failure, test_flag_off_frame_is_missed,
          test_flag_on_frame_indexed_exactly_once, test_arms_are_complementary,
          test_setting_incompatible_blind_candidates_do_not_stop_the_cascade,
-         test_primitive_blind_candidate_rescues_a_centered_reference,
-         test_centered_rescue_checks_translations_and_active_reference_convention,
          test_rebased_candidate_must_still_pass_the_fit_gate,
-         test_smaller_candidate_is_refused_unless_the_header_names_a_centering,
+         test_smaller_candidate_is_refused,
          test_wrong_lattice_candidate_is_refused, test_unrescued_frame_still_reaches_the_miss_buffer,
          test_watchdog_reuses_the_cascade_blind_solve,
          test_one_blind_solve_even_when_the_fanout_raises,

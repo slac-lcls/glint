@@ -656,16 +656,15 @@ def _relabel_like(M, ref):
     return out
 
 
-def _rebase_like(M, ref, ltol=0.03, ctol=0.03, centering=None):
+def _rebase_like(M, ref, ltol=0.03, ctol=0.03):
     """Put a BLIND basis in the reference's setting by an integer change of basis (glint#188).
 
     A blind candidate comes through primitivize(buerger_reduce(...)), so it can differ from the
     reference by a general integer change of basis, not a permutation of its columns: `_relabel_like`
     cannot repair it. The frame and the reference are in different orientations, so the basis is
     found from the METRIC: integer combinations T whose columns M @ T have the reference's lengths
-    (within `ltol`, relative) and angles (cosines within `ctol`), with |det T|
-    equal to the reference/frame volume ratio, rounded (1 for a primitive reference; 2 for a C-, A-,
-    B- or I-centered conventional one). The sign of T is chosen so M @ T has the handedness of `ref`;
+    (within `ltol`, relative) and angles (cosines within `ctol`), with |det T| = 1, so a candidate of
+    another volume is refused. The sign of T is chosen so M @ T has the handedness of `ref`;
     -T is still a basis of the lattice. Among several T, the one with the smallest metric residual
     wins; ties are the lattice's own symmetries (its holohedry), which no geometry can split -- the
     same indexing ambiguity the known-cell path has.
@@ -674,8 +673,6 @@ def _rebase_like(M, ref, ltol=0.03, ctol=0.03, centering=None):
     Cholesky factor of `M.T @ M`; vectors outside the length window are never materialized, and the
     search keeps only the current basis in memory. Matching signed permutations are checked first,
     which avoids enumerating large ellipsoids for elongated cells already in an equivalent setting.
-    When `centering` is supplied, metric matches are filtered before ranking so the selected basis
-    contains the reference's named conventional-cell translations.
 
     Returns M @ T, or None when no such T exists: the candidate is then not the reference's lattice at
     this tolerance, and the caller refuses the frame instead of integrating it in a guessed setting."""
@@ -684,22 +681,19 @@ def _rebase_like(M, ref, ltol=0.03, ctol=0.03, centering=None):
     dM, dR = np.linalg.det(M), np.linalg.det(ref)
     if abs(dM) < 1e-9 or abs(dR) < 1e-9:
         return None
-    ratio = abs(dR) / abs(dM)
-    n = int(round(ratio))
-    if n < 1 or abs(ratio - n) > 0.1 * n:
+    if abs(abs(dR) / abs(dM) - 1) > 0.1:
         return None
+    n = 1
     Lr = np.linalg.norm(ref, axis=0)
     Cr = (ref.T @ ref) / np.outer(Lr, Lr)
-    if n == 1:
-        for order in permutations(range(3)):
-            for signs in product((-1, 1), repeat=3):
-                B = M[:, order] * signs
-                LB = np.linalg.norm(B, axis=0)
-                CB = (B.T @ B) / np.outer(LB, LB)
-                if (np.all(np.abs(LB - Lr) <= 1e-10 * Lr)
-                        and np.all(np.abs(CB - Cr) <= 1e-10)
-                        and (centering is None or _has_centering_translations(M, B, centering))):
-                    return B if np.linalg.det(B) * dR > 0 else -B
+    for order in permutations(range(3)):
+        for signs in product((-1, 1), repeat=3):
+            B = M[:, order] * signs
+            LB = np.linalg.norm(B, axis=0)
+            CB = (B.T @ B) / np.outer(LB, LB)
+            if (np.all(np.abs(LB - Lr) <= 1e-10 * Lr)
+                    and np.all(np.abs(CB - Cr) <= 1e-10)):
+                return B if np.linalg.det(B) * dR > 0 else -B
     try:
         U = np.linalg.cholesky(M.T @ M).T
     except np.linalg.LinAlgError:
@@ -807,8 +801,6 @@ def _rebase_like(M, ref, ltol=0.03, ctol=0.03, centering=None):
                 if int(round(abs(np.linalg.det(T)))) != n:
                     continue
                 BM = M @ T
-                if centering is not None and not _has_centering_translations(M, BM, centering):
-                    continue
                 Lbest = np.linalg.norm(BM, axis=0)
                 err = (np.abs(Lbest - Lr) / Lr).sum() + np.abs((BM.T @ BM) / np.outer(Lbest, Lbest) - Cr).sum()
                 if err < best_err:
@@ -816,31 +808,6 @@ def _rebase_like(M, ref, ltol=0.03, ctol=0.03, centering=None):
     if best is None:
         return None
     return best if np.linalg.det(best) * dR > 0 else -best
-
-
-def _has_centering_translations(M, ref, centering):
-    """Whether the candidate basis contains the named conventional-cell translations of `ref`,
-    which must share M's orientation (a basis rebased from M, not a stored reference)."""
-    translations = {
-        "A": ((0, 0.5, 0.5),),
-        "B": ((0.5, 0, 0.5),),
-        "C": ((0.5, 0.5, 0),),
-        "I": ((0.5, 0.5, 0.5),),
-        "F": ((0.5, 0.5, 0), (0.5, 0, 0.5), (0, 0.5, 0.5)),
-        "R": ((2 / 3, 1 / 3, 1 / 3), (1 / 3, 2 / 3, 2 / 3)),
-        "H": ((2 / 3, 1 / 3, 1 / 3), (1 / 3, 2 / 3, 2 / 3)),
-    }
-    centering = str(centering or "P").strip().upper()
-    if centering not in translations:
-        return centering == "P"
-    try:
-        for translation in translations[centering]:
-            coords = np.linalg.solve(M, ref @ np.asarray(translation, float))
-            if not np.allclose(coords, np.rint(coords), rtol=0, atol=1e-6):
-                return False
-    except np.linalg.LinAlgError:
-        return False
-    return True
 
 
 def _conventional_tetragonal(M):
@@ -1741,7 +1708,6 @@ class StreamDriver:
         self.grid = HKLGrid(self.Mc, self.dmin, gpu=self.gpu,   # built once, reused every frame
                             panels=self.panels, clen_m=self.clen_m, wavelength_A=self.wavelength_A,
                             )
-        self.grid.reference_centering = (self.stream_symmetry.get("centering") or "P") if source == "given" else "P"
         self.n_theoretical = theoretical_unique(self.Mc, self.dmin, self.ops)
         self._blind = False
         self._register_cell(0, self.Mc, source)
@@ -2775,7 +2741,7 @@ class StreamDriver:
         return ((self.grid, self.acc) if k == 0
                 else (self.extra[k - 1]["grid"], self.extra[k - 1]["acc"]))
 
-    def _cascade_accept(self, q, M, Mk, lattice_matrix=None, fit_checked=False):
+    def _cascade_accept(self, q, M, Mk):
         """Is candidate `M` an acceptable registration of frame `q` under ACTIVE cell `Mk`?
 
         Three bars, and all three are needed:
@@ -2785,8 +2751,7 @@ class StreamDriver:
             some other lattice would be integrated into cell k's merge as if it were cell k, which is
             corruption rather than a miss. (This is the same rule _watchdog's individual rescue
             applies to its blind candidates, and it mirrors the strict research gate's own
-            same_lattice term.) `lattice_matrix` is an equivalent reference-setting basis when a
-            centered conventional cell was recovered from a primitive blind basis.
+            same_lattice term.)
           * `_fits` -- THE live accept gate, identical to the one the frame just failed. A retry that
             accepted on a looser bar than the batch pass would not be recovering frames, it would be
             lowering the gate.
@@ -2796,45 +2761,20 @@ class StreamDriver:
         M = np.asarray(M, float)
         if abs(np.linalg.det(M)) < 1.0:
             return False
-        return (same_lattice(M if lattice_matrix is None else lattice_matrix, Mk)
-                and (fit_checked or self._fits(q, M)))
-
-    def _centering_index(self, centering=None):
-        """Lattice points per conventional cell, from the stream header's centering: 2 for A, B, C or
-        I, 4 for F, 3 for R or H on hexagonal (triple-cell) axes, else 1 -- including when no
-        centering is given, so an unknown centering never admits a smaller primitive candidate."""
-        cen = str(centering or self.stream_symmetry.get("centering") or "P").strip().upper()
-        if cen in ("A", "B", "C", "I"):
-            return 2
-        if cen == "F":
-            return 4
-        lattice = str(self.stream_symmetry.get("lattice_type") or "").strip().lower()
-        if cen in ("R", "H") and lattice == "hexagonal":
-            return 3
-        return 1
+        return same_lattice(M, Mk) and self._fits(q, M)
 
     def _rescue_matrix(self, q, M, Mk, grid):
-        """Return a blind rescue candidate and whether it is reference-set, or None if it cannot match."""
+        """A blind candidate as a registration of active cell Mk: (matrix, reference_setting), or
+        (None, False) when it is not one. Same gates as `_cascade_accept`, and where the reference
+        supplies the setting the candidate must also rebase into it and still pass `_fits` there,
+        because the componentwise fit gate depends on the basis."""
         M = np.asarray(M, float)
-        if abs(np.linalg.det(M)) < 1.0 or not self._fits(q, M):
+        if not self._cascade_accept(q, M, Mk):
             return None, False
         ref = getattr(grid, "Mc_ref", None)
-        if ref is None:
-            return (M, False) if same_lattice(M, Mk) else (None, False)
-        same = same_lattice(M, Mk)
-        # A smaller primitive candidate is accepted only for a reference whose header NAMES its
-        # centering, and only at that centering's index. Inferred from the volume ratio alone, a P
-        # reference would take a 1/2, 1/3 or 1/4-volume superlattice, whose peaks cannot tell the
-        # metric-equal index-n sublattices apart: the index-2 alias case.
-        ratio = abs(np.linalg.det(ref)) / abs(np.linalg.det(M))
-        centering = getattr(grid, "reference_centering", None)
-        n = self._centering_index(centering)
-        centered = n > 1 and abs(ratio - n) <= 0.1 * n
-        if not same and not centered:
-            return None, False
-        if self._setting_imposed() and same:
+        if ref is None or self._setting_imposed():
             return M, False
-        rebased = _rebase_like(M, ref, centering=centering if centered else None)
+        rebased = _rebase_like(M, ref)
         if rebased is None:
             self.n_setting_refused = getattr(self, "n_setting_refused", 0) + 1
             return None, False
@@ -2891,8 +2831,7 @@ class StreamDriver:
                 for k, Mk in enumerate(cells):
                     grid, _ = self._cell_sink(k)
                     checked, reference_setting = self._rescue_matrix(q, c, Mk, grid)
-                    if checked is not None and self._cascade_accept(q, c, Mk, lattice_matrix=checked,
-                                                                   fit_checked=True):
+                    if checked is not None:
                         hit["k"] = k
                         hit["M"] = checked
                         hit["reference_setting"] = reference_setting
@@ -3150,10 +3089,9 @@ class StreamDriver:
             if self._lock_min_z is not None and lock_z < self._lock_min_z:
                 return
         k_new = len(self.extra) + 1
-        grid = HKLGrid(Mn, self.dmin, gpu=self.gpu, panels=self.panels,
-                       clen_m=self.clen_m, wavelength_A=self.wavelength_A)
-        grid.reference_centering = "P"
-        self.extra.append(dict(Mc=Mn, grid=grid,
+        self.extra.append(dict(Mc=Mn, grid=HKLGrid(Mn, self.dmin, gpu=self.gpu, panels=self.panels,
+                                                   clen_m=self.clen_m, wavelength_A=self.wavelength_A,
+                                                   ),
                                nth=theoretical_unique(Mn, self.dmin, self.ops),
                                acc=MergeAccumulator(self.snr_bins, self.ops), lock_z=lock_z,
                                name=self._cell_name(Mn, k_new)))

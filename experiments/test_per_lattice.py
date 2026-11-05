@@ -253,6 +253,25 @@ def test_swapped_rescue_rechecks_claims_after_rebasing():
     assert drv.n_indexed == 0
 
 
+def test_swap_refuses_an_ambiguous_setting():
+    """The stronger second lattice is not kept when its setting is only the frame's noise to choose."""
+    ref = cell_to_Ar(50.0, 30.0, 32.0, 90.0, 90.5, 90.0)
+    candidate = cell_to_Ar(50.0, 30.0, 32.0, 90.0, 90.0, 90.0)
+    hkl = np.column_stack((np.arange(20), 2 * np.arange(20), -np.arange(20))).astype(float)
+    residual = hkl @ np.linalg.inv(candidate)
+    first = np.arange(1, 16, 3, dtype=float).reshape(5, 1) * np.array([[1.0, 2.0, -1.0]]) @ np.linalg.inv(ref)
+    drv, _ = _driver(ref, per_lattice=True, events=True, min_inliers=10, min_inlier_frac=0.15,
+                     laue="2/m_uab")
+    drv._q[0] = np.concatenate((first, residual))
+    drv._rej[0] = (ref, 0, 5)
+    drv._pl_n = 1
+    verdict = dict(accepted=True, M2=candidate, misorientation=40.0)
+    drv._second_lattice = lambda q, M: (verdict, residual)
+    assert drv._per_lattice_rescue([0]) == [0]
+    assert drv.n_setting_ambiguous == 1 and drv.n_indexed == 0
+    assert drv.stats()["n_per_lattice_rescued"] == 0
+
+
 def test_double_hit_of_two_weak_crystals_is_not_rescued():
     fx = _find(lambda f: f.misorientation >= 15 and max(f.n1, f.m2) < 10 and min(f.n1, f.m2) >= 6,
                SEED + 21, n1=7, n2=8, noise=40)
@@ -489,6 +508,7 @@ TESTS = [test_signature_defaults_and_validation,
          test_mosaic_clone_is_not_a_second_lattice,
          test_stronger_second_lattice_is_the_one_kept,
          test_swapped_rescue_rechecks_claims_after_rebasing,
+         test_swap_refuses_an_ambiguous_setting,
          test_double_hit_of_two_weak_crystals_is_not_rescued,
          test_accepted_frame_qc_reads_the_per_lattice_fraction,
          test_qc_never_credits_the_weaker_lattice,

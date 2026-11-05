@@ -611,6 +611,57 @@ def test_blind_candidates_are_rebased_into_the_reference_setting():
     assert ok and np.allclose(got.T @ got, ref.T @ ref), (np.linalg.norm(got, axis=0), np.linalg.norm(ref, axis=0))
 
 
+def test_rebase_refuses_a_setting_only_the_frames_noise_can_choose():
+    """Near-symmetric cells (glint#188 review): when two inequivalent settings fit a frame about
+    equally, the smallest residual is a coin flip that relabels the reflections, so the candidate is
+    refused. A clear winner, and an exact symmetry of the reference's own metric, are not refused."""
+    rng = np.random.default_rng(1881)
+    near_90 = cell_to_Ar(50.0, 30.0, 32.0, 90, 90.5, 90)
+    # beta = 90 is midway between the reference's 90.5 and its other setting's 89.5
+    midway, why = cell_to_Ar(50.0, 30.0, 32.0, 90, 90.0, 90), {}
+    assert sd._rebase_like(midway, near_90, why=why) is None and why["reason"] == "ambiguous"
+    assert sd._rebase_like(midway, near_90, ambiguous_ratio=1.0) is not None, "the rule is what refuses it"
+    # the same for two nearly equal axes
+    axes = cell_to_Ar(50.0, 30.0, 50.5, 90, 100.0, 90)
+    assert sd._rebase_like(cell_to_Ar(50.25, 30.0, 50.25, 90, 100.0, 90), axes) is None
+    # another volume or lattice is not "ambiguous": no reason is given
+    why = {}
+    assert sd._rebase_like(cell_to_Ar(53.0, 30.0, 32.0, 90, 100.0, 90),
+                           cell_to_Ar(50.0, 30.0, 32.0, 90, 100.0, 90), why=why) is None and not why
+    # a clear winner is kept, in the reference's setting
+    B = sd._rebase_like(_rot(rng) @ cell_to_Ar(50.0, 30.0, 32.0, 90, 90.45, 90) @ SHEARS[0], near_90)
+    assert B is not None and _metric(B)[1][0, 2] < 0, "cos(beta) keeps the reference's sign"
+    # an exact symmetry of the reference is the indexing ambiguity, not a refusal: a = c
+    equal_axes = cell_to_Ar(50.0, 30.0, 50.0, 90, 100.0, 90)
+    assert sd._rebase_like(cell_to_Ar(50.1, 30.0, 49.9, 90, 100.0, 90), equal_axes) is not None
+    cubic = cell_to_Ar(40.0, 40.0, 40.0, 90, 90, 90)
+    assert sd._rebase_like(cell_to_Ar(40.1, 39.9, 40.0, 90, 90, 90), cubic) is not None
+
+    # on noisy frames the rule removes wrong settings that the bare smallest residual lets through
+    S = SHEARS[0]
+    ops = [np.diag(d).astype(float) for d in ([1, 1, 1], [-1, 1, -1], [1, -1, 1], [-1, -1, -1])]
+
+    def wrong(ratio):
+        r = np.random.default_rng(1882)
+        n = 0
+        for _ in range(100):
+            E = np.eye(3) + r.normal(0, 0.005, (3, 3))
+            M = _rot(r) @ ((E + E.T) / 2) @ near_90 @ S
+            B = sd._rebase_like(M, near_90, ambiguous_ratio=ratio)
+            if B is not None and not any(np.allclose(np.rint(S @ np.linalg.solve(M, B)), o) for o in ops):
+                n += 1
+        return n
+    assert wrong(1.0) >= 5 and wrong(sd.AMBIGUOUS_RATIO) <= 1, (wrong(1.0), wrong(sd.AMBIGUOUS_RATIO))
+
+    # the driver refuses the frame and counts it apart from "no basis"
+    d = _driver(near_90, laue="2/m_uab")
+    n0 = d.n_indexed
+    ok, got = _spy_integrate(d, _rot(rng) @ midway)
+    assert ok is False and got is None and d.n_indexed == n0
+    assert d.n_setting_ambiguous == 1 and d.n_setting_refused == 0
+    assert d.stats().get("n_setting_ambiguous") == 1 and "n_setting_refused" not in d.stats()
+
+
 if __name__ == "__main__":
     tests = (test_orthorhombic_set_merges_differently_under_mmm_and_the_default,
              test_default_path_is_bit_identical_to_a_direct_4mmm_accumulator,
@@ -626,7 +677,8 @@ if __name__ == "__main__":
              test_frames_are_canonicalized_in_the_reference_setting,
              test_identity_classes_relabel_the_frame_into_the_reference_order,
              test_rebase_like_recovers_the_reference_setting_from_a_general_integer_basis,
-             test_blind_candidates_are_rebased_into_the_reference_setting)
+             test_blind_candidates_are_rebased_into_the_reference_setting,
+             test_rebase_refuses_a_setting_only_the_frames_noise_can_choose)
     ok = 0
     for t in tests:
         try:

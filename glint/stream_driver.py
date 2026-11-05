@@ -656,7 +656,19 @@ def _relabel_like(M, ref):
     return out
 
 
-def _rebase_like(M, ref, ltol=0.03, ctol=0.03):
+AMBIGUOUS_RATIO = 2.0     # _rebase_like: runner-up residual below this multiple of the winner's = no choice
+
+
+def _preserves_metric(P, Lr, Cr, tol=1e-3):
+    """Whether the integer basis change P leaves the metric (lengths Lr, cosines Cr) unchanged within
+    `tol`: a symmetry of the lattice itself rather than a near-coincidence of its axes or angles."""
+    G = np.outer(Lr, Lr) * Cr
+    Gp = P.T @ G @ P
+    Lp = np.sqrt(np.diag(Gp))
+    return np.all(np.abs(Lp - Lr) <= tol * Lr) and np.all(np.abs(Gp / np.outer(Lp, Lp) - Cr) <= tol)
+
+
+def _rebase_like(M, ref, ltol=0.03, ctol=0.03, ambiguous_ratio=AMBIGUOUS_RATIO, why=None):
     """Put a BLIND basis in the reference's setting by an integer change of basis (glint#188).
 
     A blind candidate comes through primitivize(buerger_reduce(...)), so it can differ from the
@@ -666,16 +678,22 @@ def _rebase_like(M, ref, ltol=0.03, ctol=0.03):
     (within `ltol`, relative) and angles (cosines within `ctol`), with |det T| = 1, so a candidate of
     another volume is refused. The sign of T is chosen so M @ T has the handedness of `ref`;
     -T is still a basis of the lattice. Among several T, the one with the smallest metric residual
-    wins; ties are the lattice's own symmetries (its holohedry), which no geometry can split -- the
-    same indexing ambiguity the known-cell path has.
+    wins; exact ties are the lattice's own symmetries (its holohedry), which no geometry can split --
+    the same indexing ambiguity the known-cell path has.
+
+    A near-symmetric cell is different (beta close to 90, or two nearly equal axes): the other setting
+    is a distinct labelling of the reflections that only this frame's noise tells apart. When a basis
+    that is NOT a symmetry of the reference's metric fits within `ambiguous_ratio` times the winner's
+    residual, the frame's metric cannot choose between them, so the candidate is refused, not
+    integrated in a coin-flip setting; `why["reason"]` is then "ambiguous" (pass a dict to read it).
 
     Integer vectors are enumerated depth-first inside each requested length ellipsoid using the
     Cholesky factor of `M.T @ M`; vectors outside the length window are never materialized, and the
     search keeps only the current basis in memory. Matching signed permutations are checked first,
     which avoids enumerating large ellipsoids for elongated cells already in an equivalent setting.
 
-    Returns M @ T, or None when no such T exists: the candidate is then not the reference's lattice at
-    this tolerance, and the caller refuses the frame instead of integrating it in a guessed setting."""
+    Returns M @ T, or None when no such T exists, or the choice is ambiguous: the caller then refuses
+    the frame instead of integrating it in a guessed setting."""
     M = np.asarray(M, float)
     ref = np.asarray(ref, float)
     dM, dR = np.linalg.det(M), np.linalg.det(ref)
@@ -766,7 +784,7 @@ def _rebase_like(M, ref, ltol=0.03, ctol=0.03):
 
     axis_order = sorted(range(3), key=lambda j: Lr[j])
     target_vectors = [None, None, None]
-    best, best_err = None, np.inf
+    matches = []
     for va in vectors(Lr[axis_order[0]]):
         target_vectors[axis_order[0]] = va
         A = M @ np.asarray(va, float)
@@ -803,10 +821,17 @@ def _rebase_like(M, ref, ltol=0.03, ctol=0.03):
                 BM = M @ T
                 Lbest = np.linalg.norm(BM, axis=0)
                 err = (np.abs(Lbest - Lr) / Lr).sum() + np.abs((BM.T @ BM) / np.outer(Lbest, Lbest) - Cr).sum()
-                if err < best_err:
-                    best, best_err = BM, err
-    if best is None:
+                matches.append((err, T))
+    if not matches:
         return None
+    best_err, best_T = min(matches, key=lambda match: match[0])
+    for err, T in matches:
+        if err < ambiguous_ratio * best_err and not _preserves_metric(
+                np.rint(np.linalg.solve(best_T, T)), Lr, Cr):
+            if why is not None:
+                why["reason"] = "ambiguous"
+            return None
+    best = M @ best_T
     return best if np.linalg.det(best) * dR > 0 else -best
 
 
@@ -1515,6 +1540,7 @@ class StreamDriver:
         # immediately instead of only ever detecting a genuinely different cell (see _watchdog).
         self.n_watchdog_rescued = 0
         self.n_setting_refused = 0                # failed blind-candidate/reference-setting checks (glint#188)
+        self.n_setting_ambiguous = 0              # refused: two inequivalent settings fit equally well
         # A dead fan-out (dead GPU worker, poisoned queue) must degrade to the miss path, not
         # take flush() down with it -- glint#147. _fanout_guarded counts every invocation that
         # raised; the consecutive-failure streak is what tells a persistent failure from a
@@ -2315,11 +2341,10 @@ class StreamDriver:
             rec = self._pl_record(i, q, v, resid, kept=None, M1=M)
             grid, acc = self._cell_sink(k)
             if rec["dominant"] != "first":                  # the residual held the stronger crystal: keep THAT one,
-                M2 = _rebase_like(np.asarray(v["M2"], float), grid.Mc_ref) if not self._setting_imposed() \
+                M2 = self._rebase(np.asarray(v["M2"], float), grid.Mc_ref) if not self._setting_imposed() \
                     else np.asarray(v["M2"], float)
                 if M2 is None:                              # not in the reference's setting by any integer basis
-                    self.n_setting_refused = getattr(self, "n_setting_refused", 0) + 1     # change (glint#188)
-                    still.append(i)
+                    still.append(i)                         # change, or two settings fit equally (glint#188)
                     continue
                 v = dict(v, M2=M2)
                 rec = self._pl_record(i, q, v, resid, kept=None, M1=M)
@@ -2363,9 +2388,8 @@ class StreamDriver:
         neither be rebased nor treated as shortest-first known-cell output."""
         ref = getattr(grid, "Mc_ref", None)
         if not known_cell and not reference_setting and ref is not None and not self._setting_imposed():
-            Mr = _rebase_like(M, ref)
+            Mr = self._rebase(M, ref)
             if Mr is None:
-                self.n_setting_refused = getattr(self, "n_setting_refused", 0) + 1
                 return False
             M = Mr
         if not retro:
@@ -2763,6 +2787,18 @@ class StreamDriver:
             return False
         return same_lattice(M, Mk) and self._fits(q, M)
 
+    def _rebase(self, M, ref):
+        """`_rebase_like`, counting a refusal: `n_setting_ambiguous` when two inequivalent settings fit
+        equally well, `n_setting_refused` when none fits. Both count candidate checks, not frames."""
+        why = {}
+        out = _rebase_like(M, ref, why=why)
+        if out is None:
+            if why.get("reason") == "ambiguous":
+                self.n_setting_ambiguous = getattr(self, "n_setting_ambiguous", 0) + 1
+            else:
+                self.n_setting_refused = getattr(self, "n_setting_refused", 0) + 1
+        return out
+
     def _rescue_matrix(self, q, M, Mk, grid):
         """A blind candidate as a registration of active cell Mk: (matrix, reference_setting), or
         (None, False) when it is not one. Same gates as `_cascade_accept`, and where the reference
@@ -2774,9 +2810,8 @@ class StreamDriver:
         ref = getattr(grid, "Mc_ref", None)
         if ref is None or self._setting_imposed():
             return M, False
-        rebased = _rebase_like(M, ref)
+        rebased = self._rebase(M, ref)
         if rebased is None:
-            self.n_setting_refused = getattr(self, "n_setting_refused", 0) + 1
             return None, False
         return ((rebased, True) if same_lattice(rebased, Mk) and self._fits(q, rebased)
                 else (None, False))
@@ -3304,6 +3339,8 @@ class StreamDriver:
             s["low_conf_frac"] = self.n_low_confidence / max(self.n_integrated, 1)
         if getattr(self, "n_setting_refused", 0):                  # failed candidate/reference-setting checks
             s["n_setting_refused"] = self.n_setting_refused        # not unique frames; absent when 0
+        if getattr(self, "n_setting_ambiguous", 0):                # two inequivalent settings fit equally well
+            s["n_setting_ambiguous"] = self.n_setting_ambiguous    # not unique frames; absent when 0
         if self._writer is not None:                               # offline-merge handoff
             s["stream_out"] = self.stream_out
             s["stream_chunks"] = self._writer.n_chunks

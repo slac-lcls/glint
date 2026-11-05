@@ -237,6 +237,23 @@ def test_setting_incompatible_blind_candidates_do_not_stop_the_cascade():
     assert drv.stats()["n_cascade_by_arm"] == {"known_perframe": 1}
 
 
+def test_ambiguous_blind_candidate_leaves_the_known_cell_arm_free():
+    """An ambiguous setting is no match: the frame goes on to the known-cell arm, and is counted."""
+    ref = cell_to_Ar(50.0, 30.0, 32.0, 90, 90.5, 90)
+    midway = cell_to_Ar(50.0, 30.0, 32.0, 90, 90.0, 90)
+    assert same_lattice(midway, ref) and sd._rebase_like(midway, ref) is None
+    drv = StreamDriver(ref, PANELS, CLEN, WAVE, (NPX, NPX), dtype=np.uint16, B=8, dmin=DMIN,
+                       use_gpu=False, retry_cascade=True, laue="2/m_uab")
+    drv._fits = lambda q, M: same_lattice(M, ref)
+    order = np.argsort(np.linalg.norm(ref, axis=0), kind="stable")
+    drv._blind_index = lambda q, k: [(midway.copy(), 1.0)]
+    drv._known_perframe = lambda q, Mc: ref[:, order].copy()
+    _load(drv, [frame_on(ref, np.random.default_rng(SEED + 33))])
+    drv.flush()
+    st = drv.stats()
+    assert st["n_cascade_by_arm"] == {"known_perframe": 1} and st["n_setting_ambiguous"] == 1, st
+
+
 def test_rebased_candidate_must_still_pass_the_fit_gate():
     """The componentwise fit gate is basis-dependent, so check the reference-setting result too."""
     ref = cell_to_Ar(10.0, 30.0, 100.0, 90.0, 110.0, 90.0)
@@ -490,6 +507,7 @@ def test_default_off_touches_nothing():
 TESTS = (test_fixture_is_a_real_gate_failure, test_flag_off_frame_is_missed,
          test_flag_on_frame_indexed_exactly_once, test_arms_are_complementary,
          test_setting_incompatible_blind_candidates_do_not_stop_the_cascade,
+         test_ambiguous_blind_candidate_leaves_the_known_cell_arm_free,
          test_rebased_candidate_must_still_pass_the_fit_gate,
          test_smaller_candidate_is_refused,
          test_wrong_lattice_candidate_is_refused, test_unrescued_frame_still_reaches_the_miss_buffer,

@@ -11,6 +11,7 @@ index-2 supercell of it, lead ~1.2, on the same frames); they are not evidence t
 real data. That needs a real-data run with a shuffled-frame null.
 """
 import contextlib
+import unittest
 
 import numpy as np
 
@@ -147,7 +148,7 @@ def test_dropped_votes_still_count_in_the_pool():
 
 
 # ---------------------------------------------------------------------------- wiring in hybrid_index
-class Skip(Exception):
+class Skip(unittest.SkipTest):
     pass
 
 

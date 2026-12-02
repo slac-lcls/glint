@@ -81,6 +81,8 @@ known-cell path. The lock takes about six frames on cxidb-17 (median over 400 ar
 | `lock_frac` | `0.02` | pool-keyed acceptance: the leader must hold this fraction of the pool once the pool exceeds `lock_pool_switch` | #122 | — |
 | `lock_lead` | `1.5` | ...and lead the runner-up by this ratio | #122 | — |
 | `lock_pool_switch` | `72` | pool size from which the fraction and lead rules apply. On cxidb-17 the gate changes no lock in 400 arrival orders; on unrefined mfxx49820 geometry the bare gap rule locked a wrong lattice in 194 of 400 orders and the gate leaves 2 | #122 | — |
+| `recurrence_alpha` | `None` | a second lock rule for runs where few frames carry the lattice: each voting warm-up frame is also blind-indexed with its peaks scrambled in azimuth, and a cell locks when its top-1 recurrence beats its own lattice's chance rate on those scrambled frames (`glint.recurrence`; binomial, Bonferroni over cells and looks). Consulted only while the vote has not locked; costs one extra blind search per warm-up frame; sequential warm-up only. Offline replay, alpha 1e-3, 21 orders: mfx100848724 r51 true cell 21/21 at median 319 frames, where the vote never locks; r0016 21/21 at median 17; scrambled streams 0/21 (job 48291564) | this branch | — |
+| `recurrence_seed` | `0` | seed of the azimuth scrambles behind `recurrence_alpha` | this branch | — |
 | `warm_topk` | `32` | warm-up triage: rank the start-up frames by peak count and spend blind indexing on the top `warm_topk` | #56 | — |
 | `warm_floor` | `1` | peak-count floor of that triage (16 refused real MFX data) | #56 | — |
 | `fanout` | `None` | callable that blind-indexes many frames at once (`glint.warmup_batch.mpi_fanout`); the serial default is bit-identical. Four ranks cut the warm-up 3.1× on 32 frames (job 37198405) | #56 | — |
@@ -200,7 +202,7 @@ reached at those budgets (it is a rare-miss feature under the default tiers). De
 
 `stats()` returns the merge figures of merit at an I/σ floor (`completeness`, `cc_half`, `cc_star`, `rsplit`,
 `unique`, `theoretical_unique`, `laue`) and the counters, among them `locked`, `pushed`, `indexed`, `integrated`,
-`locked_after`, `consensus_support`, `consensus_members`, `gate_refused`; when the floor is configured, `null_floor` and
+`locked_after`, `consensus_support`, `consensus_members`, `gate_refused`; when `recurrence_alpha` is set, `lock_rule` (`vote` or `recurrence`) and `recurrence`; when the floor is configured, `null_floor` and
 `n_null_floor_refused` (registration attempts, so one frame may count more than once); the rescues (`n_warmup_rescued`, `n_watchdog_rescued`, `n_rescued`, `n_cascade_retried`,
 `n_cascade_rescued`, `n_cascade_by_arm`, `n_per_lattice_*`); the cells (`n_cells`, `cells`, `extra_cells`,
 `n_relock`, `lock_z`); the diagnostics (`geom_correction`, `n_low_confidence`, `double_hit_rate`, the null rates);

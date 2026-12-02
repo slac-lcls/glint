@@ -1,0 +1,109 @@
+"""CPU test that StreamDriver's opt-in recurrence lock is WIRED: on a stream where the true cell is the top
+blind candidate on 1 frame in 60 -- below the vote's lock_frac of 2 %, so the vote can never lock -- the
+driver locks the true cell when recurrence_alpha is set, and stays blind when it is not.
+
+The blind indexer is stubbed (as in test_lock_gate_wiring.py), keyed on the q array it is handed: a pushed
+real frame returns its scheduled cell, anything else (the scrambled copy) a fresh random cell.
+
+Run: `python experiments/test_recurrence_lock_wiring.py` or `pytest`.
+"""
+import contextlib
+import sys
+import types
+
+import numpy as np
+
+from glint.multishot import same_lattice
+from glint.stream_driver import StreamDriver
+
+N = 32
+PANELS = [dict(name="p0", fs=np.array([1.0, 0, 0]), ss=np.array([0, 1.0, 0]), res=1e4,
+               cx=-(N / 2.0 - 0.5), cy=-(N / 2.0 - 0.5), coffset=0.0,
+               min_fs=0, max_fs=N - 1, min_ss=0, max_ss=N - 1)]
+TRUE = np.diag([1 / 79.0, 1 / 79.0, 1 / 38.0])      # reciprocal basis, as the blind indexer returns
+
+
+def rand_recip(rng):
+    a, b, c = rng.uniform(20, 120, 3)
+    A = np.diag([a, b, c]) @ (np.eye(3) + rng.uniform(-0.15, 0.15, (3, 3)))
+    return np.linalg.inv(A).T
+
+
+class Stub:
+    def __init__(self, seed):
+        self.rng = np.random.default_rng(seed)
+        self.real = {}                                   # bytes of a pushed real q -> its top-1 cell
+
+    def __call__(self, q, k):
+        q = np.asarray(q, float)
+        cell = self.real.get(q.tobytes())
+        if cell is None:
+            cell = rand_recip(self.rng)
+        return [(cell, 1.0)]
+
+
+@contextlib.contextmanager
+def stubbed(stub):
+    mod = types.ModuleType("glint.glint_fast")
+    mod.index_blind_nbest = stub
+    prev = sys.modules.get("glint.glint_fast")
+    sys.modules["glint.glint_fast"] = mod
+    try:
+        yield
+    finally:
+        if prev is None:
+            sys.modules.pop("glint.glint_fast", None)
+        else:
+            sys.modules["glint.glint_fast"] = prev
+
+
+def run(n_frames, every=60, **kw):
+    stub = Stub(1)
+    rng = np.random.default_rng(2)
+    with stubbed(stub):
+        d = StreamDriver(None, PANELS, 0.1, 1.3, (N, N), dtype=np.uint16, B=8, dmin=3.0, use_gpu=False, **kw)
+        for i in range(n_frames):
+            q = rng.normal(0, 0.05, (20, 3))
+            stub.real[q.tobytes()] = TRUE if i % every == every - 1 else rand_recip(stub.rng)
+            d.push_q(q)
+            if not d._blind:
+                break
+    return d
+
+
+def test_vote_alone_never_locks_a_low_rate_cell():
+    d = run(900)
+    assert d._blind and d.lock_rule is None, d.stats()
+
+
+def test_recurrence_locks_the_true_cell():
+    d = run(900, recurrence_alpha=1e-3)
+    assert not d._blind, d.stats()
+    assert d.lock_rule == "recurrence", d.lock_rule
+    assert same_lattice(d.Mc, TRUE), d.Mc
+    st = d.stats()
+    assert st["lock_rule"] == "recurrence" and st["recurrence"]["decided"], st.get("recurrence")
+    assert st["consensus_support"] == st["recurrence"]["decision"]["support"] >= 3
+
+
+def test_off_by_default_and_validated():
+    d = run(5)
+    assert d._rec is None and "recurrence" not in d.stats()
+    for bad in (0.0, 1.0, -1e-3):
+        try:
+            run(1, recurrence_alpha=bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"recurrence_alpha={bad} accepted")
+
+
+if __name__ == "__main__":
+    fails = 0
+    for name, f in list(globals().items()):
+        if name.startswith("test_"):
+            try:
+                f(); print("ok  ", name)
+            except AssertionError as e:
+                fails += 1; print("FAIL", name, e)
+    print("ALL PASS" if not fails else f"FAILURES: {fails}")
+    sys.exit(1 if fails else 0)

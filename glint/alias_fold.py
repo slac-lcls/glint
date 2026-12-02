@@ -45,6 +45,11 @@ from .lattice import reduced_params
 from .running_consensus import consensus_accept, consensus_failed_tests
 
 
+def _edges(M):
+    """Reduced edges, as consensus_cell's detail carries them (refusal_reason prints these)."""
+    return [float(x) for x in reduced_params(M)[0]]
+
+
 def _strict_gate(gate):
     """The caller's gate with adopt forced off: here only the verdict is read, never a swapped cell."""
     return AliasGate(max_index=gate.max_index, margin=gate.margin, hkl_tol=gate.hkl_tol, adopt=False,
@@ -76,7 +81,9 @@ def fold_alias_relatives(pool, pool_fid, frames, gate, min_support=3, min_frac=0
                None = all.
 
     Returns (Mc or None, support, info). `info["pairs"]` records every relative examined and why it was
-    or was not dropped; `info["failed"]` is the acceptance rule's verdict after the fold."""
+    or was not dropped; `info["failed"]` is the acceptance rule's verdict after the fold, `info["accepted"]`
+    the fold's decision, and support/runner/cell/runner_cell/n_valid describe the post-fold vote. A fold
+    that drops nothing never accepts."""
     valid, fid = [], []
     for c, f in zip(pool, pool_fid):
         if c is not None:
@@ -147,6 +154,16 @@ def fold_alias_relatives(pool, pool_fid, frames, gate, min_support=3, min_frac=0
     runner = groups[alive[1]][1] if len(alive) > 1 else 0
     n = len(valid)
     info["failed"] = consensus_failed_tests(win, runner, n, min_support, min_frac, min_lead, min_gap)
-    info.update(support=int(win), runner=int(runner), leader_group=alive[0])
+    info.update(support=int(win), runner=int(runner), leader_group=alive[0], n_valid=n,
+                cell=_edges(rep(groups[alive[0]])),
+                runner_cell=_edges(rep(groups[alive[1]])) if len(alive) > 1 else None)
     ok = consensus_accept(win, runner, n, min_support, min_frac, min_lead, min_gap)
+    if ok and not info["dropped"]:
+        # Nothing was dropped, so the fold has no grounds to overturn the vote it was called on. The
+        # regroup above is the exact path's; a vote taken on the signature-bucketed path
+        # (CONSENSUS_FAST=1) can group differently, and the regroup alone must not turn its refusal
+        # into an accept (Copilot review of #281).
+        ok = False
+        info["failed"] = ["nothing dropped"]
+    info["accepted"] = bool(ok)
     return (rep(groups[alive[0]]) if ok else None), int(win), info

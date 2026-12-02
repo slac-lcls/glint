@@ -261,6 +261,17 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
                 pool, pool_fid, frames, alias_gate, min_frac=CONSENSUS_MIN_FRAC,
                 min_lead=CONSENSUS_MIN_LEAD)
             consensus_detail["alias_fold"] = fold_info
+            if fold_info.get("dropped"):
+                # The post-fold vote is now the decision: keep the first vote's verdict under "vote"
+                # and refresh what the report reads, so a refusal (here, or by the alias gate below)
+                # is described by the vote that was actually taken (Copilot review of #281).
+                consensus_detail["vote"] = {k: consensus_detail.get(k) for k in
+                                            ("failed", "support", "runner", "cell", "runner_cell")}
+                consensus_detail.update(
+                    failed=[] if Mf is not None else list(fold_info["failed"]),
+                    support=fold_info["support"], runner=fold_info["runner"],
+                    cell=fold_info["cell"], runner_cell=fold_info["runner_cell"])
+                support = sf
             if Mf is not None:
                 Mc, support = Mf, sf
         # TRIAGE-THEN-REFINE. Deciding on 32 frames and REPORTING a cell derived from 32 frames are
@@ -454,7 +465,12 @@ def _alias_fold_note(stats):
         return (f"  alias fold         : ran on the min_lead refusal, {len(pairs)} alias relative(s) considered, "
                 f"none dropped; the refusal stands")
     what = ", ".join(f"{drops.count(o)} {o}" for o in ("relative dropped", "leader dropped") if o in drops)
-    end = "the vote then accepted" if not stats.get("consensus_refused") else "the vote still refuses"
+    if not fold.get("accepted"):
+        end = "the vote still refuses"
+    elif stats.get("consensus_refused"):
+        end = "the vote then accepted and the alias gate refused the cell"
+    else:
+        end = "the vote then accepted"
     return (f"  alias fold         : ran on the min_lead refusal, {len(pairs)} alias relative(s) considered, "
             f"{what} by the alias gate; {end}")
 

@@ -212,6 +212,40 @@ def test_alias_fold_log_line():
     assert "none dropped" in hs._alias_fold_note(stood)
 
 
+def test_fold_that_drops_nothing_never_accepts():
+    """Copilot review of #281: the fold regroups the pool on the exact path, so a vote taken on another
+    grouping (CONSENSUS_FAST=1) could be turned into an accept by the regroup alone. A pool the exact
+    vote ACCEPTS, with no relative to drop, must come back refused from the fold."""
+    rng = np.random.default_rng(SEED + 40)
+    frames, nb = _scenario(rng, n_rel=0)
+    pool, fid = _pool(nb)
+    Mc_vote, _ = consensus_cell(pool, **LEAD)
+    assert Mc_vote is not None                          # precondition: the regroup alone would accept
+    Mc, sup, info = fold_alias_relatives(pool, fid, frames, AliasGate(), **LEAD)
+    assert Mc is None and not info["dropped"] and not info["accepted"], info
+    assert info["failed"] == ["nothing dropped"], info
+
+
+def test_report_after_fold_describes_the_post_fold_vote():
+    """Copilot review of #281: after a fold that dropped a relative, consensus_detail describes the vote
+    actually taken (support, runner, failed tests), with the first vote kept under "vote"; if the alias
+    gate then refuses the accepted cell, the report says the gate refused it, not min_lead."""
+    hs = _hs()
+    frames, nb = _scenario(np.random.default_rng(SEED + 6))
+    _, on = _run_hybrid(frames, nb, alias_gate=AliasGate(), alias_fold=True)
+    det = on["consensus_detail"]
+    assert det["failed"] == [] and det["vote"]["failed"] == ["min_lead"], det
+    assert det["support"] == det["alias_fold"]["support"] == on["support"], det
+
+    class Veto(AliasGate):
+        def confirm_frames(self, M, frames):
+            return None
+    _, vetoed = _run_hybrid(frames, nb, alias_gate=Veto(), alias_fold=True)
+    assert vetoed["consensus_detail"]["alias_fold"]["accepted"]       # the fold uses its own strict gate
+    assert vetoed["consensus_refused"] and vetoed["consensus_detail"]["failed"] == []
+    assert "alias gate refused" in hs._alias_fold_note(vetoed), hs._alias_fold_note(vetoed)
+
+
 def test_hybrid_alias_fold_needs_a_gate():
     frames, nb = _scenario(np.random.default_rng(SEED + 7))
     try:

@@ -75,6 +75,14 @@ def _panel_rects(pred, panels, shape):
     if panels is None:
         S, H, W = shape
         return np.tile(np.array([0, 0, H - 1, 0, W - 1]), (n, 1))
+    S, H, W = shape
+    for pi, p in enumerate(panels):
+        slab = p.get("slab") or 0
+        if not (0 <= slab < S
+                and 0 <= p["min_ss"] <= p["max_ss"] < H
+                and 0 <= p["min_fs"] <= p["max_fs"] < W):
+            raise ValueError(
+                f"panel {p.get('name', pi)} does not address frame shape {shape}")
     tab = np.array([[p.get("slab") or 0, p["min_ss"], p["max_ss"], p["min_fs"], p["max_fs"]]
                     for p in panels], dtype=np.int64)
     return tab[np.asarray(pred["panel"], int)]

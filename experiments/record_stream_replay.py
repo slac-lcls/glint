@@ -304,6 +304,12 @@ def strict_gate(M, q, ref):
     return ok, m, frac
 
 
+def setting_counters(drv):
+    """The blind-setting refusals (glint#188), read from the driver because stats() omits them at zero:
+    0 is a measured zero, None means this tree has no such counter. Candidate checks, not frames."""
+    return {key: getattr(drv, key, None) for key in ("n_setting_refused", "n_setting_ambiguous")}
+
+
 def strict_gate_per_lattice(M, q, ref, sl):
     """The published gate scored PER LATTICE: strict_gate on the frame's peaks minus the ones its OTHER
     lattice claims, so numerator and denominator count the same peaks. `sl` is the driver's
@@ -670,6 +676,7 @@ def main(argv=None):
                 "effort", "null_floor", "n_null_floor_refused"):
         if key in st:                                        # opt-in counters, present only when the option is on
             counters[key] = st[key]
+    counters.update(setting_counters(drv))
     # self-checks: the event log must agree with the driver's own counters
     s_wresc = sum(r["wresc"] for r in recs); s_relock = sum(r.get("relock", 0) for r in recs)
     s_rl = sum(1 for r in recs if r.get("resc") == "rescued_relock")

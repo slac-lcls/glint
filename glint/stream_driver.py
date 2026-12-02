@@ -659,9 +659,18 @@ def _relabel_like(M, ref):
 AMBIGUOUS_RATIO = 2.0     # _rebase_like: runner-up residual below this multiple of the winner's = no choice
 
 
-def _preserves_metric(P, Lr, Cr, tol=1e-3):
+SYMMETRY_TOL = 1e-9       # _preserves_metric: numerical round-off only, so a pseudo-symmetry is not exempted
+
+
+def _preserves_metric(P, Lr, Cr, tol=SYMMETRY_TOL):
     """Whether the integer basis change P leaves the metric (lengths Lr, cosines Cr) unchanged within
-    `tol`: a symmetry of the lattice itself rather than a near-coincidence of its axes or angles."""
+    `tol`: a symmetry of the lattice itself rather than a near-coincidence of its axes or angles.
+
+    `tol` is round-off, not a physical tolerance (Copilot review of #274). At 1e-3 a monoclinic cell with
+    beta = 90.02 deg passed as its own mirror image (the sign flip moves the cosine by 7e-4), so a frame
+    that only noise could put in one setting or the other was integrated, not refused. The price is
+    stated in the PR: a cell that close to a higher symmetry has most frames refused as ambiguous,
+    because geometry alone cannot choose its setting; intensities can."""
     G = np.outer(Lr, Lr) * Cr
     Gp = P.T @ G @ P
     Lp = np.sqrt(np.diag(Gp))

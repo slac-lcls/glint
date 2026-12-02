@@ -662,6 +662,24 @@ def test_rebase_refuses_a_setting_only_the_frames_noise_can_choose():
     assert d.stats().get("n_setting_ambiguous") == 1 and "n_setting_refused" not in d.stats()
 
 
+def test_pseudo_symmetry_is_not_exempted_from_the_ambiguity_refusal():
+    """Copilot review of #274: a monoclinic reference at beta = 90.02 deg is NOT its own mirror image. A
+    frame at beta = 90 fits both settings equally, so it is refused as ambiguous; with the old 1e-3
+    symmetry tolerance the sign flip passed as an exact symmetry and the frame was integrated. Exact
+    symmetries (a = c) are still exempt."""
+    ref = cell_to_Ar(50.0, 30.0, 32.0, 90, 90.02, 90)
+    why = {}
+    assert sd._rebase_like(cell_to_Ar(50.0, 30.0, 32.0, 90, 90.0, 90), ref, why=why) is None
+    assert why["reason"] == "ambiguous", why
+    Lr = np.linalg.norm(ref, axis=0)
+    Cr = (ref.T @ ref) / np.outer(Lr, Lr)
+    mirror = np.diag([1.0, 1.0, -1.0])                                 # c -> -c flips the sign of cos(beta)
+    assert not sd._preserves_metric(mirror, Lr, Cr), "a 0.02 deg pseudo-symmetry is not a symmetry"
+    assert sd._preserves_metric(np.diag([-1.0, 1.0, -1.0]), Lr, Cr), "the 2-fold about b is"
+    equal_axes = cell_to_Ar(50.0, 30.0, 50.0, 90, 100.0, 90)
+    assert sd._rebase_like(cell_to_Ar(50.1, 30.0, 49.9, 90, 100.0, 90), equal_axes) is not None
+
+
 if __name__ == "__main__":
     tests = (test_orthorhombic_set_merges_differently_under_mmm_and_the_default,
              test_default_path_is_bit_identical_to_a_direct_4mmm_accumulator,
@@ -678,7 +696,8 @@ if __name__ == "__main__":
              test_identity_classes_relabel_the_frame_into_the_reference_order,
              test_rebase_like_recovers_the_reference_setting_from_a_general_integer_basis,
              test_blind_candidates_are_rebased_into_the_reference_setting,
-             test_rebase_refuses_a_setting_only_the_frames_noise_can_choose)
+             test_rebase_refuses_a_setting_only_the_frames_noise_can_choose,
+             test_pseudo_symmetry_is_not_exempted_from_the_ambiguity_refusal)
     ok = 0
     for t in tests:
         try:

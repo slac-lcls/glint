@@ -19,7 +19,8 @@ registered for v0.1.0.
 
 ### Solution files
 - `write_solution_file` skips a frame with no usable cell. Before, one such frame lost the whole file (#263).
-- With no `--cell` given, every frame of a run is written in one axis setting (#265).
+- Without `--cell`, triclinic, primitive monoclinic and rhombohedral solution files use the run's shared axis
+  setting; base-centered codes retain their previous behavior (#265).
 
 ### psana2 bridge (`glint_xtc.py`)
 - `--geom` works on psana2, and there is a `--pf8-thr-adu` flag (#271).

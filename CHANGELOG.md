@@ -3,6 +3,49 @@
 Pull-request numbers refer to `slac-lcls/glint`. Measured figures live in `experiments/check_numbers.py --facts` and
 in the pages it guards; this file names what changed, not how much.
 
+## v0.1.1 (2026-10-21)
+
+This is the version cited in the revised manuscript of *Real-time blind indexing by cross-frame consensus*
+(arXiv:2609.07722). The tag points at commit `8143f8d`. The paper names the one result that was made at a
+different commit.
+
+To cite GLINT, use the paper and the software record, DOE CODE doi:10.11578/dc.20261006.1.
+[`CITATION.cff`](https://github.com/slac-lcls/glint/blob/main/CITATION.cff) carries both. The DOE CODE record was
+registered for v0.1.0.
+
+### Blind search
+- A basis that the anneal flattened onto a plane is scored out (#268).
+- `has_cell` also skips a basis whose axes nearly lie in a plane (#267).
+
+### Solution files
+- `write_solution_file` skips a frame with no usable cell. Before, one such frame lost the whole file (#263).
+- With no `--cell` given, every frame of a run is written in one axis setting (#265).
+
+### psana2 bridge (`glint_xtc.py`)
+- `--geom` works on psana2, and there is a `--pf8-thr-adu` flag (#271).
+- The stream carries each frame's observed peaks, and the orientation is written in CrystFEL's frame (#272).
+- `--help` exited with an error on a bare `%` in the help text of `--geom`. It is fixed and tested in CI (#257).
+
+### Peak finding and geometry
+- A non-finite q is treated as a masked pixel, so one NaN in the q-map no longer breaks peakfinder8 (#259).
+- The `--images` route applied a global `coffset` from the `.geom` file twice. It now applies it once (#255).
+- The `peakfinder_v4` docstring no longer says it agrees with psalgos `peaks_droplet`. That agreement is not
+  verified (#258).
+- The peak-finder docstrings no longer point at material outside this repository (#261).
+
+### Number guard and CI
+- `check_numbers` computes an exact McNemar p that does not overflow past 1,023 pairs (#270), and it guards the
+  revised manuscript (#262).
+- The PyTorch 1.11 job pins `numpy<2` (#269).
+
+### Documentation
+- README, `CITATION.cff` and the changelog carry the DOE CODE DOI, the authors and an ORCID (#252, #253, #254).
+- `STATUS` records which lcls2 release has lcls2#163 (#260).
+
+### Known at this tag
+- `pyproject.toml` and `CITATION.cff` at this commit still say 0.1.0.
+- The CI run on the tag fails in the PyTorch 1.11 job. The cause is the runner image, and `main` has the fix.
+
 ## v0.1.0 — 2026-10-06
 
 The state of the code behind *Real-time blind indexing by cross-frame consensus* (arXiv:2609.07722) and the first

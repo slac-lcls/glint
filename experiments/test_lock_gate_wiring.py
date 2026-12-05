@@ -114,7 +114,7 @@ def test_new_options_stay_at_the_end_of_the_signature():
               "hits_only", "rescue_pixels",                          # hit-only ring + rescue pixels, appended
               "effort", "null_floor",                                # adaptive effort, then live-gate chance floor
               "per_panel_finder",                                    # one peak finder per panel (opt-in), appended
-              "recurrence_alpha", "recurrence_seed"]                 # recurrence lock (opt-in), appended
+              "recurrence_alpha", "recurrence_seed", "recurrence_kw"]                 # recurrence lock (opt-in), appended
     assert params == expect, (params, expect)
 
 

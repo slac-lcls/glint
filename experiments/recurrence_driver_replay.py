@@ -4,8 +4,11 @@ through the real driver (push_q) with the real blind search, against the shipped
 
 Per run, per arrival order (natural + N shuffles, fixed seeds, the same orders for every arm), per arm:
     shipped      StreamDriver defaults (the vote; recurrence off)
-    recurrence   + recurrence_alpha (default 1e-3)
-    recurrence_gate  + alias_gate=AliasGate() as well (the gate checks every lock, vote or recurrence)
+    recurrence   + recurrence_alpha (default 1e-3), with RecurrenceTest's defaults (supercell check ON)
+    recurrence_nosub     recurrence with the supercell check off (sub_alpha=None): the rule P8 measured
+    recurrence_sub1      recurrence deferring on a single real frame of a finer lattice (sub_min_alive=1)
+    recurrence_gate      + alias_gate=AliasGate() as well (max_index 2; the gate checks every lock)
+    recurrence_gate3     supercell check off, + AliasGate(max_index=3): the gate as the supercell guard
 Stops at the lock or after --max-warmup frames. Records frames to the lock (locked_after), blind searches,
 wall time to the lock (cuda-synced), which rule locked (lock_rule), the locked cell against the reference
 (true / index2 / other), and the recurrence block of stats().
@@ -68,21 +71,33 @@ def load_frames(a):
 
 
 def relation(M, ref):
+    """true / superN (M is an index-N supercell of ref) / subN (ref is one of M) for N = 2..4 / other.
+    Read on real-space cells; either input may be a reciprocal basis (|det| < 1 A^3)."""
     if M is None:
         return None
-    if same_lattice(M, ref):
+    real = lambda X: np.linalg.inv(np.asarray(X, float)).T if abs(np.linalg.det(X)) < 1.0 else np.asarray(X, float)
+    Mr, Rr = real(M), real(ref)
+    if same_lattice(Mr, Rr):
         return "true"
-    for H in hnf_matrices(2):
-        if same_lattice(M, ref @ H) or same_lattice(M @ H, ref):
-            return "index2"
+    for d in (2, 3, 4):
+        for H in hnf_matrices(d):
+            for X in (H, H.T):
+                if same_lattice(Mr, Rr @ X):
+                    return f"super{d}"
+                if same_lattice(Mr @ X, Rr):
+                    return f"sub{d}"
     return "other"
 
 
 def run_order(frames, order, arm, a, ref):
     kw = {} if arm == "shipped" else {"recurrence_alpha": a.alpha, "recurrence_seed": a.seed}
-    if arm == "recurrence_gate":
+    rkw = {"recurrence_nosub": {"sub_alpha": None}, "recurrence_sub1": {"sub_min_alive": 1},
+           "recurrence_gate3": {"sub_alpha": None}}.get(arm)
+    if rkw is not None:
+        kw["recurrence_kw"] = rkw
+    if arm in ("recurrence_gate", "recurrence_gate3"):
         from glint.alias_gate import AliasGate
-        kw["alias_gate"] = AliasGate()
+        kw["alias_gate"] = AliasGate(max_index=3 if arm == "recurrence_gate3" else 2)
     d = sd.StreamDriver(None, PANELS, DIST_MM / 1000.0, WAVE_A, (N_PX, N_PX), dtype=np.uint16,
                         use_gpu=not a.cpu, **kw)
     sync()

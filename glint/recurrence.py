@@ -19,6 +19,21 @@ Multiplicity. Two sources, both Bonferroni:
     rises to >= min_support (between rises no p-value can fall by more than the slow growth of n).
   A cluster passes when p * m * L < alpha. If two unrelated clusters pass at once, nothing is decided.
 
+Supercells. A cell and its own supercell (a coarser real-space lattice, finer in reciprocal space) index the
+same spots, so recurrence alone cannot tell them apart. That happened end to end on mfx..r0016 with unrefined
+geometry (P8, S3DF jobs 48700037/8): 8 of 21 orders locked an index-3 supercell (V/Vref ~ 3). So before a
+passing cell is locked, its finer lattices of index 2..sub_max_index (the cells it is a supercell of) are
+counted the same way, against the same scrambled frames; if one of them also recurs above chance
+(binomial tail x number of candidates < sub_alpha), the finest such lattice is locked instead. Any real
+recurrence of the finer lattice is evidence for it, because every spot it indexes the supercell indexes too.
+A supercell can pass first, while the finer lattice has only a frame or two (it did in every synthetic case
+tried), so the lock is DEFERRED while any finer lattice recurs on >= sub_min_alive real frames, more than on
+scrambled ones,
+for up to sub_patience x the frames seen at the first deferral; then the supercell locks if nothing finer
+has passed. A supercell with no finer recurrence at all locks at once.
+When several cells pass at one look and all of them are supercells of the finest one, that finest cell is
+the decision; unrelated passing cells still decide nothing. sub_alpha=None turns the check off.
+
 The test is calibrated by measurement, not by these bounds: run it on a stream of scrambled frames with an
 independent scramble as the null, and count locks (experiments/recurrence_replay.py).
 """
@@ -29,6 +44,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .alias_gate import hnf_matrices
 from .lattice import reduced_params
 
 
@@ -66,12 +82,38 @@ def matches(fp, table, rtol=0.05, ctol=0.06, vtol=0.10):
     return ok
 
 
+def finer_lattices(M, max_index=4):
+    """The lattices M is a supercell of, index 2..max_index, as (index, matrix) in M's own representation.
+    A blind cell may come as a real-space basis or as a reciprocal one (|det| < 1 A^3 is taken as
+    reciprocal); the finer real-space lattice is R @ inv(H) for H an index-d HNF (and its transpose, to cover
+    every superlattice), and a reciprocal input gets a reciprocal output."""
+    M = np.asarray(M, float)
+    recip = abs(np.linalg.det(M)) < 1.0
+    R = np.linalg.inv(M).T if recip else M
+    out, seen = [], np.zeros((0, 7))
+    for d in range(2, int(max_index) + 1):
+        for H in hnf_matrices(d):
+            for X in (H, H.T):
+                F = R @ np.linalg.inv(X)
+                F = np.linalg.inv(F).T if recip else F
+                fp = fingerprint(F)
+                if matches(fp, seen, rtol=0.01, ctol=0.01, vtol=0.01).any():
+                    continue
+                seen = np.vstack([seen, fp])
+                out.append((d, F))
+    return out
+
+
 @dataclass
 class RecurrenceTest:
     alpha: float = 1e-3
     min_support: int = 3
     top_k: int = 1
     same_kw: dict = field(default_factory=dict)
+    sub_alpha: float | None = 0.01
+    sub_max_index: int = 4
+    sub_patience: float = 4.0
+    sub_min_alive: int = 2
 
     def __post_init__(self):
         self.reps = np.zeros((0, 7))          # cluster representative fingerprints (first member)
@@ -79,6 +121,11 @@ class RecurrenceTest:
         self.support = np.zeros(0, int)
         self.null_fp = np.zeros((0, 7))        # all scrambled-frame candidate fingerprints
         self.null_frame = np.zeros(0, int)     # which scrambled frame each row came from
+        self.real_fp = np.zeros((0, 7))        # all real-frame candidate fingerprints (for the finer-lattice check)
+        self.real_frame = np.zeros(0, int)
+        self.sub_switches = 0                  # decisions moved from a supercell to a finer lattice
+        self.sub_deferrals = 0                 # looks at which a passing cell waited for a finer lattice
+        self._defer_n0 = None                  # frames seen at the first deferral
         self.n = 0
         self.looks = 0
         self.ambiguous_looks = 0
@@ -95,8 +142,11 @@ class RecurrenceTest:
             self.null_frame = np.r_[self.null_frame, [frame] * len(nf)]
         voted = set()
         rose = False
-        for c in real_cells[: self.top_k]:
-            fp = fingerprint(c)
+        rf = [fingerprint(c) for c in real_cells[: self.top_k]]
+        if rf:
+            self.real_fp = np.vstack([self.real_fp, rf])
+            self.real_frame = np.r_[self.real_frame, [frame] * len(rf)]
+        for c, fp in zip(real_cells[: self.top_k], rf):
             hit = np.flatnonzero(matches(fp, self.reps, **self.same_kw))
             if len(hit):
                 j = int(hit[0])                # first-created matching cluster, as greedy grouping does
@@ -118,6 +168,41 @@ class RecurrenceTest:
         m = matches(self.reps[j], self.null_fp, **self.same_kw)
         return len(np.unique(self.null_frame[m]))
 
+    def _frames_matching(self, fp, table, frames):
+        return len(np.unique(frames[matches(fp, table, **self.same_kw)]))
+
+    def _finer_check(self, dec):
+        """Replace a passing cell by the finest of its finer lattices that also recurs above chance; defer
+        (return None) while a finer lattice shows real recurrence but has not passed yet."""
+        if self.sub_alpha is None:
+            return dec
+        cands = finer_lattices(dec["cell"], self.sub_max_index)
+        K = max(1, len(cands))
+        best = None
+        alive = False
+        for d, F in cands:
+            fp = fingerprint(F)
+            s = self._frames_matching(fp, self.real_fp, self.real_frame)
+            if s < 1:
+                continue
+            c0 = self._frames_matching(fp, self.null_fp, self.null_frame)
+            alive = alive or (s >= self.sub_min_alive and s > c0)
+            p = binom_sf(s, self.n, (c0 + 1) / (self.n + 1))
+            if s >= 2 and p * K < self.sub_alpha and (best is None or fp[0] < best[0]):
+                best = (fp[0], d, F, s, c0, p)
+        if best is None:
+            if alive:
+                if self._defer_n0 is None:
+                    self._defer_n0 = self.n
+                if self.n < self.sub_patience * self._defer_n0:
+                    self.sub_deferrals += 1
+                    return None
+            return dict(dec, sub_deferred_from=self._defer_n0) if self._defer_n0 is not None else dec
+        _, d, F, s, c0, p = best
+        self.sub_switches += 1
+        return dict(dec, cell=F, support=s, null=c0, p=p, sub_from=dec["cell"], sub_index=d,
+                    sub_from_support=dec["support"], sub_candidates=K)
+
     def _look(self):
         self.looks += 1
         m = max(1, int(np.sum(self.support >= 2)))
@@ -132,7 +217,12 @@ class RecurrenceTest:
         if not passing:
             return None
         if len(passing) > 1:
-            # two cells both beat chance (two lattices, or a cell and its super/subcell): not a decision
-            self.ambiguous_looks += 1
-            return None
-        return passing[0]
+            # several cells beat chance: decide only if all of them are supercells of the finest one
+            passing.sort(key=lambda d: abs(np.linalg.det(np.asarray(d["cell"], float))))
+            fine = fingerprint(passing[0]["cell"])
+            if not all(matches(fine, np.array([fingerprint(F) for _, F in finer_lattices(d["cell"],
+                                                                                    self.sub_max_index)]),
+                               **self.same_kw).any() for d in passing[1:]):
+                self.ambiguous_looks += 1
+                return None
+        return self._finer_check(passing[0])

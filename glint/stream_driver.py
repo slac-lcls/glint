@@ -1126,7 +1126,7 @@ class StreamDriver:
                  per_panel_finder=False,
                  # a second, recurrence-based lock rule for low-hit-rate runs (off by default) -- see
                  # glint.recurrence and the warm-up block below
-                 recurrence_alpha=None, recurrence_seed=0):
+                 recurrence_alpha=None, recurrence_seed=0, recurrence_kw=None):
         if use_gpu and not _HAVE_CP:
             raise RuntimeError("cupy required for the device-resident path")
         self.gpu = bool(use_gpu)
@@ -1681,7 +1681,9 @@ class StreamDriver:
         self.recurrence_decision = None
         if self._blind and self.recurrence_alpha is not None:
             from glint.recurrence import RecurrenceTest
-            self._rec = RecurrenceTest(alpha=self.recurrence_alpha)
+            # recurrence_kw: further RecurrenceTest settings (sub_alpha, sub_max_index, sub_patience,
+            # sub_min_alive: the supercell check; sub_alpha=None turns it off). See glint.recurrence.
+            self._rec = RecurrenceTest(alpha=self.recurrence_alpha, **(recurrence_kw or {}))
             self._rec_rng = np.random.default_rng(recurrence_seed)
         # Hypotheses FOLDED into the locked group, >= consensus_support: the two differ only when a
         # multi-match merge absorbed cells the locked representative does not cover (glint#182).
@@ -3325,6 +3327,7 @@ class StreamDriver:
         """Recurrence-lock state for stats(): frames seen, looks, ambiguous looks, leading support."""
         r = self._rec
         return dict(alpha=self.recurrence_alpha, frames=r.n, looks=r.looks, ambiguous_looks=r.ambiguous_looks,
+                    sub_switches=r.sub_switches, sub_deferrals=r.sub_deferrals,
                     leader_support=int(r.support.max()) if r.support.size else 0,
                     decided=r.decision is not None)
 

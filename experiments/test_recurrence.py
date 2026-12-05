@@ -76,6 +76,58 @@ def test_cell_that_recurs_in_the_null_too_is_refused():
     assert d is None, d
 
 
+def test_finer_lattices_contain_the_true_cell_in_both_bases():
+    from glint.recurrence import finer_lattices
+    from glint.multishot import same_lattice
+    T = cellmat(79.17, 79.17, 37.96)
+    for H in (np.diag([1, 1, 3]), np.array([[2, 1, 0], [0, 1, 0], [0, 0, 1]]), np.diag([2, 2, 1])):
+        C = T @ H
+        assert any(same_lattice(F, T) for _, F in finer_lattices(C)), H
+        Tr, Cr = np.linalg.inv(T).T, np.linalg.inv(C).T
+        assert any(same_lattice(F, Tr) for _, F in finer_lattices(Cr)), ("recip", H)
+
+
+def supercell_stream(seed, sub_alpha, rate_true=0.015, rate_super=0.04, n=1500):
+    """P8's r0016-unrefined failure in miniature: an index-3 supercell recurs MORE often than the true cell."""
+    T = cellmat(79.33, 79.46, 38.41)
+    C = T @ np.diag([1, 1, 3])
+    rng = np.random.default_rng(seed)
+    R = RecurrenceTest(sub_alpha=sub_alpha)
+    for i in range(n):
+        u = rng.random()
+        real = [T if u < rate_true else C if u < rate_true + rate_super else rand_cell(rng)]
+        d = R.update(real, [rand_cell(rng)])
+        if d is not None:
+            return R, d, T, C
+    return R, None, T, C
+
+
+def test_supercell_locks_without_the_check():
+    # the instrument can fail: with the check off, this stream locks the supercell
+    from glint.multishot import same_lattice
+    wrong = 0
+    for seed in range(5):
+        R, d, T, C = supercell_stream(seed, None)
+        wrong += d is not None and same_lattice(d["cell"], C)
+    assert wrong >= 4, f"only {wrong}/5 locked the supercell with the check off"
+
+
+def test_finer_check_locks_the_true_cell_instead():
+    # true cell and its index-3 supercell recurring at comparable rates (r0016 unrefined: 13 of 21 orders
+    # still locked the true cell without the check). Defaults: defer on >= 2 real frames, patience 4x.
+    from glint.multishot import same_lattice
+    true = sum(same_lattice(supercell_stream(seed, 0.01, rate_true=0.03, rate_super=0.04)[1]["cell"],
+                            cellmat(79.33, 79.46, 38.41)) for seed in range(10))
+    assert true >= 9, f"{true}/10"
+
+
+def test_finer_check_leaves_a_lone_supercell_alone():
+    # nothing finer recurs: the check must not invent a cell
+    from glint.multishot import same_lattice
+    R, d, T, C = supercell_stream(3, 0.01, rate_true=0.0, rate_super=0.04)
+    assert d is not None and same_lattice(d["cell"], C) and "sub_index" not in d, d
+
+
 if __name__ == "__main__":
     fails = 0
     for name, f in list(globals().items()):

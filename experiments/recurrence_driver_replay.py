@@ -59,6 +59,15 @@ def sync():
             pass
 
 
+def _jdefault(o):
+    """json default for numpy values: a supercell switch puts 3x3 matrices in the decision dict."""
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, np.generic):
+        return o.item()
+    raise TypeError(f"{type(o).__name__} is not JSON serializable")
+
+
 def load_frames(a):
     if a.qtxt:
         from glint.glint_fast import load
@@ -152,7 +161,7 @@ def main(argv=None):
         head["gpu"] = torch.cuda.get_device_name(0)
     except Exception:
         head["gpu"] = None
-    print(json.dumps(head), flush=True)
+    print(json.dumps(head, default=_jdefault), flush=True)
     n = len(frames)
     orders = [("natural", np.arange(n))] + [(f"shuffle_s{s}", np.random.default_rng([a.seed, s]).permutation(n))
                                             for s in range(1, a.orders + 1)]
@@ -161,7 +170,7 @@ def main(argv=None):
         for arm in a.arms.split(","):
             r = dict(order=name, **run_order(frames, order, arm, a, ref))
             rows.append(r)
-            print(json.dumps(r), flush=True)
+            print(json.dumps(r, default=_jdefault), flush=True)
     summ = {}
     for arm in a.arms.split(","):
         R = [r for r in rows if r["arm"] == arm]
@@ -175,9 +184,9 @@ def main(argv=None):
                          by_rule={k: sum(r["lock_rule"] == k for r in dec) for k in ("vote", "recurrence")},
                          frames_median=fr[len(fr) // 2] if fr else None, frames_range=[fr[0], fr[-1]] if fr else None,
                          wall_median_s=wt[len(wt) // 2] if wt else None)
-    print(json.dumps(dict(summary=summ)), flush=True)
+    print(json.dumps(dict(summary=summ), default=_jdefault), flush=True)
     path = os.path.join(a.out, f"rec_{a.tag}{'_scramble' if a.scramble else ''}.json")
-    json.dump(dict(head=head, rows=rows, summary=summ), open(path, "w"), indent=1)
+    json.dump(dict(head=head, rows=rows, summary=summ), open(path, "w"), indent=1, default=_jdefault)
     print("wrote", path)
 
 

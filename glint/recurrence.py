@@ -136,6 +136,7 @@ class RecurrenceTest:
         self.sub_switches = 0                  # decisions moved from a supercell to a finer lattice
         self.sub_deferrals = 0                 # looks at which a passing cell waited for a finer lattice
         self._defer_n0 = None                  # frames seen at the first deferral
+        self._deadline_looked = False          # the one extra look at the patience deadline has been taken
         self.n = 0
         self.looks = 0
         self.ambiguous_looks = 0
@@ -169,7 +170,12 @@ class RecurrenceTest:
                 self.cells.append(np.asarray(c, float))
                 self.support = np.r_[self.support, 1]
                 voted.add(len(self.support) - 1)
-        if self.decision is None and rose:
+        # A deferred supercell lock also gets one look when its patience runs out, even if no support
+        # rose on this frame (blank frames or new singletons would otherwise hold it past the deadline).
+        due = (self._defer_n0 is not None and not self._deadline_looked
+               and self.n >= self.sub_patience * self._defer_n0)
+        if self.decision is None and (rose or due):
+            self._deadline_looked = self._deadline_looked or due
             self.decision = self._look()
         return self.decision
 

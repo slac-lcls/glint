@@ -97,6 +97,46 @@ def test_off_by_default_and_validated():
         raise AssertionError(f"recurrence_alpha={bad} accepted")
 
 
+class FakeGate:
+    """Alias gate double: counts calls, accepts or refuses every proposal."""
+    def __init__(self, accept):
+        self.accept, self.calls = accept, 0
+
+    def confirm_frames(self, Mc, voters):
+        self.calls += 1
+        return Mc if self.accept else None
+
+
+def test_refused_recurrence_decision_is_gated_once_and_leaves_the_vote_cache_alone():
+    g = FakeGate(accept=False)
+    d = run(900, recurrence_alpha=1e-3, alias_gate=g)
+    assert d._blind and d._rec.decision is not None, d.stats()
+    assert d._rec_gate_refused and g.calls == 1, (g.calls, d.stats())
+    assert d._gate_last_support == -1, "a recurrence refusal must not touch the vote's re-gate cache"
+
+
+def test_recurrence_decision_is_gated_even_when_its_support_equals_the_votes_refusal():
+    # the vote refused at support 7; the recurrence decision also has support 7. The shared cache used to
+    # skip it as "already refused on exactly these votes" without ever asking the gate.
+    stub = Stub(1)
+    rng = np.random.default_rng(2)
+    g = FakeGate(accept=True)
+    with stubbed(stub):
+        d = StreamDriver(None, PANELS, 0.1, 1.3, (N, N), dtype=np.uint16, B=8, dmin=3.0, use_gpu=False,
+                         recurrence_alpha=1e-3, alias_gate=g)
+        for i in range(61):
+            q = rng.normal(0, 0.05, (20, 3))
+            stub.real[q.tobytes()] = TRUE if i % 60 == 59 else rand_recip(stub.rng)
+            d.push_q(q)
+        assert d._blind
+        d._gate_last_support = 7
+        d._rec.decision = dict(cell=TRUE, support=7, null=0, p=1e-9, m=1, looks=1, frames=61)
+        q = rng.normal(0, 0.05, (20, 3))
+        stub.real[q.tobytes()] = rand_recip(stub.rng)
+        d.push_q(q)
+    assert not d._blind and d.lock_rule == "recurrence" and g.calls == 1, (g.calls, d.stats())
+
+
 if __name__ == "__main__":
     fails = 0
     for name, f in list(globals().items()):

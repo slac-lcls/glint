@@ -159,6 +159,29 @@ def test_finer_check_takes_the_division_at_the_centre_of_its_frames():
     assert np.degrees(np.arcsin(c.max())) < 2.0, c
 
 
+def test_deferred_lock_gets_a_look_at_the_deadline_on_blank_frames():
+    """A supercell passes while a finer lattice is alive but not passing, so the lock defers. The stream then
+    goes blank: no support rises, and the old rule never looked again. One look is due at the deadline."""
+    T = cellmat(79.33, 79.46, 38.41)
+    C = T @ np.diag([1, 1, 3])
+    rng = np.random.default_rng(5)
+    R = RecurrenceTest()
+    i = 0
+    for real in ([T], [T]) + ([C],) * 30:              # the finer lattice twice (alive, not passing), then C
+        R.update(list(real), [rand_cell(rng)])
+        i += 1
+        if R._defer_n0 is not None:
+            break
+    assert R._defer_n0 is not None and R.decision is None, (i, R.sub_deferrals)
+    deadline = int(np.ceil(R.sub_patience * R._defer_n0))
+    for _ in range(10):                                 # C keeps recurring while the lock waits...
+        R.update([C], [rand_cell(rng)])
+    assert R.decision is None and R.n < deadline, (R.n, deadline)
+    while R.n < deadline + 5 and R.decision is None:
+        R.update([], [rand_cell(rng)])                   # ...then blank frames: nothing can rise
+    assert R.decision is not None and R.n == deadline, (R.n, deadline)
+
+
 if __name__ == "__main__":
     fails = 0
     for name, f in list(globals().items()):

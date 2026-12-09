@@ -119,7 +119,7 @@ def run_order(frames, order, arm, a, ref):
             t_lock = time.perf_counter() - t0
             break
     s = d.stats()
-    rec = dict(arm=arm, locked=not d._blind, frames_to_lock=d.locked_after, blind_searches=d.n_warmup,
+    rec = dict(arm=arm, locked=not d._blind, frames_to_lock=d.locked_after, blind_searches=d.n_warmup + (d._rec.n if d._rec is not None else 0),   # + one scrambled search per frame
                wall_to_lock_s=t_lock, wall_s=time.perf_counter() - t0 if t_lock is None else t_lock,
                lock_rule=d.lock_rule, support=s.get("consensus_support"), lead=s.get("consensus_lead"),
                gate_refused=s.get("gate_refused"), recurrence=s.get("recurrence"))

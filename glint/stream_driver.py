@@ -1685,6 +1685,7 @@ class StreamDriver:
             # sub_min_alive: the supercell check; sub_alpha=None turns it off). See glint.recurrence.
             self._rec = RecurrenceTest(alpha=self.recurrence_alpha, **(recurrence_kw or {}))
             self._rec_rng = np.random.default_rng(recurrence_seed)
+        self._rec_gate_refused = False                  # the alias gate refused the recurrence decision (tried once)
         # Hypotheses FOLDED into the locked group, >= consensus_support: the two differ only when a
         # multi-match merge absorbed cells the locked representative does not cover (glint#182).
         self.consensus_members = None
@@ -1826,7 +1827,8 @@ class StreamDriver:
         Mg = self._alias_gate.confirm_frames(Mc, voters)
         if Mg is None:
             self.n_gate_refused += 1
-            self._gate_last_support = support
+            if support is not None:                      # the vote's cache; a recurrence call passes None
+                self._gate_last_support = support
         return Mg
 
     # ------------------------------------------------------------------ registry ----------------
@@ -2005,9 +2007,14 @@ class StreamDriver:
         rule = "vote"
         if Mc is not None:
             Mc = self._gate_lock(Mc, sup)                       # may tighten the cell, or refuse the lock
-        if Mc is None and self._rec is not None and self._rec.decision is not None:
+        if (Mc is None and self._rec is not None and self._rec.decision is not None
+                and not self._rec_gate_refused):
             d = self._rec.decision                              # the vote has not locked; recurrence has decided
-            Mc = self._gate_lock(d["cell"], d["support"])       # same alias gate as the vote's lock
+            # Same alias gate as the vote's lock, with its own refusal state: the decision is frozen, so
+            # it is gated once (passing support=None keeps the vote's re-gate cache untouched).
+            Mc = self._gate_lock(d["cell"], None)
+            if Mc is None:
+                self._rec_gate_refused = True
             sup, rule = d["support"], "recurrence"
         locked = False
         if Mc is not None:

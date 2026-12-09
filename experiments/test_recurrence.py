@@ -128,6 +128,37 @@ def test_finer_check_leaves_a_lone_supercell_alone():
     assert d is not None and same_lattice(d["cell"], C) and "sub_index" not in d, d
 
 
+
+def test_finer_check_takes_the_division_at_the_centre_of_its_frames():
+    """P11: the supercell r0016-unrefined locked on order shuffle_s1 (P9). finer_lattices enumerates a
+    sheared index-3 division (4.1 deg off 90) before the reference one (1.1 deg), and matches() counts both
+    against the same frames, so support ties. The frames sit around the reference; the lock must too."""
+    from glint.recurrence import finer_lattices, fingerprint
+    from glint.multishot import same_lattice
+    rep = np.array([[52.497778527044154, -56.985909885240886, -62.65125679762756],
+                    [51.48997193138414, 65.79641104011984, 12.455679350737206],
+                    [-31.42371507239701, 10.13722384351845, -90.93759131090896]])
+    ref = cellmat(79.327, 79.461, 38.406, 90.111, 89.981, 90.083)
+    divs = [F for d, F in finer_lattices(rep, 4) if d == 3]
+    i_true = next(i for i, F in enumerate(divs) if same_lattice(F, ref))
+    from glint.recurrence import matches
+    i_shear = next(i for i, F in enumerate(divs) if i < i_true and not same_lattice(F, ref)
+                   and matches(fingerprint(F), np.array([fingerprint(divs[i_true])])).all())
+    sheared, true = divs[i_shear], divs[i_true]
+    R = RecurrenceTest()
+    rng = np.random.default_rng(0)
+    R.n = 1500
+    jitter = lambda F: F @ (np.eye(3) + rng.normal(0, 0.004, (3, 3)))
+    fps = [fingerprint(jitter(true)) for _ in range(18)] + [fingerprint(rand_cell(rng)) for _ in range(200)]
+    R.real_fp = np.array(fps); R.real_frame = np.arange(len(fps))
+    out = R._finer_check(dict(cell=rep, support=11, null=0, p=1e-7))
+    assert out is not None and same_lattice(out["cell"], ref), out
+    # the instrument can fail: both divisions are counted on the same frames, so support alone cannot choose
+    assert matches(fingerprint(sheared), np.array([fingerprint(true)])).all()
+    l, c = __import__("glint.lattice", fromlist=["x"]).reduced_params(out["cell"])
+    assert np.degrees(np.arcsin(c.max())) < 2.0, c
+
+
 if __name__ == "__main__":
     fails = 0
     for name, f in list(globals().items()):

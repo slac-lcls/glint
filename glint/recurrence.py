@@ -24,7 +24,9 @@ same spots, so recurrence alone cannot tell them apart. That happened end to end
 geometry (P8, S3DF jobs 48700037/8): 8 of 21 orders locked an index-3 supercell (V/Vref ~ 3). So before a
 passing cell is locked, its finer lattices of index 2..sub_max_index (the cells it is a supercell of) are
 counted the same way, against the same scrambled frames; if one of them also recurs above chance
-(binomial tail x number of candidates < sub_alpha), the finest such lattice is locked instead. Any real
+(binomial tail x number of candidates < sub_alpha), the finest such lattice is locked instead (highest
+index, then the smallest tail; equal-index divisions that match the same frames go to the one closest to
+the median of those frames). Any real
 recurrence of the finer lattice is evidence for it, because every spot it indexes the supercell indexes too.
 A supercell can pass first, while the finer lattice has only a frame or two (it did in every synthetic case
 tried), so the lock is DEFERRED while any finer lattice recurs on >= sub_min_alive real frames, more than on
@@ -80,6 +82,14 @@ def matches(fp, table, rtol=0.05, ctol=0.06, vtol=0.10):
     ok &= np.all(np.abs(L - fp[1:4]) <= rtol * 0.5 * (L + fp[1:4]), axis=1)
     ok &= np.all(np.abs(C - fp[4:7]) <= ctol, axis=1)
     return ok
+
+
+def _centre_distance(fp, rows):
+    """Distance of fingerprint fp from the median of `rows`, lengths relative and |cos| absolute."""
+    if len(rows) == 0:
+        return np.inf
+    c = np.median(rows, axis=0)
+    return float(np.sqrt(np.sum(((fp[1:4] - c[1:4]) / c[1:4]) ** 2) + np.sum((fp[4:7] - c[4:7]) ** 2)))
 
 
 def finer_lattices(M, max_index=4):
@@ -188,8 +198,14 @@ class RecurrenceTest:
             c0 = self._frames_matching(fp, self.null_fp, self.null_frame)
             alive = alive or (s >= self.sub_min_alive and s > c0)
             p = binom_sf(s, self.n, (c0 + 1) / (self.n + 1))
-            if s >= 2 and p * K < self.sub_alpha and (best is None or fp[0] < best[0]):
-                best = (fp[0], d, F, s, c0, p)
+            # Finest index first, then the best supported. Equal-index divisions of one supercell can match
+            # the SAME frames (matches() allows |cos| within 0.06, ~3.4 deg), so support ties exactly and the
+            # enumeration order used to decide: on r0016 unrefined it picked a division 4.1 deg off 90 while
+            # the frames it matched sat 1.7 deg off, centred on the reference (P11). Ties now go to the
+            # division closest to the median of the frames it matched.
+            key = (-d, p, -s, _centre_distance(fp, self.real_fp[matches(fp, self.real_fp, **self.same_kw)]))
+            if s >= 2 and p * K < self.sub_alpha and (best is None or key < best[0]):
+                best = (key, d, F, s, c0, p)
         if best is None:
             if alive:
                 if self._defer_n0 is None:

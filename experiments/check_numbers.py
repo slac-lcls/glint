@@ -1579,7 +1579,7 @@ RETIRED = [
     Rule("xgandalf-450", r"(?<![\d.])4(?:49|50)\s*(?:×|x\b|\$?\\times)(?!\s*\$?\d)",
          "~450x (11542/25.7) set CrystFEL's default xgandalf against the blind pipeline on a small benchmark; the "
          "revised paper withdraws it and compares the two on r0016, 16x on medians",
-         "16x (r0016: 452 ms on one CPU core against 27.5 ms on one A100)", exempt=("withdrawn", "retired")),
+         "16x (r0016: 452 ms on one CPU core against 27.5 ms on one A100)", exempt=("withdrawn", "retired"), clause_exempt=True),
     # The pre-#165 fused-kernel family. obj_fused's candidate split (bit-exact) moved every one of
     # these on 2026-08-27, and they are exactly the kind that outlive their source -- 0.26 was quoted
     # in the abstract, two docs, three docstrings and four rules in THIS file. Retired together so a

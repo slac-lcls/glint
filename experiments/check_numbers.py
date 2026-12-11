@@ -1570,10 +1570,11 @@ RETIRED = [
     # theatre -- it raises the "checked N files" count and catches nothing.
     Rule("xgandalf-550", r"(?<![\d.])550\s*(?:×|x|\\times)",
          "550x is 11542/21.3 -- the xgandalf ratio taken against a RETIRED blind figure. "
-         "Against the current 26 ms it is ~450x. This one outlived its source by weeks in README.md",
-         "~450x"),
+         "The ~450x that replaced it is withdrawn as well: the paper compares the two on r0016, 16x on medians",
+         "16x (r0016: 452 ms on one CPU core against 27.5 ms on one A100)"),
     Rule("xgandalf-340", r"(?<![\d.])340\s*(?:×|x|\\times)",
-         "340x was 11542/34 (the pre-fusion blind figure); against the measured 26 ms it is ~450x", "~450x"),
+         "340x was 11542/34 (the pre-fusion blind figure); the ~450x that replaced it is withdrawn as well",
+         "16x (r0016: 452 ms on one CPU core against 27.5 ms on one A100)"),
     # The pre-#165 fused-kernel family. obj_fused's candidate split (bit-exact) moved every one of
     # these on 2026-08-27, and they are exactly the kind that outlive their source -- 0.26 was quoted
     # in the abstract, two docs, three docstrings and four rules in THIS file. Retired together so a

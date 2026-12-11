@@ -7,7 +7,9 @@ reproduced from the experiment scripts in `experiments/`.*
 > **Snapshot: 2026-06-29. The throughput figures here are superseded.** The known-cell
 > engine has since been CUDA-graphed and fused (issue #5, PRs #14/#15/#16): the 16.5 ms
 > row below is now **0.17 ms/hit** at batch 120, i.e. ~18× *faster* than pipelined ffbidx
-> rather than slower, and §7's "remaining gap to ffbidx" is closed.
+> rather than slower, and §7's "remaining gap to ffbidx" is closed. The XGANDALF speed ratio of
+> this snapshot is withdrawn too: the paper (arXiv:2609.07722v2) compares the two on r0016, where GLINT
+> takes a sixteenth of the time per frame (one A100 against one CPU core).
 > For current numbers use `python experiments/check_numbers.py --facts`, which is the
 > single source of truth and self-checks its own arithmetic. The *analysis* below — failure
 > modes, ablations, the accuracy-ceiling argument — still stands.
@@ -20,8 +22,8 @@ axes, assemble + anneal cells, derive the unit cell across frames by consensus, 
 rescue blind failures with a GPU known-cell indexer.
 
 The contribution is a point on the speed/accuracy frontier that neither incumbent
-occupies: **blind, at xgandalf's accuracy, ~450× faster, and ~95% index-identical to
-ffbidx when both solve.**
+occupies: **blind, at xgandalf's accuracy, and ~95% index-identical to ffbidx when both
+solve.** (For speed against XGANDALF, see the note at the top.)
 
 | indexer | mode | indexing rate | ms/frame | frames/s |
 |---|---|---|---|---|

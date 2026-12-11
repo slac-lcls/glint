@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "glint-indexer"
-version = "0.1.0"
+version = "0.1.1"
 description = "GLINT: a fast GPU-native blind crystallography indexer for serial crystallography (SFX)"
 readme = "README.md"
 # Deliberately NOT a "License :: OSI Approved :: BSD" classifier: the terms are BSD-3-Clause

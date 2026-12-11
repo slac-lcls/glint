@@ -9,11 +9,19 @@ anneals cells, keeps the *N*-best hypotheses per frame, derives the unit cell ac
 ingests exactly what a CrystFEL / LUTE peak search emits and writes a CrystFEL `.stream`, so it
 drops into the existing CrystFEL-based merging flow (`partialator`).
 
-On one NVIDIA A100, over 480 sparse cxidb-17 lysozyme frames, GLINT **matches** the strongest blind
-indexer we tested — 361 of 480 frames against xgandalf's 350 at the same gate, a difference that is
-not significant (McNemar *p* = 0.18) — at **~450×** the throughput. Deriving the cell by consensus
-rather than being handed it costs nothing at that gate (361 against 357 with the cell supplied) and
-about ten frames at the looser ≥10-reflection bar (458 against 468 of 480).
+On 2,228 frames of a free-electron laser run (mfxx49820 r0016), with identical peaks and no cell supplied,
+GLINT indexes **1,340 (60%)** and one fast-execution XGANDALF instance 543. GLINT takes **a sixteenth of the
+time per frame**: 27.5 ms on one A100, against a median of 452 ms on one CPU core. GLINT's per-frame indexer alone
+indexes 677 of those frames; the consensus and the known-cell indexing after it raise that to 1,340.
+
+On 480 cxidb-17 lysozyme frames, where every frame has many peaks, GLINT indexes 361 and XGANDALF at its
+defaults 350, a difference that is not significant (exact McNemar *p* = 0.18). XGANDALF run as 32 fast-execution
+instances on 32 cores indexes 340 of them at an effective 56 ms per frame, about twice GLINT's 26 ms on one GPU.
+
+All these counts use the paper's strict criterion: the correct lattice, with at least 25% of the peaks and at
+least 10 reflections matched. With the peaks scrambled to remove the lattice, blind GLINT passes it on none of
+the r0016 frames. With the cell supplied, 15% of them still pass, so on sparse frames read a known-cell yield
+against a scrambled control.
 
 **New here?** [`docs/onboarding.md`](docs/onboarding.md) has a short primer on *what crystallographic
 indexing is and what GLINT does*, plus how to set up, run, and contribute.
@@ -32,13 +40,13 @@ committed here, and what does not reproduce from this checkout at all.
 A recorded replay of the shipped `glint.stream_driver.StreamDriver`, cold-started with no cell — not a
 live beamline, not a simulation. Input: the 480-frame extension of the cxidb-17 lysozyme run (CXIDB 17,
 Boutet *et al.* 2012, CC0) as CrystFEL peakfinder8 peaks from an offline `indexamajig` pass, converted to
-q at one fixed wavelength — the paper's primary streaming set, not the published 120-frame subset. Arm:
+q at one fixed wavelength — the set of the paper's 331-of-480 streaming count. Arm:
 constructor defaults except `B=20` and `min_inliers=10`, plus the two published opt-ins `warmup_rescue`
 and `adaptive_relock`; recorded on one A100 (other boxes differ by a frame). The cell locks at frame 5;
 the watchdog rescues six frames; near event 364 the adaptive re-lock adds a second cell that is spurious —
-not lysozyme — and uncounted. Result: **331/480 indexed at the strict correct-lattice bar, 69.0%**, the top
-of the paper's 67–69% band on this set (the 67% is the same driver at its shipped defaults). Frame rate is
-a display choice. Provenance, per-frame semantics and stills: [`docs/streaming_replay.md`](docs/streaming_replay.md).
+not lysozyme — and uncounted. Result: **331/480 indexed at the strict correct-lattice bar, 69.0%**, as
+in the paper's Supporting Information; the driver without the two opt-ins indexes 323. Frame rate is a display
+choice. Provenance, per-frame semantics and stills: [`docs/streaming_replay.md`](docs/streaming_replay.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/streaming_multicell_dark.gif">
@@ -160,7 +168,8 @@ directory holds the research scripts and diagnostic harness (not shipped in the 
 
 If you use GLINT, cite the method paper, S. Marchesini and Y. Ni, *Real-time blind indexing by cross-frame
 consensus*, arXiv:2609.07722 (2026), and the software record: DOE CODE record 193615,
-[doi:10.11578/dc.20261006.1](https://doi.org/10.11578/dc.20261006.1), release `v0.1.0`. [`CITATION.cff`](CITATION.cff) carries both
+[doi:10.11578/dc.20261006.1](https://doi.org/10.11578/dc.20261006.1), registered at `v0.1.0`. Release `v0.1.1` is the one the
+paper cites for its numbers. [`CITATION.cff`](CITATION.cff) carries both
 in machine-readable form, and GitHub's "Cite this repository" button reads it.
 
 ## Roadmap & contributing

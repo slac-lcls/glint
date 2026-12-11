@@ -2,7 +2,7 @@
 import math, sys, os
 import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from glint.recurrence import RecurrenceTest, binom_sf
+from glint.recurrence import RecurrenceTest, binom_sf, recurrence_p
 
 
 def cellmat(a, b, c, al=90, be=90, ga=90):
@@ -76,15 +76,61 @@ def test_cell_that_recurs_in_the_null_too_is_refused():
     assert d is None, d
 
 
-def test_finer_lattices_contain_the_true_cell_in_both_bases():
+def test_finer_lattices_contain_the_true_cell():
     from glint.recurrence import finer_lattices
     from glint.multishot import same_lattice
     T = cellmat(79.17, 79.17, 37.96)
     for H in (np.diag([1, 1, 3]), np.array([[2, 1, 0], [0, 1, 0], [0, 0, 1]]), np.diag([2, 2, 1])):
         C = T @ H
         assert any(same_lattice(F, T) for _, F in finer_lattices(C)), H
-        Tr, Cr = np.linalg.inv(T).T, np.linalg.inv(C).T
-        assert any(same_lattice(F, Tr) for _, F in finer_lattices(Cr)), ("recip", H)
+
+
+def test_finer_lattices_come_reduced():
+    """Every index 2-4 supercell of a tetragonal cell, reduced as the blind search reduces it: the finer lattice
+    that is the true one must come as 38/79/79 and not as a sheared basis of it. On the unreduced M @ inv(H), 40 of
+    these 55 came sheared, and same_lattice cannot see it because it reduces both sides."""
+    from glint.alias_gate import hnf_matrices
+    from glint.lattice import buerger_reduce, reduced_params
+    from glint.recurrence import finer_lattices
+    T = cellmat(79.0, 79.0, 38.0)
+    n = 0
+    for d in (2, 3, 4):
+        for H in hnf_matrices(d):
+            S = buerger_reduce(T @ H)
+            hits = [F for dd, F in finer_lattices(S) if dd == d
+                    and np.allclose(reduced_params(F)[0], [38, 79, 79], atol=0.5)
+                    and reduced_params(F)[1].max() < 0.01]
+            assert hits, (d, H)
+            for F in hits:
+                assert np.allclose(np.sort(np.linalg.norm(F, axis=0)), [38, 79, 79], atol=0.5), (d, H, F)
+                n += 1
+    assert n >= 55, n
+
+
+def test_recurrence_p_is_the_exact_test_of_equal_rates():
+    assert abs(recurrence_p(7, 0) - 2.0 ** -7) < 1e-12 and abs(recurrence_p(3, 1) - 5 / 16) < 1e-12
+    assert recurrence_p(0, 5) == 1.0
+
+
+def test_a_cell_equally_common_in_both_arms_locks_no_more_than_alpha():
+    """One cell on 5% of the real frames and, independently, 5% of the scrambled ones. At alpha = 0.05 the old
+    plug-in binomial locked it on 22 of these 200 streams."""
+    common = cellmat(50, 60, 70)
+    locks = old = 0
+    for seed in range(200):
+        rng = np.random.default_rng(seed)
+        R = RecurrenceTest(alpha=0.05, sub_alpha=None)
+        was = False
+        for n in range(1, 401):
+            before = int(R.support.max()) if len(R.support) else 0
+            R.update([common] if rng.random() < 0.05 else [], [common] if rng.random() < 0.05 else [])
+            s = int(R.support.max()) if len(R.support) else 0
+            if s > before and s >= 3:
+                was = was or binom_sf(s, n, (R.null_count(0) + 1) / (n + 1)) * (s - 2) < 0.05
+        locks += R.decision is not None
+        old += was
+    assert locks <= 200 * 0.05, f"{locks}/200 locked"
+    assert old > 200 * 0.05, f"the old test locked only {old}/200: this stream cannot tell the two apart"
 
 
 def supercell_stream(seed, sub_alpha, rate_true=0.015, rate_super=0.04, n=1500):

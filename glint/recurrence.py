@@ -8,15 +8,19 @@ The right question is whether a cell recurs more often than chance cells recur o
 
 How. Every frame is searched twice: as recorded, and with its peaks scrambled in azimuth (scramble_azimuth keeps
 |q| and the peak count, destroys the lattice). Each real top-k candidate votes once per frame for its lattice
-cluster (same_lattice). For a cluster C with support s after n real frames, the chance rate is the fraction of
-the n scrambled frames whose top-k holds a cell of C's lattice, p0 = (c0 + 1) / (n + 1) (the +1 keeps p0 > 0 and
-errs high). The p-value is the binomial tail P(X >= s | n, p0).
+cluster (same_lattice). A cluster C has support s on the real frames, and c0 of the as many scrambled frames hold a
+cell of its lattice in their top-k. If C were chance, each of those s + c0 sightings would be as likely to fall on
+a real frame as on a scrambled one, so the p-value is P(X >= s) for X ~ Binomial(s + c0, 1/2): the exact test of
+two equal rates, whatever the rate is. The frame that founded the cluster is left out of s, because a cluster is
+only ever founded by a real frame. (A first version used a binomial tail at p0 = (c0 + 1) / (n + 1), as if the
+scrambled rate were known. It is estimated from the same few sightings, and a cell equally common in both arms then
+locked 1-3 % of the time at alpha = 0.001.)
 
 Multiplicity. Two sources, both Bonferroni:
   - look-elsewhere over cells: m = number of clusters with support >= 2 so far (a cluster with support 1 cannot
     pass and is not a hypothesis anyone would act on);
   - repeated looks over time: L = number of looks so far, where a look happens only when some cluster's support
-    rises to >= min_support (between rises no p-value can fall by more than the slow growth of n).
+    rises to >= min_support (between rises no p-value can fall).
   A cluster passes when p * m * L < alpha. If two unrelated clusters pass at once, nothing is decided.
 
 Supercells. A cell and its own supercell (a coarser real-space lattice, finer in reciprocal space) index the
@@ -24,7 +28,7 @@ same spots, so recurrence alone cannot tell them apart. That happened end to end
 geometry (P8, S3DF jobs 48700037/8): 8 of 21 orders locked an index-3 supercell (V/Vref ~ 3). So before a
 passing cell is locked, its finer lattices of index 2..sub_max_index (the cells it is a supercell of) are
 counted the same way, against the same scrambled frames; if one of them also recurs above chance
-(binomial tail x number of candidates < sub_alpha), the finest such lattice is locked instead (highest
+(the same test x number of candidates < sub_alpha), the finest such lattice is locked instead (highest
 index, then the smallest tail; equal-index divisions that match the same frames go to the one closest to
 the median of those frames). Any real
 recurrence of the finer lattice is evidence for it, because every spot it indexes the supercell indexes too.
@@ -47,7 +51,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .alias_gate import hnf_matrices
-from .lattice import reduced_params
+from .lattice import buerger_reduce, reduced_params
 
 
 def binom_sf(s: int, n: int, p: float) -> float:
@@ -63,6 +67,12 @@ def binom_sf(s: int, n: int, p: float) -> float:
     terms = [lc - math.lgamma(k + 1) - math.lgamma(n - k + 1) + k * lp + (n - k) * lq for k in range(s, n + 1)]
     mx = max(terms)
     return min(1.0, math.exp(mx) * sum(math.exp(t - mx) for t in terms))
+
+
+def recurrence_p(s: int, c0: int) -> float:
+    """P-value that a cell seen on s real and c0 scrambled frames (as many of each) recurs no more on the real
+    ones: each sighting is real with probability 1/2 under the null."""
+    return binom_sf(s, s + c0, 0.5)
 
 
 def fingerprint(M):
@@ -93,19 +103,17 @@ def _centre_distance(fp, rows):
 
 
 def finer_lattices(M, max_index=4):
-    """The lattices M is a supercell of, index 2..max_index, as (index, matrix) in M's own representation.
-    A blind cell may come as a real-space basis or as a reciprocal one (|det| < 1 A^3 is taken as
-    reciprocal); the finer real-space lattice is R @ inv(H) for H an index-d HNF (and its transpose, to cover
-    every superlattice), and a reciprocal input gets a reciprocal output."""
+    """The lattices the real-space basis M (columns a, b, c in Angstrom) is a supercell of, index 2..max_index,
+    as (index, matrix): M @ inv(H) for H an index-d HNF, and its transpose, to cover every superlattice.
+    Each comes Buerger-reduced, as the blind search's own cells do. M @ inv(H) itself is usually a sheared basis
+    of the right lattice (38 / 79 / 111.7 for 38 / 79 / 79): the driver's lock only permutes axes, so the merge
+    operators would fold inequivalent reflections."""
     M = np.asarray(M, float)
-    recip = abs(np.linalg.det(M)) < 1.0
-    R = np.linalg.inv(M).T if recip else M
     out, seen = [], np.zeros((0, 7))
     for d in range(2, int(max_index) + 1):
         for H in hnf_matrices(d):
             for X in (H, H.T):
-                F = R @ np.linalg.inv(X)
-                F = np.linalg.inv(F).T if recip else F
+                F = buerger_reduce(M @ np.linalg.inv(X))
                 fp = fingerprint(F)
                 if matches(fp, seen, rtol=0.01, ctol=0.01, vtol=0.01).any():
                     continue
@@ -203,7 +211,7 @@ class RecurrenceTest:
                 continue
             c0 = self._frames_matching(fp, self.null_fp, self.null_frame)
             alive = alive or (s >= self.sub_min_alive and s > c0)
-            p = binom_sf(s, self.n, (c0 + 1) / (self.n + 1))
+            p = recurrence_p(s, c0)
             # Finest index first, then the best supported. Equal-index divisions of one supercell can match
             # the SAME frames (matches() allows |cos| within 0.06, ~3.4 deg), so support ties exactly and the
             # enumeration order used to decide: on r0016 unrefined it picked a division 4.1 deg off 90 while
@@ -231,8 +239,7 @@ class RecurrenceTest:
         passing = []
         for j in np.flatnonzero(self.support >= self.min_support):
             c0 = self.null_count(j)
-            p0 = (c0 + 1) / (self.n + 1)
-            p = binom_sf(int(self.support[j]), self.n, p0)
+            p = recurrence_p(int(self.support[j]) - 1, c0)     # - 1: the founding frame is not evidence
             if p * m * self.looks < self.alpha:
                 passing.append(dict(cell=self.cells[j], support=int(self.support[j]), null=c0, p=p, m=m,
                                     looks=self.looks, frames=self.n))

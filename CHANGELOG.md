@@ -8,7 +8,7 @@ in the pages it guards; this file names what changed, not how much.
 ### Streaming driver
 - `StreamDriver(recurrence_alpha=...)`: an opt-in second lock rule for low-hit-rate runs, where the vote's
   pool-share gate cannot be met. A cell locks when it recurs as a frame's top blind candidate more often than
-  its own lattice recurs on azimuth-scrambled copies of the same frames (`glint.recurrence`). Off by default.
+  its own lattice recurs on azimuth-scrambled copies of the same frames, four per frame (`glint.recurrence`). Off by default.
 - The same rule checks a passing cell's finer lattices (index 2-4) before locking, so a supercell does not
   lock in place of the cell it contains (`recurrence_kw`).
 

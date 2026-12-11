@@ -171,12 +171,12 @@ def test_no_scrambled_search_after_the_recurrence_decision():
                          recurrence_alpha=1e-3, alias_gate=g)
         rng = np.random.default_rng(2)
         d.push_q(rng.normal(0, 0.05, (20, 3)))
-        assert len(calls) == 2, calls                     # the frame and its scrambled copy
+        assert len(calls) == 5, calls                     # the frame and its four scrambled copies
         d._rec.decision = dict(cell=TRUE, support=2, null=0, p=1e-9, m=1, looks=1, frames=1)
         n = d._rec.n
         for _ in range(10):
             d.push_q(rng.normal(0, 0.05, (20, 3)))
-    assert d._blind and len(calls) == 12 and d._rec.n == n, (len(calls), d._rec.n, n)
+    assert d._blind and len(calls) == 15 and d._rec.n == n, (len(calls), d._rec.n, n)
 
 
 if __name__ == "__main__":

@@ -6,13 +6,16 @@ about 2% of frames give the true cell as their top blind candidate, and the batc
 "best cluster 269 = 0.8% of 32199 pooled" although nothing else came close (J18). A share is the wrong statistic.
 The right question is whether a cell recurs more often than chance cells recur on frames from the same run.
 
-How. Every frame is searched twice: as recorded, and with its peaks scrambled in azimuth (scramble_azimuth keeps
-|q| and the peak count, destroys the lattice). Each real top-k candidate votes once per frame for its lattice
-cluster (same_lattice). A cluster C has support s on the real frames, and c0 of the as many scrambled frames hold a
-cell of its lattice in their top-k. If C were chance, each of those s + c0 sightings would be as likely to fall on
-a real frame as on a scrambled one, so the p-value is P(X >= s) for X ~ Binomial(s + c0, 1/2): the exact test of
-two equal rates, whatever the rate is. The frame that founded the cluster is left out of s, because a cluster is
-only ever founded by a real frame. (A first version used a binomial tail at p0 = (c0 + 1) / (n + 1), as if the
+How. Every frame is searched 1 + n_null times: as recorded, and as n_null copies with the peaks scrambled in
+azimuth (scramble_azimuth keeps |q| and the peak count, destroys the lattice). Each real top-k candidate votes once
+per frame for its lattice cluster (same_lattice). A cluster C has support s on the real frames, and c0 of the
+n_null-times-as-many scrambled copies hold a cell of its lattice in their top-k. If C were chance, each of those
+s + c0 sightings would be equally likely to fall on any of a frame's 1 + n_null searches, so the p-value is
+P(X >= s) for X ~ Binomial(s + c0, 1 / (1 + n_null)): the exact test of equal rates, whatever the rate is, and
+however much it differs between frames (several sightings on one frame only narrow the distribution). More copies
+make a sighting on the real frame worth more: with c0 = 0, p = (1 + n_null)^-s, so a given p takes
+ln 2 / ln 5 = 0.43 as many real sightings at n_null = 4 as at 1. The frame that founded the cluster is left out
+of s, because a cluster is only ever founded by a real frame. (A first version used a binomial tail at p0 = (c0 + 1) / (n + 1), as if the
 scrambled rate were known. It is estimated from the same few sightings, and a cell equally common in both arms then
 locked 1-3 % of the time at alpha = 0.001.)
 
@@ -27,15 +30,14 @@ Supercells. A cell and its own supercell (a coarser real-space lattice, finer in
 same spots, so recurrence alone cannot tell them apart. That happened end to end on mfx..r0016 with unrefined
 geometry (P8, S3DF jobs 48700037/8): 8 of 21 orders locked an index-3 supercell (V/Vref ~ 3). So before a
 passing cell is locked, its finer lattices of index 2..sub_max_index (the cells it is a supercell of) are
-counted the same way, against the same scrambled frames; if one of them also recurs above chance
+counted the same way, against the same scrambled copies; if one of them also recurs above chance
 (the same test x number of candidates < sub_alpha), the finest such lattice is locked instead (highest
 index, then the smallest tail; equal-index divisions that match the same frames go to the one closest to
 the median of those frames). Any real
 recurrence of the finer lattice is evidence for it, because every spot it indexes the supercell indexes too.
 A supercell can pass first, while the finer lattice has only a frame or two (it did in every synthetic case
-tried), so the lock is DEFERRED while any finer lattice recurs on >= sub_min_alive real frames, more than on
-scrambled ones,
-for up to sub_patience x the frames seen at the first deferral; then the supercell locks if nothing finer
+tried), so the lock is DEFERRED while any finer lattice recurs on >= sub_min_alive real frames, at a higher rate
+than on scrambled copies, for up to sub_patience x the frames seen at the first deferral; then the supercell locks if nothing finer
 has passed. A supercell with no finer recurrence at all locks at once.
 When several cells pass at one look and all of them are supercells of the finest one, that finest cell is
 the decision; unrelated passing cells still decide nothing. sub_alpha=None turns the check off.
@@ -69,10 +71,10 @@ def binom_sf(s: int, n: int, p: float) -> float:
     return min(1.0, math.exp(mx) * sum(math.exp(t - mx) for t in terms))
 
 
-def recurrence_p(s: int, c0: int) -> float:
-    """P-value that a cell seen on s real and c0 scrambled frames (as many of each) recurs no more on the real
-    ones: each sighting is real with probability 1/2 under the null."""
-    return binom_sf(s, s + c0, 0.5)
+def recurrence_p(s: int, c0: int, n_null: int = 1) -> float:
+    """P-value that a cell seen on s real frames and c0 scrambled copies (n_null copies per frame) recurs no more
+    on the real ones: each sighting is real with probability 1 / (1 + n_null) under the null."""
+    return binom_sf(s, s + c0, 1.0 / (1 + n_null))
 
 
 def fingerprint(M):
@@ -132,13 +134,16 @@ class RecurrenceTest:
     sub_max_index: int = 4
     sub_patience: float = 4.0
     sub_min_alive: int = 2
+    n_null: int = 4                            # scrambled copies of each frame that update() is given
 
     def __post_init__(self):
+        if int(self.n_null) != self.n_null or self.n_null < 1:
+            raise ValueError(f"n_null must be a positive integer, got {self.n_null!r}")
         self.reps = np.zeros((0, 7))          # cluster representative fingerprints (first member)
         self.cells: list[np.ndarray] = []      # cluster representative matrices
         self.support = np.zeros(0, int)
-        self.null_fp = np.zeros((0, 7))        # all scrambled-frame candidate fingerprints
-        self.null_frame = np.zeros(0, int)     # which scrambled frame each row came from
+        self.null_fp = np.zeros((0, 7))        # all scrambled-copy candidate fingerprints
+        self.null_copy = np.zeros(0, int)      # which scrambled copy (frame * n_null + copy) each row came from
         self.real_fp = np.zeros((0, 7))        # all real-frame candidate fingerprints (for the finer-lattice check)
         self.real_frame = np.zeros(0, int)
         self.sub_switches = 0                  # decisions moved from a supercell to a finer lattice
@@ -151,14 +156,17 @@ class RecurrenceTest:
         self.decision = None
 
     def update(self, real_cells, null_cells):
-        """Add one frame: its real top candidates and the scrambled copy's top candidates (real-space 3x3,
-        best first). Returns the decision dict once one is made, else None."""
+        """Add one frame: its real top candidates (real-space 3x3, best first), and the same for each of its
+        n_null scrambled copies (a list of n_null lists). Returns the decision dict once one is made, else None."""
+        if len(null_cells) != self.n_null:
+            raise ValueError(f"got candidates of {len(null_cells)} scrambled copies, expected n_null = {self.n_null}")
         frame = self.n
         self.n += 1
-        nf = [fingerprint(c) for c in null_cells[: self.top_k]]
-        if nf:
-            self.null_fp = np.vstack([self.null_fp, nf])
-            self.null_frame = np.r_[self.null_frame, [frame] * len(nf)]
+        for k, copy_cells in enumerate(null_cells):
+            nf = [fingerprint(c) for c in copy_cells[: self.top_k]]
+            if nf:
+                self.null_fp = np.vstack([self.null_fp, nf])
+                self.null_copy = np.r_[self.null_copy, [frame * self.n_null + k] * len(nf)]
         voted = set()
         rose = False
         rf = [fingerprint(c) for c in real_cells[: self.top_k]]
@@ -188,9 +196,9 @@ class RecurrenceTest:
         return self.decision
 
     def null_count(self, j):
-        """Scrambled frames so far whose top-k holds a cell of cluster j's lattice."""
+        """Scrambled copies so far whose top-k holds a cell of cluster j's lattice."""
         m = matches(self.reps[j], self.null_fp, **self.same_kw)
-        return len(np.unique(self.null_frame[m]))
+        return len(np.unique(self.null_copy[m]))
 
     def _frames_matching(self, fp, table, frames):
         return len(np.unique(frames[matches(fp, table, **self.same_kw)]))
@@ -209,9 +217,9 @@ class RecurrenceTest:
             s = self._frames_matching(fp, self.real_fp, self.real_frame)
             if s < 1:
                 continue
-            c0 = self._frames_matching(fp, self.null_fp, self.null_frame)
-            alive = alive or (s >= self.sub_min_alive and s > c0)
-            p = recurrence_p(s, c0)
+            c0 = self._frames_matching(fp, self.null_fp, self.null_copy)
+            alive = alive or (s >= self.sub_min_alive and s * self.n_null > c0)
+            p = recurrence_p(s, c0, self.n_null)
             # Finest index first, then the best supported. Equal-index divisions of one supercell can match
             # the SAME frames (matches() allows |cos| within 0.06, ~3.4 deg), so support ties exactly and the
             # enumeration order used to decide: on r0016 unrefined it picked a division 4.1 deg off 90 while
@@ -239,7 +247,7 @@ class RecurrenceTest:
         passing = []
         for j in np.flatnonzero(self.support >= self.min_support):
             c0 = self.null_count(j)
-            p = recurrence_p(int(self.support[j]) - 1, c0)     # - 1: the founding frame is not evidence
+            p = recurrence_p(int(self.support[j]) - 1, c0, self.n_null)     # - 1: the founding frame is not evidence
             if p * m * self.looks < self.alpha:
                 passing.append(dict(cell=self.cells[j], support=int(self.support[j]), null=c0, p=p, m=m,
                                     looks=self.looks, frames=self.n))

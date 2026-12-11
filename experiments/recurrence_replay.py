@@ -3,7 +3,9 @@ for the real frame and two independent azimuth scrambles scrA, scrB).
 
 Arms, each over natural order + --shuffles random orders:
   real    data = real frames,  null = scrA   (does it lock, on what, how fast)
+  real2   data = real frames,  null = scrA and scrB, two scrambled copies per frame
   chance  data = scrB frames,  null = scrA   (false-lock rate: any lock here is wrong by construction)
+The census holds two scrambles per frame, so StreamDriver's default of four copies cannot be replayed from it.
 """
 import argparse, json, sys, os
 import numpy as np
@@ -53,12 +55,12 @@ n = len(recs)
 orders = [("natural", np.arange(n))] + [(f"shuffle_s{s}", np.random.default_rng(s).permutation(n))
                                          for s in range(1, a.shuffles + 1)]
 rows = []
-for arm, data in (("real", "real"), ("chance", "scrB")):
+for arm, data, nulls in (("real", "real", ("scrA",)), ("real2", "real", ("scrA", "scrB")), ("chance", "scrB", ("scrA",))):
     for name, order in orders:
-        T = RecurrenceTest(alpha=a.alpha, min_support=a.min_support, top_k=a.top_k)
+        T = RecurrenceTest(alpha=a.alpha, min_support=a.min_support, top_k=a.top_k, n_null=len(nulls))
         d = None
         for i in order:
-            d = T.update(cells[data][i], cells["scrA"][i])
+            d = T.update(cells[data][i], [cells[t][i] for t in nulls])
             if d is not None:
                 break
         row = dict(arm=arm, order=name, frames=T.n, decided=d is not None, looks=T.looks,
@@ -68,7 +70,7 @@ for arm, data in (("real", "real"), ("chance", "scrB")):
         rows.append(row)
         print(json.dumps(row), flush=True)
 print(f"\n{n} frames, alpha {a.alpha}, top_k {a.top_k}, min_support {a.min_support}")
-for arm in ("real", "chance"):
+for arm in ("real", "real2", "chance"):
     R = [r for r in rows if r["arm"] == arm]
     dec = [r for r in R if r["decided"]]
     cls = {}

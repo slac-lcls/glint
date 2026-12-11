@@ -7,6 +7,7 @@ Per run, per arrival order (natural + N shuffles, fixed seeds, the same orders f
     recurrence   + recurrence_alpha (default 1e-3), with RecurrenceTest's defaults (supercell check ON)
     recurrence_nosub     recurrence with the supercell check off (sub_alpha=None): the rule P8 measured
     recurrence_sub1      recurrence deferring on a single real frame of a finer lattice (sub_min_alive=1)
+    recurrence_null1     recurrence with one scrambled copy per frame (n_null=1) instead of four
     recurrence_gate      + alias_gate=AliasGate() as well (max_index 2; the gate checks every lock)
     recurrence_gate3     supercell check off, + AliasGate(max_index=3): the gate as the supercell guard
 Stops at the lock or after --max-warmup frames. Records frames to the lock (locked_after), blind searches,
@@ -101,7 +102,7 @@ def relation(M, ref):
 def run_order(frames, order, arm, a, ref):
     kw = {} if arm == "shipped" else {"recurrence_alpha": a.alpha, "recurrence_seed": a.seed}
     rkw = {"recurrence_nosub": {"sub_alpha": None}, "recurrence_sub1": {"sub_min_alive": 1},
-           "recurrence_gate3": {"sub_alpha": None}}.get(arm)
+           "recurrence_null1": {"n_null": 1}, "recurrence_gate3": {"sub_alpha": None}}.get(arm)
     if rkw is not None:
         kw["recurrence_kw"] = rkw
     if arm in ("recurrence_gate", "recurrence_gate3"):
@@ -119,7 +120,7 @@ def run_order(frames, order, arm, a, ref):
             t_lock = time.perf_counter() - t0
             break
     s = d.stats()
-    rec = dict(arm=arm, locked=not d._blind, frames_to_lock=d.locked_after, blind_searches=d.n_warmup + (d._rec.n if d._rec is not None else 0),   # + one scrambled search per frame
+    rec = dict(arm=arm, locked=not d._blind, frames_to_lock=d.locked_after, blind_searches=d.n_warmup + (d._rec.n * d._rec.n_null if d._rec is not None else 0),   # + the scrambled copies
                wall_to_lock_s=t_lock, wall_s=time.perf_counter() - t0 if t_lock is None else t_lock,
                lock_rule=d.lock_rule, support=s.get("consensus_support"), lead=s.get("consensus_lead"),
                gate_refused=s.get("gate_refused"), recurrence=s.get("recurrence"))

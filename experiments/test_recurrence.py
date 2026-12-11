@@ -36,10 +36,10 @@ def test_matches_is_same_lattice():
 
 
 def stream(rng, n, rate, truth):
-    T = RecurrenceTest()
+    T = RecurrenceTest(n_null=1)
     for i in range(n):
         real = [truth if rng.random() < rate else rand_cell(rng)]
-        d = T.update(real, [rand_cell(rng)])
+        d = T.update(real, [[rand_cell(rng)]])
         if d is not None:
             return T, d
     return T, None
@@ -67,12 +67,12 @@ def test_cell_that_recurs_in_the_null_too_is_refused():
     # a cell the scramble also produces at the same rate is not evidence
     common = cellmat(50, 60, 70)
     rng = np.random.default_rng(7)
-    T = RecurrenceTest()
+    T = RecurrenceTest(n_null=1)
     d = None
     for i in range(600):
         real = [common if rng.random() < 0.05 else rand_cell(rng)]
         null = [common if rng.random() < 0.05 else rand_cell(rng)]
-        d = T.update(real, null) or d
+        d = T.update(real, [null]) or d
     assert d is None, d
 
 
@@ -110,6 +110,53 @@ def test_finer_lattices_come_reduced():
 def test_recurrence_p_is_the_exact_test_of_equal_rates():
     assert abs(recurrence_p(7, 0) - 2.0 ** -7) < 1e-12 and abs(recurrence_p(3, 1) - 5 / 16) < 1e-12
     assert recurrence_p(0, 5) == 1.0
+    assert abs(recurrence_p(3, 0, 4) - 0.2 ** 3) < 1e-12 and abs(recurrence_p(2, 1, 4) - (3 * .04 * .8 + .008)) < 1e-12
+
+
+def test_four_copies_lock_sooner_than_one():
+    """The same low-rate stream, cell never seen in a scramble: n_null = 4 needs 0.43 times the sightings of 1."""
+    truth = cellmat(79.17, 79.17, 37.96)
+    frames = {1: [], 4: []}
+    for seed in range(5):
+        for k in frames:
+            rng = np.random.default_rng(seed)
+            hits = rng.random(3000) < 0.03
+            R = RecurrenceTest(n_null=k)
+            for h in hits:
+                if R.update([truth if h else rand_cell(rng)], [[rand_cell(rng)] for _ in range(k)]) is not None:
+                    break
+            assert R.decision is not None, (k, seed)
+            frames[k].append(R.n)
+    assert np.median(frames[4]) < 0.7 * np.median(frames[1]), frames
+
+
+def test_every_copy_is_counted():
+    c = cellmat(50, 60, 70)
+    R = RecurrenceTest(n_null=4)
+    R.update([c], [[c], [c], [], [c]])
+    R.update([c], [[], [c], [], []])
+    assert R.support[0] == 2 and R.null_count(0) == 4, (R.support, R.null_count(0))
+    for bad in ([], [[c]], [[c]] * 5):                  # a copy left out would make every p-value too small
+        try:
+            R.update([c], bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"{len(bad)} copies accepted with n_null = 4")
+
+
+def test_frames_that_favour_one_cell_do_not_lock_it():
+    """Calibration of n_null = 4 when chance is not the same on every frame: one frame in ten gives the cell half
+    the time, real and scrambled alike (as a frame's |q| list can), so a frame's copies agree with each other."""
+    common = cellmat(50, 60, 70)
+    locks = 0
+    for seed in range(200):
+        rng = np.random.default_rng(1000 + seed)
+        R = RecurrenceTest(alpha=0.05, sub_alpha=None, n_null=4)
+        for _ in range(300):
+            p = 0.5 if rng.random() < 0.1 else 0.0
+            R.update([common] if rng.random() < p else [], [[common] if rng.random() < p else [] for _ in range(4)])
+        locks += R.decision is not None
+    assert locks <= 200 * 0.05, f"{locks}/200 locked"
 
 
 def test_a_cell_equally_common_in_both_arms_locks_no_more_than_alpha():
@@ -119,11 +166,11 @@ def test_a_cell_equally_common_in_both_arms_locks_no_more_than_alpha():
     locks = old = 0
     for seed in range(200):
         rng = np.random.default_rng(seed)
-        R = RecurrenceTest(alpha=0.05, sub_alpha=None)
+        R = RecurrenceTest(alpha=0.05, sub_alpha=None, n_null=1)
         was = False
         for n in range(1, 401):
             before = int(R.support.max()) if len(R.support) else 0
-            R.update([common] if rng.random() < 0.05 else [], [common] if rng.random() < 0.05 else [])
+            R.update([common] if rng.random() < 0.05 else [], [[common] if rng.random() < 0.05 else []])
             s = int(R.support.max()) if len(R.support) else 0
             if s > before and s >= 3:
                 was = was or binom_sf(s, n, (R.null_count(0) + 1) / (n + 1)) * (s - 2) < 0.05
@@ -133,16 +180,16 @@ def test_a_cell_equally_common_in_both_arms_locks_no_more_than_alpha():
     assert old > 200 * 0.05, f"the old test locked only {old}/200: this stream cannot tell the two apart"
 
 
-def supercell_stream(seed, sub_alpha, rate_true=0.015, rate_super=0.04, n=1500):
+def supercell_stream(seed, sub_alpha, rate_true=0.015, rate_super=0.04, n=1500, n_null=1):
     """P8's r0016-unrefined failure in miniature: an index-3 supercell recurs MORE often than the true cell."""
     T = cellmat(79.33, 79.46, 38.41)
     C = T @ np.diag([1, 1, 3])
     rng = np.random.default_rng(seed)
-    R = RecurrenceTest(sub_alpha=sub_alpha)
+    R = RecurrenceTest(sub_alpha=sub_alpha, n_null=n_null)
     for i in range(n):
         u = rng.random()
         real = [T if u < rate_true else C if u < rate_true + rate_super else rand_cell(rng)]
-        d = R.update(real, [rand_cell(rng)])
+        d = R.update(real, [[rand_cell(rng)] for _ in range(n_null)])
         if d is not None:
             return R, d, T, C
     return R, None, T, C
@@ -165,6 +212,9 @@ def test_finer_check_locks_the_true_cell_instead():
     true = sum(same_lattice(supercell_stream(seed, 0.01, rate_true=0.03, rate_super=0.04)[1]["cell"],
                             cellmat(79.33, 79.46, 38.41)) for seed in range(10))
     assert true >= 9, f"{true}/10"
+    got = [supercell_stream(seed, 0.01, rate_true=0.03, rate_super=0.04, n_null=4)[1] for seed in range(10)]
+    true = sum(d is not None and same_lattice(d["cell"], cellmat(79.33, 79.46, 38.41)) for d in got)
+    assert true >= 9, f"{true}/10 with four copies"
 
 
 def test_finer_check_leaves_a_lone_supercell_alone():
@@ -191,7 +241,7 @@ def test_finer_check_takes_the_division_at_the_centre_of_its_frames():
     i_shear = next(i for i, F in enumerate(divs) if i < i_true and not same_lattice(F, ref)
                    and matches(fingerprint(F), np.array([fingerprint(divs[i_true])])).all())
     sheared, true = divs[i_shear], divs[i_true]
-    R = RecurrenceTest()
+    R = RecurrenceTest(n_null=1)
     rng = np.random.default_rng(0)
     R.n = 1500
     jitter = lambda F: F @ (np.eye(3) + rng.normal(0, 0.004, (3, 3)))
@@ -211,20 +261,20 @@ def test_deferred_lock_gets_a_look_at_the_deadline_on_blank_frames():
     T = cellmat(79.33, 79.46, 38.41)
     C = T @ np.diag([1, 1, 3])
     rng = np.random.default_rng(5)
-    R = RecurrenceTest()
+    R = RecurrenceTest(n_null=1)
     i = 0
     for real in ([T], [T]) + ([C],) * 30:              # the finer lattice twice (alive, not passing), then C
-        R.update(list(real), [rand_cell(rng)])
+        R.update(list(real), [[rand_cell(rng)]])
         i += 1
         if R._defer_n0 is not None:
             break
     assert R._defer_n0 is not None and R.decision is None, (i, R.sub_deferrals)
     deadline = int(np.ceil(R.sub_patience * R._defer_n0))
     for _ in range(10):                                 # C keeps recurring while the lock waits...
-        R.update([C], [rand_cell(rng)])
+        R.update([C], [[rand_cell(rng)]])
     assert R.decision is None and R.n < deadline, (R.n, deadline)
     while R.n < deadline + 5 and R.decision is None:
-        R.update([], [rand_cell(rng)])                   # ...then blank frames: nothing can rise
+        R.update([], [[rand_cell(rng)]])                 # ...then blank frames: nothing can rise
     assert R.decision is not None and R.n == deadline, (R.n, deadline)
 
 

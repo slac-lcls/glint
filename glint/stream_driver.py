@@ -1665,12 +1665,12 @@ class StreamDriver:
         # which a run where few frames carry the lattice cannot give: on mfx100848724 r51 the true cell
         # is the top blind candidate on 45 of 2000 frames and the batch consensus refused it at 0.8 % of
         # the pool (J18), the stream vote at support 11 / lead 5 after 400 frames (job 46088096). With
-        # recurrence_alpha set, each voting warm-up frame is ALSO blind-indexed once with its peaks
-        # scrambled in azimuth (multilattice.scramble_azimuth: |q| and peak count kept, lattice gone),
-        # and glint.recurrence.RecurrenceTest locks a cell whose top-1 recurrence beats the chance rate
-        # of its own lattice on those scrambled frames (exact test, Bonferroni over cells and looks).
+        # recurrence_alpha set, each voting warm-up frame is ALSO blind-indexed as n_null (default 4) copies
+        # with its peaks scrambled in azimuth (multilattice.scramble_azimuth: |q| and peak count kept, lattice
+        # gone), and glint.recurrence.RecurrenceTest locks a cell whose top-1 recurrence beats the chance rate
+        # of its own lattice on those scrambled copies (exact test, Bonferroni over cells and looks).
         # It is consulted only while the vote has not locked, so on a run the vote decides it changes
-        # nothing but the cost: one extra blind search (N=1) per warm-up frame. Measurements:
+        # nothing but the cost: n_null extra blind searches (N=1) per warm-up frame. Measurements:
         # docs/stream_driver_options.md.
         # Sequential warm-up only (push / push_q / push_peaks); warmup_batch's pooled round ignores it.
         self.recurrence_alpha = None if recurrence_alpha is None else float(recurrence_alpha)
@@ -1680,8 +1680,8 @@ class StreamDriver:
         self.recurrence_decision = None
         if self._blind and self.recurrence_alpha is not None:
             from glint.recurrence import RecurrenceTest
-            # recurrence_kw: further RecurrenceTest settings (sub_alpha, sub_max_index, sub_patience,
-            # sub_min_alive: the supercell check; sub_alpha=None turns it off). See glint.recurrence.
+            # recurrence_kw: further RecurrenceTest settings (n_null: scrambled copies per frame; sub_alpha,
+            # sub_max_index, sub_patience, sub_min_alive: the supercell check; sub_alpha=None turns it off).
             self._rec = RecurrenceTest(alpha=self.recurrence_alpha, **(recurrence_kw or {}))
             self._rec_rng = np.random.default_rng(recurrence_seed)
         self._rec_gate_refused = False                  # the alias gate refused the recurrence decision (tried once)
@@ -2004,8 +2004,8 @@ class StreamDriver:
                 if self._rec_gate_buf is not None:
                     self._rec_gate_buf.append((qq, cells))
                 from glint.multilattice import scramble_azimuth
-                nbs = self._blind_index(scramble_azimuth(qq, self._rec_rng), 1)
-                self._rec.update(cells[:1], [c for c, _ in nbs if c is not None][:1])
+                null = [self._blind_index(scramble_azimuth(qq, self._rec_rng), 1) for _ in range(self._rec.n_null)]
+                self._rec.update(cells[:1], [[c for c, _ in nb0 if c is not None][:1] for nb0 in null])
             if self._gate_buf is not None:
                 self._gate_buf.append((qq, cells))              # per-frame evidence for the lock-time gate
             if self._warmup_buf is not None:
@@ -3344,7 +3344,7 @@ class StreamDriver:
     def _rec_stats(self):
         """Recurrence-lock state for stats(): frames seen, looks, ambiguous looks, leading support."""
         r = self._rec
-        return dict(alpha=self.recurrence_alpha, frames=r.n, looks=r.looks, ambiguous_looks=r.ambiguous_looks,
+        return dict(alpha=self.recurrence_alpha, n_null=r.n_null, frames=r.n, looks=r.looks, ambiguous_looks=r.ambiguous_looks,
                     sub_switches=r.sub_switches, sub_deferrals=r.sub_deferrals,
                     leader_support=int(r.support.max()) if r.support.size else 0,
                     decided=r.decision is not None)

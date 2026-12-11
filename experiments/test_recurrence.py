@@ -278,6 +278,45 @@ def test_deferred_lock_gets_a_look_at_the_deadline_on_blank_frames():
     assert R.decision is not None and R.n == deadline, (R.n, deadline)
 
 
+def test_deadline_resolves_a_proposal_that_no_longer_passes():
+    """A deferred supercell passed when it was proposed. Later looks and clusters tighten the threshold without
+    new evidence about it (support 8, no scrambled sighting, 13 clusters: look 6 passes, look 7 does not). The
+    deadline must still resolve it, and the finer lattices must still be checked."""
+    from glint.multishot import same_lattice
+    T = cellmat(79.33, 79.46, 38.41)
+    C = T @ np.diag([1, 1, 3])
+    rng = np.random.default_rng(5)
+    R = RecurrenceTest(n_null=4)
+    for _ in range(12):                                  # 12 other cells, each seen twice: m = 13 with C
+        c = rand_cell(rng)
+        for _ in range(2):
+            R.update([c], [[] for _ in range(4)])
+    for _ in range(2):                                   # the true cell twice: alive, not passing
+        R.update([T], [[] for _ in range(4)])
+    # (C's finer lattices are alive on those two; its own cluster makes m = 14, so one sighting more)
+    while R._defer_n0 is None:
+        R.update([C], [[] for _ in range(4)])
+        assert R.n < 60
+    assert R.decision is None
+    R.looks += 20                                        # what rising supports elsewhere would do
+    assert recurrence_p(int(R.support.max()) - 1, 0, 4) * np.sum(R.support >= 2) * (R.looks + 1) > R.alpha
+    deadline = int(np.ceil(R.sub_patience * R._defer_n0))
+    while R.n < deadline + 5 and R.decision is None:
+        R.update([], [[] for _ in range(4)])
+    assert R.decision is not None and R.n == deadline, (R.n, deadline)
+    assert same_lattice(R.decision["cell"], C) or same_lattice(R.decision["cell"], T), R.decision
+
+
+def test_n_null_is_an_integer():
+    assert type(RecurrenceTest(n_null=4.0).n_null) is int
+    for bad in (0, 2.5, -1):
+        try:
+            RecurrenceTest(n_null=bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"n_null={bad} accepted")
+
+
 if __name__ == "__main__":
     fails = 0
     for name, f in list(globals().items()):

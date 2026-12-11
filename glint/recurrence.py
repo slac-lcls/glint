@@ -139,6 +139,7 @@ class RecurrenceTest:
     def __post_init__(self):
         if int(self.n_null) != self.n_null or self.n_null < 1:
             raise ValueError(f"n_null must be a positive integer, got {self.n_null!r}")
+        self.n_null = int(self.n_null)
         self.reps = np.zeros((0, 7))          # cluster representative fingerprints (first member)
         self.cells: list[np.ndarray] = []      # cluster representative matrices
         self.support = np.zeros(0, int)
@@ -149,6 +150,7 @@ class RecurrenceTest:
         self.sub_switches = 0                  # decisions moved from a supercell to a finer lattice
         self.sub_deferrals = 0                 # looks at which a passing cell waited for a finer lattice
         self._defer_n0 = None                  # frames seen at the first deferral
+        self._deferred = None                  # the proposal that waits (its cluster has passed once)
         self._deadline_looked = False          # the one extra look at the patience deadline has been taken
         self.n = 0
         self.looks = 0
@@ -234,11 +236,12 @@ class RecurrenceTest:
                     self._defer_n0 = self.n
                 if self.n < self.sub_patience * self._defer_n0:
                     self.sub_deferrals += 1
+                    self._deferred = dec
                     return None
-            return dict(dec, sub_deferred_from=self._defer_n0) if self._defer_n0 is not None else dec
+            return dict(dec, frames=self.n, sub_deferred_from=self._defer_n0) if self._defer_n0 is not None else dec
         _, d, F, s, c0, p = best
         self.sub_switches += 1
-        return dict(dec, cell=F, support=s, null=c0, p=p, sub_from=dec["cell"], sub_index=d,
+        return dict(dec, frames=self.n, cell=F, support=s, null=c0, p=p, sub_from=dec["cell"], sub_index=d,
                     sub_from_support=dec["support"], sub_candidates=K)
 
     def _look(self):
@@ -250,7 +253,11 @@ class RecurrenceTest:
             p = recurrence_p(int(self.support[j]) - 1, c0, self.n_null)     # - 1: the founding frame is not evidence
             if p * m * self.looks < self.alpha:
                 passing.append(dict(cell=self.cells[j], support=int(self.support[j]), null=c0, p=p, m=m,
-                                    looks=self.looks, frames=self.n))
+                                    looks=self.looks, frames=self.n, cluster=int(j)))
+        # A proposal that passed and was deferred stays one: m and looks keep growing while it waits, so the same
+        # evidence could fail a later, stricter look and the deadline would then resolve nothing.
+        if self._deferred is not None and all(d["cluster"] != self._deferred["cluster"] for d in passing):
+            passing.append(self._deferred)
         if not passing:
             return None
         if len(passing) > 1:

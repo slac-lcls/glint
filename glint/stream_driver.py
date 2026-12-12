@@ -1123,7 +1123,10 @@ class StreamDriver:
                  # a per-peak-count chance floor on the live gate (off by default) -- see min_inlier_frac
                  null_floor=None,
                  # one peak finder per panel rectangle of a multi-panel slab (off by default) -- see below
-                 per_panel_finder=False):
+                 per_panel_finder=False,
+                 # a second, recurrence-based lock rule for low-hit-rate runs (off by default) -- see
+                 # glint.recurrence and the warm-up block below
+                 recurrence_alpha=None, recurrence_seed=0, recurrence_kw=None):
         if use_gpu and not _HAVE_CP:
             raise RuntimeError("cupy required for the device-resident path")
         self.gpu = bool(use_gpu)
@@ -1655,6 +1658,42 @@ class StreamDriver:
         # frames, negligible for completeness. See glint.running_consensus.
         self._blind = Mc is None
         self.n_warmup = 0; self.locked_after = None; self.consensus_support = None
+        # Which rule committed the blind lock: "vote" (the running consensus above) or "recurrence".
+        self.lock_rule = None
+        # RECURRENCE LOCK (opt-in, recurrence_alpha=None => never runs => bit-identical). The vote's
+        # pool-share gate (lock_frac / lock_lead) asks the leader for a share of ALL pooled candidates,
+        # which a run where few frames carry the lattice cannot give: on mfx100848724 r51 the true cell
+        # is the top blind candidate on 45 of 2000 frames and the batch consensus refused it at 0.8 % of
+        # the pool (J18), the stream vote at support 11 / lead 5 after 400 frames (job 46088096). With
+        # recurrence_alpha set, each voting warm-up frame is ALSO blind-indexed as n_null (default 4) copies
+        # with its peaks scrambled in azimuth (multilattice.scramble_azimuth: |q| and peak count kept, lattice
+        # gone), and glint.recurrence.RecurrenceTest locks a cell whose top-1 recurrence beats the chance rate
+        # of its own lattice on those scrambled copies (exact test, Bonferroni over cells and looks).
+        # It is consulted only while the vote has not locked, so on a run the vote decides it changes
+        # nothing but the cost: n_null extra blind searches (N=1) per warm-up frame. Measurements:
+        # docs/stream_driver_options.md.
+        # Sequential warm-up only (push / push_q / push_peaks); warmup_batch's pooled round ignores it.
+        self.recurrence_alpha = None if recurrence_alpha is None else float(recurrence_alpha)
+        if self.recurrence_alpha is not None and not 0.0 < self.recurrence_alpha < 1.0:
+            raise ValueError(f"recurrence_alpha must be in (0, 1), got {recurrence_alpha!r}")
+        self._rec = None
+        self.recurrence_decision = None
+        if self._blind and self.recurrence_alpha is not None:
+            from glint.recurrence import RecurrenceTest
+            # recurrence_kw: further RecurrenceTest settings (n_null: scrambled copies per frame; sub_alpha,
+            # sub_max_index, sub_patience, sub_min_alive: the supercell check; sub_alpha=None turns it off).
+            self._rec = RecurrenceTest(alpha=self.recurrence_alpha, **(recurrence_kw or {}))
+            self._rec_rng = np.random.default_rng(recurrence_seed)
+        self._rec_gate_refused = False                  # the alias gate refused the recurrence decision (tried once)
+        # Voting frames for the gate on the recurrence decision: at a low hit rate its voters can be older
+        # than the 256 frames _gate_buf keeps. Bounded: the last 1024 frames with a candidate plus the first
+        # 64 voters of each cluster that has recurred (RecurrenceEvidence), so a stream that never decides
+        # does not grow without limit.
+        if self._rec is not None and alias_gate is not None:
+            from glint.recurrence import RecurrenceEvidence
+            self._rec_gate_buf = RecurrenceEvidence(recent=1024, per_cluster=64, min_support=2)
+        else:
+            self._rec_gate_buf = None
         # Hypotheses FOLDED into the locked group, >= consensus_support: the two differ only when a
         # multi-match merge absorbed cells the locked representative does not cover (glint#182).
         self.consensus_members = None
@@ -1767,7 +1806,7 @@ class StreamDriver:
             if pix is not None:
                 pix.release(evs)                                # a warm-up frame has no later rescue
 
-    def _gate_lock(self, Mc, support):
+    def _gate_lock(self, Mc, support, buf=None):
         """Alias-gate a BLIND consensus lock. Returns the cell to lock (possibly a tighter derivative
         lattice) or None to refuse it.
 
@@ -1783,20 +1822,26 @@ class StreamDriver:
 
         A refusal does NOT reset the vote histogram: the frames keep accumulating so a later, cleaner
         lock can still fire. Re-gating is skipped until support actually grows, so a standing refusal
-        costs one gate call, not one per frame."""
-        if self._alias_gate is None or not self._gate_buf:
+        costs one gate call, not one per frame.
+
+        buf: the frames to look for voters in (default _gate_buf). The recurrence rule passes its own, and
+        is refused when no frame there testifies: a configured gate is never skipped for it."""
+        recurrence = buf is not None
+        buf = self._gate_buf if buf is None else buf
+        if self._alias_gate is None or (not buf and not recurrence):
             return Mc
         if support is not None and support == self._gate_last_support:
             return None                                  # already refused on exactly these votes
         voters = [(q, next(c for c in cells if same_lattice(c, Mc)))
-                  for q, cells in self._gate_buf
+                  for q, cells in buf
                   if any(same_lattice(c, Mc) for c in cells)]
-        if not voters:
+        if not voters and not recurrence:
             return Mc                                    # nothing to testify -> leave the vote alone
-        Mg = self._alias_gate.confirm_frames(Mc, voters)
+        Mg = self._alias_gate.confirm_frames(Mc, voters) if voters else None
         if Mg is None:
             self.n_gate_refused += 1
-            self._gate_last_support = support
+            if support is not None:                      # the vote's cache; a recurrence call passes None
+                self._gate_last_support = support
         return Mg
 
     # ------------------------------------------------------------------ registry ----------------
@@ -1961,6 +2006,13 @@ class StreamDriver:
             cells = [c for c, _ in nb if c is not None]
             self._rc.add_frame(cells)
             self.n_warmup += 1
+            if self._rec is not None and self._rec.decision is None:    # recurrence lock: same frame, scrambled
+                from glint.multilattice import scramble_azimuth
+                null = [self._blind_index(scramble_azimuth(qq, self._rec_rng), 1) for _ in range(self._rec.n_null)]
+                self._rec.update(cells[:1], [[c for c, _ in nb0 if c is not None][:1] for nb0 in null])
+                if self._rec_gate_buf is not None:              # after update: it files the frame by cluster
+                    self._rec_gate_buf.add(self._rec.n - 1, qq, cells, self._rec.last_clusters,
+                                           self._rec.support)
             if self._gate_buf is not None:
                 self._gate_buf.append((qq, cells))              # per-frame evidence for the lock-time gate
             if self._warmup_buf is not None:
@@ -1968,12 +2020,28 @@ class StreamDriver:
                 if self._warmup_ev is not None:
                     self._warmup_ev.append(ev)
         Mc, sup, lead = self._rc.verdict()
+        rule = "vote"
         if Mc is not None:
             Mc = self._gate_lock(Mc, sup)                       # may tighten the cell, or refuse the lock
+        if (Mc is None and self._rec is not None and self._rec.decision is not None
+                and not self._rec_gate_refused):
+            d = self._rec.decision                              # the vote has not locked; recurrence has decided
+            # Same alias gate as the vote's lock, with its own refusal state: the decision is frozen, so
+            # it is gated once (passing support=None keeps the vote's re-gate cache untouched).
+            Mc = self._gate_lock(d["cell"], None, buf=self._rec_gate_buf)
+            self._rec_gate_buf = None                           # gated: the evidence is not needed again
+            if Mc is None:
+                self._rec_gate_refused = True
+            sup, rule = d["support"], "recurrence"
         locked = False
         if Mc is not None:
-            self.consensus_members = self._rc.leader_counts()[1]   # folded >= sup (glint#182)
+            self.consensus_members = (self._rc.leader_counts()[1] if rule == "vote"   # folded >= sup (glint#182)
+                                      else sup)
+            self.lock_rule = rule
+            if rule == "recurrence":
+                self.recurrence_decision = {k: v for k, v in self._rec.decision.items() if k != "cell"}
             self._lock(Mc, sup, standardize=True)               # -> known-cell batched path from here
+            self._rec_gate_buf = None
             locked = True
         if self._events_on:
             npk = len(qq) if qq is not None else (n_peaks or 0)
@@ -2078,6 +2146,7 @@ class StreamDriver:
         locked = False
         if Mc is not None:
             self.locked_after = self.n_pushed
+            self.lock_rule = "vote"
             self.consensus_members = self._rc.leader_counts()[1]   # folded >= sup (glint#182)
             self._lock(Mc, sup, standardize=True)
             locked = True
@@ -3279,6 +3348,14 @@ class StreamDriver:
         self._pl_v = [None] * self.B
         self._rej = {}
 
+    def _rec_stats(self):
+        """Recurrence-lock state for stats(): frames seen, looks, ambiguous looks, leading support."""
+        r = self._rec
+        return dict(alpha=self.recurrence_alpha, n_null=r.n_null, frames=r.n, looks=r.looks, ambiguous_looks=r.ambiguous_looks,
+                    sub_switches=r.sub_switches, sub_deferrals=r.sub_deferrals,
+                    leader_support=int(r.support.max()) if r.support.size else 0,
+                    decided=r.decision is not None)
+
     def stats(self, thr=-np.inf):
         """Return stream statistics; `n_setting_refused` counts failed candidate checks, not unique frames."""
         if self._blind:                                         # not yet locked -- warm-up in progress
@@ -3293,6 +3370,8 @@ class StreamDriver:
                      consensus_support=sup, consensus_lead=lead,
                      consensus_members=self._rc.leader_counts()[1],   # folded >= support (glint#182)
                      gate_refused=self.n_gate_refused)
+            if getattr(self, "_rec", None) is not None:
+                s["recurrence"] = self._rec_stats()
             if getattr(self, "_pix", None) is not None:
                 s["pixels_held"] = len(self._pix)
                 s["pixels_evicted"] = self._pix.n_evicted
@@ -3335,6 +3414,9 @@ class StreamDriver:
                  # in no other ledger.
                  n_fanout_errors=self.n_fanout_errors,
                  n_fanout_missed=self.n_fanout_missed)
+        if getattr(self, "_rec", None) is not None:                # opt-in recurrence lock; off => key set unchanged
+            s["lock_rule"] = self.lock_rule
+            s["recurrence"] = dict(self._rec_stats(), decision=self.recurrence_decision)
         if self.warmup_rescue:
             s["n_warmup_rescued"] = self.n_warmup_rescued         # warm-up frames recovered the instant the cell locked
         if getattr(self, "_pix", None) is not None:                # rescue_pixels: the rescues that reached the merge

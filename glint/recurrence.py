@@ -48,6 +48,7 @@ independent scramble as the null, and count locks (experiments/recurrence_replay
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -156,6 +157,7 @@ class RecurrenceTest:
         self.looks = 0
         self.ambiguous_looks = 0
         self.decision = None
+        self.last_clusters = ()
 
     def update(self, real_cells, null_cells):
         """Add one frame: its real top candidates (real-space 3x3, best first), and the same for each of its
@@ -188,6 +190,7 @@ class RecurrenceTest:
                 self.cells.append(np.asarray(c, float))
                 self.support = np.r_[self.support, 1]
                 voted.add(len(self.support) - 1)
+        self.last_clusters = tuple(sorted(voted))   # clusters this frame's real candidates joined or founded
         # A deferred supercell lock also gets one look when its patience runs out, even if no support
         # rose on this frame (blank frames or new singletons would otherwise hold it past the deadline).
         due = (self._defer_n0 is not None and not self._deadline_looked
@@ -270,3 +273,68 @@ class RecurrenceTest:
                 self.ambiguous_looks += 1
                 return None
         return self._finer_check(passing[0])
+
+
+class RecurrenceEvidence:
+    """Bounded per-frame evidence for the alias gate on a recurrence decision.
+
+    The gate needs frames that voted for the decided lattice, and at a low hit rate those can be far older
+    than the 256 frames the vote's own gate buffer keeps. Keeping every frame until the decision grows
+    without bound on a stream that never decides. This keeps:
+      - the last `recent` frames that had at least one candidate (a newly forming cluster's first voters);
+      - for each cluster that has recurred (support >= min_support), its first `per_cluster` voters,
+        including those still in the recent window when it reached min_support.
+    Chance recurrences still accumulate on a long stream, so the kept frames are capped at `max_kept` in
+    total, evicting the clusters with the least support first. Memory is at most recent + max_kept +
+    per_cluster frames, whatever the stream does. A frame is filed under the
+    clusters its real top-k candidates joined (RecurrenceTest.last_clusters), so a frame that held the
+    decided lattice only below top-k is kept only while it is recent.
+
+    Iterating yields (q, cells) pairs, each retained frame once, as _gate_lock expects."""
+
+    def __init__(self, recent=1024, per_cluster=64, min_support=2, max_kept=4096):
+        self.recent = deque(maxlen=int(recent))   # ((frame, q, cells), clusters)
+        self.kept = {}                            # cluster -> [(frame, q, cells)], first voters, capped
+        self.per_cluster = int(per_cluster)
+        self.min_support = int(min_support)
+        self.max_kept = int(max_kept)             # total over all clusters
+        self.n_kept = 0
+        self.n_evicted = 0                        # clusters dropped to stay under max_kept
+
+    def add(self, frame, q, cells, clusters, support):
+        if not cells:
+            return                                # a frame with no candidate cannot testify
+        e = (frame, q, cells)
+        self.recent.append((e, tuple(clusters)))
+        for j in clusters:
+            if support[j] < self.min_support:
+                continue
+            if j not in self.kept:                # just recurred: take its voters still in the window
+                self.kept[j] = [e0 for e0, cl in self.recent if j in cl][: self.per_cluster]
+                self.n_kept += len(self.kept[j])
+            elif len(self.kept[j]) < self.per_cluster:
+                self.kept[j].append(e)
+                self.n_kept += 1
+        while self.n_kept > self.max_kept and len(self.kept) > 1:
+            # Chance recurrences pile up on a long stream. Drop the cluster with the least support (oldest on
+            # a tie): a decision needs the most support, so its evidence goes last.
+            k = min(self.kept, key=lambda c: (support[c], c))
+            self.n_kept -= len(self.kept.pop(k))
+            self.n_evicted += 1
+
+    def _frames(self):
+        seen = set()
+        for lst in self.kept.values():
+            for e in lst:
+                if e[0] not in seen:
+                    seen.add(e[0]); yield e
+        for e, _ in self.recent:
+            if e[0] not in seen:
+                seen.add(e[0]); yield e
+
+    def __iter__(self):
+        for _, q, cells in self._frames():
+            yield q, cells
+
+    def __len__(self):
+        return sum(1 for _ in self._frames())

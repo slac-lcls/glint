@@ -11,6 +11,9 @@ in the pages it guards; this file names what changed, not how much.
   its own lattice recurs on azimuth-scrambled copies of the same frames, four per frame (`glint.recurrence`). Off by default.
 - The same rule checks a passing cell's finer lattices (index 2-4) before locking, so a supercell does not
   lock in place of the cell it contains (`recurrence_kw`).
+- With `alias_gate` set, the frames kept for gating a recurrence decision are bounded
+  (`glint.recurrence.RecurrenceEvidence`): the last 1024 frames with a candidate, plus the first 64 voters of
+  each lattice seen on two or more frames, at most 4096 in all, least-supported lattice dropped first.
 
 ## v0.1.1 (2026-10-21)
 

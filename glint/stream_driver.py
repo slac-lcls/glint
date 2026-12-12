@@ -1685,9 +1685,15 @@ class StreamDriver:
             self._rec = RecurrenceTest(alpha=self.recurrence_alpha, **(recurrence_kw or {}))
             self._rec_rng = np.random.default_rng(recurrence_seed)
         self._rec_gate_refused = False                  # the alias gate refused the recurrence decision (tried once)
-        # Every voting frame until the recurrence rule decides, for the gate on that decision: at a low hit
-        # rate its voters can be older than the 256 frames _gate_buf keeps.
-        self._rec_gate_buf = [] if (self._rec is not None and alias_gate is not None) else None
+        # Voting frames for the gate on the recurrence decision: at a low hit rate its voters can be older
+        # than the 256 frames _gate_buf keeps. Bounded: the last 1024 frames with a candidate plus the first
+        # 64 voters of each cluster that has recurred (RecurrenceEvidence), so a stream that never decides
+        # does not grow without limit.
+        if self._rec is not None and alias_gate is not None:
+            from glint.recurrence import RecurrenceEvidence
+            self._rec_gate_buf = RecurrenceEvidence(recent=1024, per_cluster=64, min_support=2)
+        else:
+            self._rec_gate_buf = None
         # Hypotheses FOLDED into the locked group, >= consensus_support: the two differ only when a
         # multi-match merge absorbed cells the locked representative does not cover (glint#182).
         self.consensus_members = None
@@ -2001,11 +2007,12 @@ class StreamDriver:
             self._rc.add_frame(cells)
             self.n_warmup += 1
             if self._rec is not None and self._rec.decision is None:    # recurrence lock: same frame, scrambled
-                if self._rec_gate_buf is not None:
-                    self._rec_gate_buf.append((qq, cells))
                 from glint.multilattice import scramble_azimuth
                 null = [self._blind_index(scramble_azimuth(qq, self._rec_rng), 1) for _ in range(self._rec.n_null)]
                 self._rec.update(cells[:1], [[c for c, _ in nb0 if c is not None][:1] for nb0 in null])
+                if self._rec_gate_buf is not None:              # after update: it files the frame by cluster
+                    self._rec_gate_buf.add(self._rec.n - 1, qq, cells, self._rec.last_clusters,
+                                           self._rec.support)
             if self._gate_buf is not None:
                 self._gate_buf.append((qq, cells))              # per-frame evidence for the lock-time gate
             if self._warmup_buf is not None:

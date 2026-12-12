@@ -2,7 +2,7 @@
 import math, sys, os
 import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from glint.recurrence import RecurrenceTest, binom_sf, recurrence_p
+from glint.recurrence import RecurrenceEvidence, RecurrenceTest, binom_sf, recurrence_p
 
 
 def cellmat(a, b, c, al=90, be=90, ga=90):
@@ -316,6 +316,71 @@ def test_n_null_is_an_integer():
             continue
         raise AssertionError(f"n_null={bad} accepted")
 
+
+
+def _feed(T, ev, cells_at, n, rng):
+    """Push n frames: cells_at(i) gives frame i's real top-1 cell (or None for no candidate)."""
+    for i in range(n):
+        c = cells_at(i)
+        cells = [] if c is None else [c]
+        T.update(cells, [[rand_cell(rng)] for _ in range(T.n_null)])
+        ev.add(T.n - 1, np.full((3, 3), float(i)), cells, T.last_clusters, T.support)
+
+
+def _frames_of(ev):
+    return sorted(int(q[0, 0]) for q, _ in ev)
+
+
+def test_evidence_is_bounded_on_a_null_stream():
+    rng = np.random.default_rng(5)
+    T = RecurrenceTest(alpha=1e-3, n_null=4, sub_alpha=None)
+    ev = RecurrenceEvidence(recent=200, per_cluster=16, max_kept=300)
+    _feed(T, ev, lambda i: rand_cell(rng), 3000, rng)
+    assert T.decision is None
+    assert ev.n_evicted > 0 and len(ev) <= 200 + 300 + 16, (len(ev), len(ev.kept), ev.n_evicted)
+
+
+def test_evidence_cap_evicts_the_least_supported_cluster_first():
+    rng = np.random.default_rng(9)
+    TRUE = cellmat(79, 79, 38)
+    T = RecurrenceTest(alpha=1e-300, n_null=4, sub_alpha=None)
+    ev = RecurrenceEvidence(recent=50, per_cluster=16, max_kept=60)
+    _feed(T, ev, lambda i: TRUE if i % 10 == 0 else rand_cell(rng), 3000, rng)
+    from glint.multishot import same_lattice
+    j = next(k for k in range(len(T.cells)) if same_lattice(T.cells[k], TRUE))
+    assert j in ev.kept and len(ev.kept[j]) == 16 and ev.n_evicted > 0, (list(ev.kept), ev.n_evicted)
+
+
+def test_evidence_skips_frames_without_candidates():
+    rng = np.random.default_rng(6)
+    T = RecurrenceTest(alpha=1e-3, n_null=4, sub_alpha=None)
+    ev = RecurrenceEvidence(recent=50, per_cluster=16)
+    _feed(T, ev, lambda i: None if i % 2 else rand_cell(rng), 40, rng)
+    assert _frames_of(ev) == list(range(0, 40, 2)), _frames_of(ev)
+
+
+def test_evidence_keeps_the_early_voters_of_a_cell_that_recurs():
+    # TRUE on frames 10, 150, 400 and 700; the window holds 200 frames. Frame 10 is still in the window when
+    # TRUE recurs at 150, so it is kept; the noise frames of that time are not.
+    rng = np.random.default_rng(7)
+    TRUE = cellmat(79, 79, 38)
+    T = RecurrenceTest(alpha=1e-12, n_null=4, sub_alpha=None)
+    ev = RecurrenceEvidence(recent=200, per_cluster=16)
+    _feed(T, ev, lambda i: TRUE if i in (10, 150, 400, 700) else rand_cell(rng), 900, rng)
+    from glint.multishot import same_lattice
+    voters = sorted(int(q[0, 0]) for q, cells in ev if any(same_lattice(c, TRUE) for c in cells))
+    assert voters == [10, 150, 400, 700], voters
+    assert 10 not in [int(q[0, 0]) for (_, q, _), _ in ev.recent]       # kept although out of the window
+
+
+def test_evidence_caps_each_recurring_cell():
+    rng = np.random.default_rng(8)
+    TRUE = cellmat(79, 79, 38)
+    T = RecurrenceTest(alpha=1e-300, n_null=4, sub_alpha=None)
+    ev = RecurrenceEvidence(recent=20, per_cluster=16)
+    _feed(T, ev, lambda i: TRUE, 300, rng)
+    assert len(ev.kept) == 1 and len(next(iter(ev.kept.values()))) == 16
+    assert len(ev) == 16 + 20 - len(set(range(16)) & set(range(280, 300))), len(ev)
 
 if __name__ == "__main__":
     fails = 0

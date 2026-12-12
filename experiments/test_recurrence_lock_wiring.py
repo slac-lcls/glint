@@ -179,6 +179,23 @@ def test_no_scrambled_search_after_the_recurrence_decision():
     assert d._blind and len(calls) == 15 and d._rec.n == n, (len(calls), d._rec.n, n)
 
 
+
+def test_recurrence_gate_evidence_is_bounded_on_a_stream_that_never_decides():
+    g = FakeGate(accept=True)
+    stub = Stub(3)
+    rng = np.random.default_rng(3)
+    with stubbed(stub):
+        d = StreamDriver(None, PANELS, 0.1, 1.3, (N, N), dtype=np.uint16, B=8, dmin=3.0, use_gpu=False,
+                         recurrence_alpha=1e-3, alias_gate=g)
+        from glint.recurrence import RecurrenceEvidence
+        ev = d._rec_gate_buf
+        assert isinstance(ev, RecurrenceEvidence) and ev.recent.maxlen == 1024 and ev.max_kept == 4096
+        d._rec_gate_buf = ev = RecurrenceEvidence(recent=100, per_cluster=8, max_kept=100)   # small, to see the cap
+        for _ in range(1500):
+            d.push_q(rng.normal(0, 0.05, (20, 3)))
+        assert d._blind and d._rec.decision is None, d.stats()
+        assert len(ev) <= 100 + 100 + 8, (len(ev), len(ev.kept), ev.n_evicted)
+
 if __name__ == "__main__":
     fails = 0
     for name, f in list(globals().items()):

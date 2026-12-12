@@ -257,10 +257,18 @@ class RecurrenceTest:
             if p * m * self.looks < self.alpha:
                 passing.append(dict(cell=self.cells[j], support=int(self.support[j]), null=c0, p=p, m=m,
                                     looks=self.looks, frames=self.n, cluster=int(j)))
-        # A proposal that passed and was deferred stays one: m and looks keep growing while it waits, so the same
-        # evidence could fail a later, stricter look and the deadline would then resolve nothing.
+        # A proposal that passed and was deferred stays one while its evidence holds: m and looks keep growing
+        # while it waits, so the same evidence could fail a later, stricter look and the deadline would then
+        # resolve nothing. Its p-value is recomputed on the current counts (scrambled copies may have matched
+        # it since) and held to the multiplicity it passed at; if that fails, the proposal is dropped.
         if self._deferred is not None and all(d["cluster"] != self._deferred["cluster"] for d in passing):
-            passing.append(self._deferred)
+            j = self._deferred["cluster"]
+            c0 = self.null_count(j)
+            p = recurrence_p(int(self.support[j]) - 1, c0, self.n_null)
+            if p * self._deferred["m"] * self._deferred["looks"] < self.alpha:
+                passing.append(dict(self._deferred, support=int(self.support[j]), null=c0, p=p, frames=self.n))
+            else:
+                self._deferred = None
         if not passing:
             return None
         if len(passing) > 1:

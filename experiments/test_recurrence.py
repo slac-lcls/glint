@@ -307,6 +307,30 @@ def test_deadline_resolves_a_proposal_that_no_longer_passes():
     assert same_lattice(R.decision["cell"], C) or same_lattice(R.decision["cell"], T), R.decision
 
 
+def test_deferred_proposal_is_dropped_when_scrambled_copies_catch_up():
+    """Same setup as the deadline test, but after the deferral the supercell keeps turning up on the scrambled
+    copies (four per frame): its current p-value is no longer below what it passed at, so nothing locks on
+    the saved proposal (Copilot on #285)."""
+    T = cellmat(79.33, 79.46, 38.41)
+    C = T @ np.diag([1, 1, 3])
+    rng = np.random.default_rng(5)
+    R = RecurrenceTest(n_null=4)
+    for _ in range(12):
+        c = rand_cell(rng)
+        for _ in range(2):
+            R.update([c], [[] for _ in range(4)])
+    for _ in range(2):
+        R.update([T], [[] for _ in range(4)])
+    while R._defer_n0 is None:
+        R.update([C], [[] for _ in range(4)])
+        assert R.n < 60
+    assert R.decision is None and R._deferred is not None
+    deadline = int(np.ceil(R.sub_patience * R._defer_n0))
+    while R.n < deadline + 5 and R.decision is None:
+        R.update([], [[C], [C], [C], [C]])               # the null now sees C on every copy
+    assert R.decision is None and R._deferred is None, (R.n, R.decision)
+
+
 def test_n_null_is_an_integer():
     assert type(RecurrenceTest(n_null=4.0).n_null) is int
     for bad in (0, 2.5, -1):

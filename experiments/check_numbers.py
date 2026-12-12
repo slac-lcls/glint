@@ -683,7 +683,8 @@ FACTS: dict[str, float | str] = {
     "hits_per_s":          3500.0,  # = rep_rate_hz * hit_rate
     "gpus_at_10pct":       0.6,     # = rep_rate_hz * hit_rate * fused_b120_ms/1000
     "xgandalf_blind_ms":   11542.0,  # CrystFEL DEFAULT settings (pitch 6, grad-desc 4)
-    "xgandalf_speedup":    449.0,   # = xgandalf_blind_ms / blind_ms
+    # xgandalf_speedup (449.0 = xgandalf_blind_ms / blind_ms, the "~450x") RETIRED 2026-12-11: the revised paper
+    # withdraws it and compares the two on r0016 (16x on medians). The rule xgandalf-450 rejects it.
     # Fast execution on this set: the same-host ratio 11.003 (job 37187585), the derived 1049 ms, the ~40x
     # (xgandalf_fast_speedup 40.8) and the one-core median 1137.7 ms (Slurm 41011531). RETIRED 2026-10-31 (S.M.'s
     # ruling): the fast-execution timing now rests on r0016 (j7_r0016_xgandalf_ms_median, 16x on medians).
@@ -1570,10 +1571,15 @@ RETIRED = [
     # theatre -- it raises the "checked N files" count and catches nothing.
     Rule("xgandalf-550", r"(?<![\d.])550\s*(?:×|x|\\times)",
          "550x is 11542/21.3 -- the xgandalf ratio taken against a RETIRED blind figure. "
-         "Against the current 26 ms it is ~450x. This one outlived its source by weeks in README.md",
-         "~450x"),
+         "The ~450x that replaced it is withdrawn as well: the paper compares the two on r0016, 16x on medians",
+         "16x (r0016: 452 ms on one CPU core against 27.5 ms on one A100)"),
     Rule("xgandalf-340", r"(?<![\d.])340\s*(?:×|x|\\times)",
-         "340x was 11542/34 (the pre-fusion blind figure); against the measured 26 ms it is ~450x", "~450x"),
+         "340x was 11542/34 (the pre-fusion blind figure); the ~450x that replaced it is withdrawn as well",
+         "16x (r0016: 452 ms on one CPU core against 27.5 ms on one A100)"),
+    Rule("xgandalf-450", r"(?<![\d.])4(?:49|50)\s*(?:×|x\b|\$?\\times)(?!\s*\$?\d)",
+         "~450x (11542/25.7) set CrystFEL's default xgandalf against the blind pipeline on a small benchmark; the "
+         "revised paper withdraws it and compares the two on r0016, 16x on medians",
+         "16x (r0016: 452 ms on one CPU core against 27.5 ms on one A100)", exempt=("withdrawn", "retired"), clause_exempt=True),
     # The pre-#165 fused-kernel family. obj_fused's candidate split (bit-exact) moved every one of
     # these on 2026-08-27, and they are exactly the kind that outlive their source -- 0.26 was quoted
     # in the abstract, two docs, three docstrings and four rules in THIS file. Retired together so a
@@ -2816,8 +2822,6 @@ def check_arithmetic() -> list[str]:
     close("stream_fps = 1000/stream_ms", float(F["stream_fps"]), 1000.0 / float(F["stream_ms"]))
     close("integ_speedup = before/after", float(F["integ_speedup"]),
           float(F["integ_before_ms"]) / float(F["integ_after_ms"]))
-    close("xgandalf_speedup = xgandalf_ms/blind_ms", float(F["xgandalf_speedup"]),
-          float(F["xgandalf_blind_ms"]) / float(F["blind_ms"]), tol=0.05)
     _r0016_strict_pct = round(100.0 * float(F["r0016_strict_of_hits"]) / float(F["r0016_hits"]), 1)
     if float(F["r0016_strict_pct"]) != _r0016_strict_pct:
         bad.append(f'  FACTS: r0016_strict_pct = {F["r0016_strict_pct"]}% but counts round to {_r0016_strict_pct}%')

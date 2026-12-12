@@ -20,8 +20,9 @@ instances on 32 cores indexes 340 of them at an effective 56 ms per frame, about
 
 All these counts use the paper's strict criterion: the correct lattice, with at least 25% of the peaks and at
 least 10 reflections matched. With the peaks scrambled to remove the lattice, blind GLINT passes it on none of
-the r0016 frames. With the cell supplied, 15% of them still pass, so on sparse frames read a known-cell yield
-against a scrambled control.
+the r0016 frames. Given a cell, it still passes on 15% of them with the reference cell and 17% with its own
+consensus cell, nearly all frames with fewer than 60 peaks, so on sparse frames read a known-cell yield against a
+scrambled control.
 
 **New here?** [`docs/onboarding.md`](docs/onboarding.md) has a short primer on *what crystallographic
 indexing is and what GLINT does*, plus how to set up, run, and contribute.

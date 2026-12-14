@@ -83,7 +83,7 @@ The underlying accuracy measurement stands: blind degrades monotonically as the 
 2200/1600/1100/700 → 84/80/76/65 of 120). The 70,400 starts are **load-bearing for generation**,
 consistent with the generation-limited diagnosis, not redundant.
 
-## Known-cell rescue — the gap to ffbidx is closed, and reversed
+## Known-cell rescue — 2× faster than ffbidx per frame, at a lower yield; slower at the same yield
 
 Listed as open work ("GPU-batch the rescue's candidate search to close the last ~4× gap to ffbidx")
 until issue #5 closed via PRs #14 / #15 / #16:
@@ -95,9 +95,8 @@ until issue #5 closed via PRs #14 / #15 / #16:
 | \+ fused CUDA kernels, B=32 (#16) | 0.33 |
 | \+ full batch B=120 (not a saturation point: 26% faster than B=64) | 0.17 |
 
-Against pipelined ffbidx (3.1 ms) that is ~**18× faster**, not 4× slower. `KC_FP=32` (#15) gives
-0.14 ms at B=120, rate-neutral. The table's rows are fp64 (`KC_FP=64`); fp32 has been the default since
-26 Sep 2026 (re-measured rate-identical on the 120 and the 480 on exclusive A100s), so set `KC_FP=64` to
+`KC_FP=32` (#15) gives 0.14 ms at B=120, rate-neutral. The table's rows are fp64 (`KC_FP=64`); fp32 has been the
+default since 26 Sep 2026 (re-measured rate-identical on the 120 and the 480 on exclusive A100s), so set `KC_FP=64` to
 reproduce them. All of these are lysozyme on the 4,096-direction anchor grid. A cell whose frames have
 L0·qmax > 25 (shortest axis × largest |q|) runs the 16,384 grid since review r2 (s4-02) and costs more per
 hit: the adaptive-grid commit (#14) measured 2.4 vs 1.85 ms/frame, before the fused kernels; not
@@ -108,6 +107,46 @@ block, so one block per frame made each thread walk 32-45 candidates serially. S
 candidate axis over `blockIdx.y` is **bit-exact** — `inl`/`sub` identical, `same_lattice` 120/120,
 rate (80,115) unchanged — and 1.54× faster at B=120 fp64. fp32 gains far less (1.14×), so the
 speedup is an fp64 result and should not be read as a deployment-precision claim.
+
+**Against ffbidx, measured on the same node (Dec 2026).** One exclusive A100 node (Slurm 49812617), the 480-frame
+set and r349 (816 frames), lysozyme cell given to both, and both scored with the same strict gate (same lattice, ≥ 10
+and ≥ 25 % of peaks matched). ffbidx is v1.1.3 through its C API:
+
+| | 480: ms/frame | 480: strict | r349: ms/frame | r349: strict |
+|---|---|---|---|---|
+| GLINT `index_fused`, B=120, fp64 | 0.149 | 308 | 0.145 | 555 |
+| GLINT `index_fused`, B=120, fp32 | 0.132 | 308 | 0.131 | 555 |
+| ffbidx, one persistent indexer | 2.27 | 373 | 2.31 | 632 |
+| ffbidx, 8 indexers on 8 CPU threads | 0.286 | 373 | 0.288 | 632 |
+
+So the fused engine is about **1.9× faster per frame** than ffbidx run on 8 threads (2.2× in fp32). Its strict yield
+is lower: 308 against 373 on the 480 and 555 against 632 on r349. Quote the two numbers together. ffbidx's time fell
+almost exactly in proportion to the thread count from 1 to 8 threads, and more threads were not measured.
+
+**The yield gap is not chance fits** (Slurm 49822171, same node class). Both engines were also run on four
+azimuth-scrambled copies of every frame (`scramble_azimuth`; same gate, same scorer, GLINT's cells written in
+ffbidx's format and re-scored, 0 disagreements):
+
+| | scrambled copies passing, 480 | r349 | by peak count, 480: < 60 / 60–149 / ≥ 150 |
+|---|---|---|---|
+| GLINT `index_fused` | 103 of 1920 (5.4 %) | 151 of 3264 (4.6 %) | 26.7 % / 0.9 % / 0 % |
+| ffbidx, 8 threads | 7 of 1920 (0.36 %) | 15 of 3264 (0.46 %) | 1.9 % / 0 % / 0 % |
+
+Chance fits live on sparse frames, and the fused engine makes far more of them there than ffbidx does. ffbidx's extra
+frames are mostly not sparse: on the 480 it indexes 84 frames the fused engine misses (31 with < 60 peaks, 42 with
+60–149, 11 with ≥ 150) and the fused engine indexes 19 that ffbidx misses. On r349 the counts are 119 and 42.
+
+At matched yield the order reverses. GLINT's deep known-cell search on every frame (`precise_arms.py`, arm A) gets
+379 of 480 at 0.942 ms per frame on the same node, so ffbidx on 8 threads (373, 0.286 ms) is 3.3× faster at 6 frames
+fewer; on r349, 634 at 0.875 ms against 632 at 0.288 ms, 3.0×. Arm A passes 8.5 % of scrambled copies (41 of 480), so
+some of its 379 are chance fits; a chance-corrected comparison with ffbidx needs the same construction on both
+sides and has not been made.
+
+The ~18× quoted here before compared the fused engine with a 3.1 ms "pipelined ffbidx" figure that has no committed
+harness. That ratio is withdrawn. ffbidx 0.11.0, the build installed on S3DF, cannot keep one indexer across frames:
+its C API re-pins the cell buffer on every call after the first and fails. Upstream fixed this in Nov 2024
+(c7477c2, in the v1.1.x releases). On 0.11.0, ffbidx only works by creating a new indexer per frame, which costs
+about 7.2 ms.
 
 ## M5 anneal — the CUDA-graph lever was overtaken
 

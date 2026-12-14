@@ -129,6 +129,16 @@ MUST_FIRE_12 = [
 ]
 MUST_NOT_FIRE_12 = ["the anneal is 12x faster than the numpy loop"]
 
+# ffbidx-18x (2026-12-14) carries an `exempt`, which scan() applies, so it is tested through scan().
+MUST_FIRE_18 = [
+    "the fused engine is ~18x faster than pipelined ffbidx",
+    "ffbidx is 18× slower than the fused engine",
+]
+MUST_NOT_FIRE_18 = [
+    "the triclinic grid costs 18x more than the default",
+    "The ~18× against a pipelined ffbidx quoted here before is withdrawn.",
+]
+
 
 def _check_via_scan(fire, silent, label):
     """Rules with `needs` conditions must be tested through scan(): they are applied by scan/_near,
@@ -164,13 +174,14 @@ def main():
            + _check(RULE38, MUST_FIRE_38, MUST_NOT_FIRE_38, "fused-fps-3800")
            + _check_via_scan(MUST_FIRE_AMB, MUST_NOT_FIRE_AMB, "subms-no-batch")
            + _check_via_scan(MUST_FIRE_RATIO, MUST_NOT_FIRE_RATIO, "ratio-100x")
-           + _check(RULE12, MUST_FIRE_12, MUST_NOT_FIRE_12, "ffbidx-12x"))
+           + _check(RULE12, MUST_FIRE_12, MUST_NOT_FIRE_12, "ffbidx-12x")
+           + _check_via_scan(MUST_FIRE_18, MUST_NOT_FIRE_18, "ffbidx-18x"))
     if bad:
         print(f"{len(bad)} failure(s)"); print("\n".join(bad)); return 1
     nf = (len(MUST_FIRE)+len(MUST_FIRE_16)+len(MUST_FIRE_TIE)+len(MUST_FIRE_38)
-          + len(MUST_FIRE_AMB)+len(MUST_FIRE_RATIO)+len(MUST_FIRE_12))
+          + len(MUST_FIRE_AMB)+len(MUST_FIRE_RATIO)+len(MUST_FIRE_12)+len(MUST_FIRE_18))
     ns = (len(MUST_NOT_FIRE)+len(MUST_NOT_FIRE_16)+len(MUST_NOT_FIRE_TIE)+len(MUST_NOT_FIRE_38)
-          + len(MUST_NOT_FIRE_AMB)+len(MUST_NOT_FIRE_RATIO)+len(MUST_NOT_FIRE_12))
+          + len(MUST_NOT_FIRE_AMB)+len(MUST_NOT_FIRE_RATIO)+len(MUST_NOT_FIRE_12)+len(MUST_NOT_FIRE_18))
     print(f"drift-rule battery OK -- {nf} fire, {ns} stay silent")
     return 0
 

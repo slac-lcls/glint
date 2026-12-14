@@ -162,6 +162,34 @@ def test_gate_is_asked_even_when_the_voters_left_its_buffer():
     assert d._blind and d._rec_gate_refused, d.stats()
 
 
+class RecordingGate:
+    def __init__(self):
+        self.voters = None
+
+    def confirm_frames(self, Mc, voters):
+        self.voters = list(voters)
+        return Mc
+
+
+def test_recurrence_voters_use_the_recurrence_tolerances():
+    # with relaxed recurrence_kw["same_kw"], recurrence counts frames whose cell is 8 % off the decision; the gate
+    # must see them as voters too. With same_lattice's defaults it saw none, abstained, and let the cell through
+    # unexamined (Copilot on #285). The vote path keeps the defaults.
+    g = RecordingGate()
+    with stubbed(Stub(1)):
+        d = StreamDriver(None, PANELS, 0.1, 1.3, (N, N), dtype=np.uint16, B=8, dmin=3.0, use_gpu=False,
+                         recurrence_alpha=1e-3, alias_gate=g,
+                         recurrence_kw=dict(same_kw=dict(rtol=0.15, ctol=0.06, vtol=0.40)))
+    q = np.random.default_rng(3).normal(0, 0.05, (20, 3))
+    off = np.asarray(TRUE, float) * 1.08
+    assert d._gate_lock(TRUE, None, buf=[(q, [off])]) is not None
+    assert g.voters is not None and len(g.voters) == 1, g.voters
+    g.voters = None
+    d._gate_buf = [(q, [off])]
+    d._gate_lock(TRUE, 3)                                # the vote: defaults, so the 8 % cell is no voter
+    assert g.voters is None, "the vote path must keep same_lattice's default tolerances"
+
+
 def test_no_scrambled_search_after_the_recurrence_decision():
     g = FakeGate(accept=False)
     stub = Stub(1)

@@ -268,7 +268,8 @@ class RecurrenceTest:
             if p * self._deferred["m"] * self._deferred["looks"] < self.alpha:
                 passing.append(dict(self._deferred, support=int(self.support[j]), null=c0, p=p, frames=self.n))
             else:
-                self._deferred = None
+                # dropped: the patience window was this proposal's, so the next deferral starts its own
+                self._deferred, self._defer_n0, self._deadline_looked = None, None, False
         if not passing:
             return None
         if len(passing) > 1:

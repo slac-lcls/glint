@@ -331,6 +331,40 @@ def test_deferred_proposal_is_dropped_when_scrambled_copies_catch_up():
     assert R.decision is None and R._deferred is None, (R.n, R.decision)
 
 
+def test_dropped_proposal_does_not_hand_its_deadline_to_the_next_one():
+    """After a deferred proposal is dropped, the next supercell must get its own patience window. Leaving the
+    first window's start in place made a later, unrelated supercell inherit an expired deadline and lock at its
+    first look, before its finer lattice had any time (Copilot on #285)."""
+    T = cellmat(79.33, 79.46, 38.41)
+    C = T @ np.diag([1, 1, 3])
+    rng = np.random.default_rng(5)
+    R = RecurrenceTest(n_null=4)
+    for _ in range(12):
+        c = rand_cell(rng)
+        for _ in range(2):
+            R.update([c], [[] for _ in range(4)])
+    for _ in range(2):
+        R.update([T], [[] for _ in range(4)])
+    while R._defer_n0 is None:
+        R.update([C], [[] for _ in range(4)])
+        assert R.n < 60
+    first_n0 = R._defer_n0
+    deadline = int(np.ceil(R.sub_patience * first_n0))
+    while R.n < deadline + 5 and R.decision is None:
+        R.update([], [[C], [C], [C], [C]])
+    assert R.decision is None and R._deferred is None, (R.n, R.decision)
+    # a second, unrelated lattice and its supercell, past the first window's deadline
+    T2 = cellmat(52.1, 61.7, 88.3)
+    C2 = T2 @ np.diag([1, 2, 1])
+    for _ in range(2):
+        R.update([T2], [[] for _ in range(4)])
+    while R.decision is None and (R._defer_n0 is None or R._defer_n0 == first_n0):
+        R.update([C2], [[] for _ in range(4)])
+        assert R.n < deadline + 200
+    assert R.decision is None, ("locked on the first look, on the old window", R.n, R.decision)
+    assert R._defer_n0 > first_n0, (R._defer_n0, first_n0)
+
+
 def test_n_null_is_an_integer():
     assert type(RecurrenceTest(n_null=4.0).n_null) is int
     for bad in (0, 2.5, -1):

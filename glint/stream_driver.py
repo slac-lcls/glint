@@ -1832,9 +1832,12 @@ class StreamDriver:
             return Mc
         if support is not None and support == self._gate_last_support:
             return None                                  # already refused on exactly these votes
-        voters = [(q, next(c for c in cells if same_lattice(c, Mc)))
+        # a recurrence decision clustered its frames under the recurrence's own tolerances (same_kw), so its
+        # voters are picked with the same ones; the vote keeps same_lattice's defaults
+        kw = self._rec.same_kw if recurrence and self._rec is not None else {}
+        voters = [(q, next(c for c in cells if same_lattice(c, Mc, **kw)))
                   for q, cells in buf
-                  if any(same_lattice(c, Mc) for c in cells)]
+                  if any(same_lattice(c, Mc, **kw) for c in cells)]
         if not voters and not recurrence:
             return Mc                                    # nothing to testify -> leave the vote alone
         Mg = self._alias_gate.confirm_frames(Mc, voters) if voters else None

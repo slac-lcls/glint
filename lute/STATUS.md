@@ -846,20 +846,34 @@ The serial GLINT integration does not have to wait for it.
 
     GLINT left `CUDA_VISIBLE_DEVICES` unchanged in every case.
 
-    **What this does not establish.** Identity comes from `cupy.cuda.Device(0).pci_bus_id`, which
-    queries the device without creating a context, so `nvidia-smi --query-compute-apps` reported no
-    process on any GPU in any of these runs. The claim is therefore that parent and worker **resolve
-    to the same physical GPU**, not that the reader **allocates** there under load.
+    **Checked by the driver** (S3DF jobs 49822198 and 49822313, 14 Dec 2026, `5a21ce4`, 2× A100,
+    `srun --mpi=pmix`). The runs above identified the device with `cupy.cuda.Device(0).pci_bus_id`,
+    which queries it without creating a context, so `nvidia-smi --query-compute-apps` reported no
+    process on any GPU and the driver never corroborated CuPy. Here the conda2 worker allocates
+    64 MB and holds it. A context outlives the call that made it, so the driver can still be asked
+    which GPU holds that PID:
+    - 2 ranks, `--gpus-per-task=1`: rank 0 on `0000:41:00.0` and rank 1 on `0000:81:00.0`, both
+      behind the identical mask `'0'`, and `nvidia-smi` names each rank's conda2 worker PID on that
+      rank's own GPU. Asked once by the worker and once by the parent, which agree.
+    - So the conda2 reader **allocates** on the rank's GPU, and not only resolves to it.
 
-    The `PS_PARALLEL` override is exercised: with the launcher exporting `PS_PARALLEL=mpi`
-    (job 43536000) the conda2 worker inherits `mpi`, and with nothing exported it inherits nothing,
-    so `xtc_qreader.py:46-50` has something real to override. That probe reads the value *before*
-    importing psana, so the post-import `"none"` is still source-verified rather than observed.
+    **The both-GPUs-visible case, through the conda2 reader.** Forcing `CUDA_VISIBLE_DEVICES=0,1`
+    inside the task, after Slurm has set its own, gives the mask `'0,1'` on both ranks, on two
+    different nodes. Both resolve to `0000:41:00.0` and the run stops with the launch fix. The 6 Nov
+    attempt used `--gpu-bind=none`, saw the mask `'1'`, and so tested the one-GPU collision twice.
+    Setting the mask inside the task is deterministic.
 
-    The "both ranks see both GPUs" case is **not** re-checked here. It was written into the 2-GPU run
-    and did not test what it was meant to: the step reported the mask `'1'` rather than `'0,1'`, so it
-    degenerated into a second copy of "two ranks on one GPU". Job 40623083 above covers that case at
-    the conda1 level; through the conda2 reader it remains unverified.
+    **The `PS_PARALLEL` override is observed.** With the launcher exporting `PS_PARALLEL=mpi` the
+    conda2 worker inherits `mpi`, and a call into the real `xtc_qreader.run_to_qframes` leaves
+    `PS_PARALLEL=none` behind, which is that override running before psana is imported. It is no
+    longer source-verified only.
+
+    **What this does not establish.** The real reader has not processed an event through this path.
+    `run_to_qframes` imported psana and overrode `PS_PARALLEL`, then stopped while fetching
+    calibration from `psdmint.sdf.slac.stanford.edu` with
+    `CERTIFICATE_VERIFY_FAILED: certificate has expired`; that certificate expired 1 Nov 2026. The
+    allocation recorded above is therefore a 64 MB probe allocation and not a peak-find under load.
+    Closing it needs the certificate renewed or a local calib directory, not a disabled TLS check.
 
     Under `--gpus-per-task=1` both tasks see the mask `'0'` on different GPUs, so the check has to
     use identity, not the string.

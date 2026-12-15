@@ -254,6 +254,15 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_lock_gate_wiring.py
 
+      # The opt-in recurrence lock (glint.recurrence): the test's own statistics, and its wiring into
+      # StreamDriver's blind warm-up -- a 1-in-60 cell the vote cannot lock, locked by recurrence.
+      - name: experiments/test_recurrence.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_recurrence.py
+      - name: experiments/test_recurrence_lock_wiring.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_recurrence_lock_wiring.py
+
       # The Laue-class operator registry (glint#180): group order/closure/inversion per class,
       # metric preservation on a cell of each system, and laue_ops("4/mmm") pinned element-for-
       # element against a frozen copy of the pre-#180 laue_ops_4mmm.

@@ -3,6 +3,18 @@
 Pull-request numbers refer to `slac-lcls/glint`. Measured figures live in `experiments/check_numbers.py --facts` and
 in the pages it guards; this file names what changed, not how much.
 
+## Unreleased
+
+### Streaming driver
+- `StreamDriver(recurrence_alpha=...)`: an opt-in second lock rule for low-hit-rate runs, where the vote's
+  pool-share gate cannot be met. A cell locks when it recurs as a frame's top blind candidate more often than
+  its own lattice recurs on azimuth-scrambled copies of the same frames, four per frame (`glint.recurrence`). Off by default.
+- The same rule checks a passing cell's finer lattices (index 2-4) before locking, so a supercell does not
+  lock in place of the cell it contains (`recurrence_kw`).
+- With `alias_gate` set, the frames kept for gating a recurrence decision are bounded
+  (`glint.recurrence.RecurrenceEvidence`): the last 1024 frames with a candidate, plus the first 64 voters of
+  each lattice seen on two or more frames, at most 4096 in all, least-supported lattice dropped first.
+
 ## v0.1.1 (2026-10-21)
 
 This is the version cited in the revised manuscript of *Real-time blind indexing by cross-frame consensus*

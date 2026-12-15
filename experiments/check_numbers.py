@@ -1679,9 +1679,11 @@ RETIRED = [
     # The gap may wrap a line but not cross a sentence end or a blank line, so a hard wrap cannot hide the
     # claim and a match cannot reach into the next sentence; and the exemption is
     # clause-scoped, so a withdrawn mention cannot cover a separate live claim beside it (Copilot, #288).
+    # Groups v/v2 mark the RATIO: the exemption is judged in the ratio's clause, not where the match starts,
+    # or "The old ffbidx comparison was withdrawn, but ... 18x faster" is exempted by the first clause.
     Rule("ffbidx-18x",
-         r"(?<![\d.])18\s*(?:×|x|\\times)(?=(?:(?![.!?;]\s|\n\s*\n)[\s\S]){0,80}(?:ffbidx|pipelined))"
-         r"|(?:ffbidx|pipelined)(?:(?![.!?;]\s|\n\s*\n)[\s\S]){0,80}?(?<![\d.])18\s*(?:×|x|\\times)",
+         r"(?P<v>(?<![\d.])18\s*(?:×|x|\\times))(?=(?:(?![.!?;]\s|\n\s*\n)[\s\S]){0,80}(?:ffbidx|pipelined))"
+         r"|(?:ffbidx|pipelined)(?:(?![.!?;]\s|\n\s*\n)[\s\S]){0,80}?(?P<v2>(?<![\d.])18\s*(?:×|x|\\times))",
          "18x was a 3.1 ms 'pipelined ffbidx' (no committed harness) over 0.17 ms; withdrawn 2026-12-14",
          "~1.9x against ffbidx v1.1.3 on 8 threads, same node (Slurm 49812617), at 308 vs 373 strict",
          exempt=("withdrawn", "WITHDRAWN", "retired", "RETIRED"), clause_exempt=True),
@@ -2802,14 +2804,20 @@ def scan(path: Path, text: str) -> list[str]:
     for group, rules in (("RETIRED", RETIRED), ("OVERCLAIM", OVERCLAIM), ("AMBIGUOUS", AMBIGUOUS)):
         for rule in rules:
             for m in rule._rx.finditer(norm):
-                _exempted = (_in_clause(norm, m.start(), rule.exempt, rule._rx)
+                # A rule may name the retired VALUE with group v (or v2, for its other ordering); the
+                # exemption is then judged where the value is, not where the match starts -- a match
+                # that opens on the comparator in an earlier, retired clause must not inherit that
+                # clause's exemption (Copilot review of #288). Rules without those groups: unchanged.
+                at = next((m.start(g) for g in ("v", "v2")
+                           if g in rule._rx.groupindex and m.start(g) >= 0), m.start())
+                _exempted = (_in_clause(norm, at, rule.exempt, rule._rx)
                              if rule.clause_exempt
-                             else _near(norm, m.start(), rule.exempt, rule.window))
+                             else _near(norm, at, rule.exempt, rule.window))
                 _rx_gate = rule._rx if rule.clause_exempt else None
                 if not _exempted and rule.exempt_after:
-                    _exempted = _after_match(norm, m.start(), rule.exempt_after, _rx_gate)
+                    _exempted = _after_match(norm, at, rule.exempt_after, _rx_gate)
                 if not _exempted and rule.exempt_before:
-                    _exempted = _before_match(norm, m.start(), rule.exempt_before, _rx_gate)
+                    _exempted = _before_match(norm, at, rule.exempt_before, _rx_gate)
                 if (rule.exempt or rule.exempt_after or rule.exempt_before) and _exempted:
                     continue
                 if rule.needs and _near(norm, m.start(), rule.needs, rule.window):

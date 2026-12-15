@@ -137,6 +137,8 @@ MUST_FIRE_18 = [
     "ffbidx is beaten\nby 18x here.",
     # a withdrawn mention must not cover a separate live claim beside it (Copilot, #288)
     "The old 18x comparison against ffbidx is withdrawn. The fused engine is 18x faster than ffbidx.",
+    # the reverse match opens on the retired clause's "ffbidx"; the exemption must follow the 18x (Copilot, #288)
+    "The old ffbidx comparison was withdrawn, but the fused engine is still 18x faster than ffbidx.",
 ]
 MUST_NOT_FIRE_18 = [
     "the triclinic grid costs 18x more than the default",

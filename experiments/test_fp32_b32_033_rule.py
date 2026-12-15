@@ -133,10 +133,15 @@ MUST_NOT_FIRE_12 = ["the anneal is 12x faster than the numpy loop"]
 MUST_FIRE_18 = [
     "the fused engine is ~18x faster than pipelined ffbidx",
     "ffbidx is 18× slower than the fused engine",
+    "The fused engine is 18x faster than\nffbidx.",                 # hard wrap (Copilot, #288)
+    "ffbidx is beaten\nby 18x here.",
+    # a withdrawn mention must not cover a separate live claim beside it (Copilot, #288)
+    "The old 18x comparison against ffbidx is withdrawn. The fused engine is 18x faster than ffbidx.",
 ]
 MUST_NOT_FIRE_18 = [
     "the triclinic grid costs 18x more than the default",
     "The ~18× against a pipelined ffbidx quoted here before is withdrawn.",
+    "ffbidx was slow there.\n\nThe 18x figure is for the triclinic grid.",  # no reach across a paragraph
 ]
 
 

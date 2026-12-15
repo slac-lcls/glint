@@ -142,8 +142,8 @@ fewer; on r349, 634 at 0.875 ms against 632 at 0.288 ms, 3.0×. Arm A passes 8.5
 some of its 379 are chance fits; a chance-corrected comparison with ffbidx needs the same construction on both
 sides and has not been made.
 
-The ~18× quoted here before compared the fused engine with a 3.1 ms "pipelined ffbidx" figure that has no committed
-harness. That ratio is withdrawn. ffbidx 0.11.0, the build installed on S3DF, cannot keep one indexer across frames:
+The ~18× quoted here before is withdrawn. It compared the fused engine with a 3.1 ms "pipelined ffbidx" figure that
+has no committed harness. ffbidx 0.11.0, the build installed on S3DF, cannot keep one indexer across frames:
 its C API re-pins the cell buffer on every call after the first and fails. Upstream fixed this in Nov 2024
 (c7477c2, in the v1.1.x releases). On 0.11.0, ffbidx only works by creating a new indexer per frame, which costs
 about 7.2 ms.

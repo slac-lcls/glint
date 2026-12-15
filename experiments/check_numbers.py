@@ -1671,17 +1671,20 @@ RETIRED = [
     # precedes the number. Same one-directional gap as the fp32 pairing rules further down --
     # a retired value must not be able to hide behind sentence structure.
     Rule("ffbidx-12x",
-         r"(?<![\d.])12\s*(?:×|x|\\times)(?=[^\n]{0,80}(?:ffbidx|pipelined))"
-         r"|(?:ffbidx|pipelined)[^\n]{0,80}?(?<![\d.])12\s*(?:×|x|\\times)",
+         r"(?<![\d.])12\s*(?:×|x|\\times)(?=(?:(?![.!?;]\s|\n\s*\n)[\s\S]){0,80}(?:ffbidx|pipelined))"
+         r"|(?:ffbidx|pipelined)(?:(?![.!?;]\s|\n\s*\n)[\s\S]){0,80}?(?<![\d.])12\s*(?:×|x|\\times)",
          "12x was a 3.1 ms 'pipelined ffbidx' over 0.26 ms; that comparator is withdrawn (rule ffbidx-18x)",
          "~1.9x against ffbidx v1.1.3 on 8 threads, same node (Slurm 49812617), at 308 vs 373 strict"),
     # Same retirement one step later: the ~18x was the same unharnessed 3.1 ms over 0.17 ms. Both orderings.
+    # The gap may wrap a line but not cross a sentence end or a blank line, so a hard wrap cannot hide the
+    # claim and a match cannot reach into the next sentence; and the exemption is
+    # clause-scoped, so a withdrawn mention cannot cover a separate live claim beside it (Copilot, #288).
     Rule("ffbidx-18x",
-         r"(?<![\d.])18\s*(?:×|x|\\times)(?=[^\n]{0,80}(?:ffbidx|pipelined))"
-         r"|(?:ffbidx|pipelined)[^\n]{0,80}?(?<![\d.])18\s*(?:×|x|\\times)",
+         r"(?<![\d.])18\s*(?:×|x|\\times)(?=(?:(?![.!?;]\s|\n\s*\n)[\s\S]){0,80}(?:ffbidx|pipelined))"
+         r"|(?:ffbidx|pipelined)(?:(?![.!?;]\s|\n\s*\n)[\s\S]){0,80}?(?<![\d.])18\s*(?:×|x|\\times)",
          "18x was a 3.1 ms 'pipelined ffbidx' (no committed harness) over 0.17 ms; withdrawn 2026-12-14",
          "~1.9x against ffbidx v1.1.3 on 8 threads, same node (Slurm 49812617), at 308 vs 373 strict",
-         exempt=("withdrawn", "WITHDRAWN", "retired", "RETIRED")),
+         exempt=("withdrawn", "WITHDRAWN", "retired", "RETIRED"), clause_exempt=True),
     Rule("speedup-160", r"(?<![\d.])160\s*(?:×|x|\\times)",
          "the scalar->GPU blind ratio follows 2342/26, not 2342/15", "~90x"),
     # Two traps here, both live for months. (1) HARD-CODED PROSE DRIFTS. This rule named 76%/71%, the

@@ -3,6 +3,16 @@
 Pull-request numbers refer to `slac-lcls/glint`. Measured figures live in `experiments/check_numbers.py --facts` and
 in the pages it guards; this file names what changed, not how much.
 
+## Unreleased
+
+### Fixed
+- Peak finding (`peakfinder_v4` default fp64 kernel, `peakfinder9` kernel): the local background variance
+  squared the ring mean after rounding it to float, so on a high background with low noise the variance, the
+  SNR and the peak flags changed with a constant pedestal, and some rings clamped to zero variance. It now uses
+  the accumulator-precision mean. The opt-in shifted fp32 kernel (`PFV4_FP32=1`) was not affected.
+- Both finders write `sub = 0` at pixels that are not valid, so an infinite pixel no longer leaves an infinite
+  `sub`. No peak list changes: `sub` was only summed over valid pixels.
+
 ## v0.1.1 (2026-10-21)
 
 This is the version cited in the revised manuscript of *Real-time blind indexing by cross-frame consensus*

@@ -90,15 +90,16 @@ _PF9_SRC = "#define GLINT_FINITE(v) ((v) <= 3.402823466e+38f && (v) >= -3.402823
                 s+=g*v; sq+=g*v*v; nn+=g; }
             }
           }
-          float mu = nn>0.5 ? (float)(s/nn) : 0.0f;
-          float vv = nn>0.5 ? (float)(sq/nn - (double)mu*mu) : 0.0f; if(vv<0.0f) vv=0.0f;
+          double mb = nn>0.5 ? s/nn : 0.0;          // the variance uses this fp64 mean, never the float `mu`:
+          float mu = (float)mb;                     // squaring a rounded mean costs ~2*mu*ulp(mu) of variance
+          float vv = nn>0.5 ? (float)(sq/nn - mb*mb) : 0.0f; if(vv<0.0f) vv=0.0f;
           float sg = sqrtf(vv); int valid = (good[idx]>0.5f) && GLINT_FINITE(Ic) && (nn>0.5) && (sg>min_sig);
           float sb = Ic - mu; float sn = valid ? sb/(sg+1e-12f) : 0.0f;
           int islm = 1;                 // local max over the GOOD, finite pixels of the (2*lmr+1) neighbourhood
           for(int dy=-lmr; dy<=lmr && islm; ++dy){ int y=yy+dy; if(y<0||y>=H) continue;
             for(int dx=-lmr; dx<=lmr; ++dx){ int x=xx+dx; if(x<0||x>=W) continue;
               int j=y*W+x; if(good[j]>0.5f && GLINT_FINITE(I[j]) && I[j] > Ic){ islm=0; break; } } }
-          snr[idx]=sn; sub[idx]= sb>0.0f? sb:0.0f; var[idx]=vv;
+          snr[idx]=sn; sub[idx]= (valid && sb>0.0f)? sb:0.0f; var[idx]=vv;   // finite wherever I is not
           cand[idx]  = (valid && sn>min_snr_peak) ? 1 : 0;
           ismax[idx] = (valid && islm && sn>min_snr_big && sb>min_pon) ? 1 : 0;
         }"""
@@ -203,7 +204,7 @@ class PeakFinder9:
         ismax = valid & (I >= ndi.maximum_filter(xp.where(g, I, -xp.inf), size=lm)) \
             & (snr > p["min_snr_biggest_pix"]) & (sub > p["min_peak_over_neighbour"])
         cand = valid & (snr > p["min_snr_peak_pix"])
-        return snr, xp.clip(sub, 0.0, None), sig * sig, cand, ismax
+        return snr, xp.where(valid, xp.clip(sub, 0.0, None), 0.0), sig * sig, cand, ismax
 
     def _stats_gpu(self, I):
         """Front-end via the single fused fp32 kernel -> same five arrays (as views of persistent buffers)."""

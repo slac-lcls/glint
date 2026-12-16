@@ -82,7 +82,7 @@ def _stream_photon_eV(wavelength_A, geom_energy, geom_wavelength_A=None):
 
 
 def _load_frames(args):
-    """Return (frames [list of (N,3) q in 1/A], images [list of {image,event}])."""
+    """Return (frames [list of (N,3) q in 1/A], images [list of {image,event}, and clen_m [m] with --images or --peaks])."""
     from glint.geom import clean_frames, parse_geom, read_crystfel_peaks, peaks_to_q
     if args.qframes:
         from glint.glint_fast import load
@@ -112,6 +112,10 @@ def _load_frames(args):
         for ch in chunks:
             frames.append(peaks_to_q(ch["peaks"], geom, wavelength_A=args.wavelength))
             images.append({"image": ch["image"] or "glint.cxi", "event": ch["event"]})
+        if images:                                               # the distance every frame was indexed at
+            from glint.predict import _common_clen_m
+            clen = _common_clen_m(geom["panels"], geom.get("global", {}))
+            images = [{**im, "clen_m": clen} for im in images]
     # Every route, --qframes included: drop NaN/inf and zero-length rows before --min-peaks counts them
     # (glint.geom.q_rows_ok). --images and --peaks already did; a clean frame is the same object.
     frames = clean_frames(frames)
@@ -321,7 +325,8 @@ def main():
             _pnames = [p["name"] for p in _panels]
             _clen = literal_clen_m(clen_spec_of(_panels, _g, args.geom))     # None for an HDF5 path
             # integrate_cxi gives each integrated frame its own photon_eV / clen_m, and its chunk header
-            # uses those. These run-level values reach only the chunks with no integrated crystal;
+            # uses those; a frame with no crystal brings its clen_m from _load_frames. The run-level energy
+            # reaches only the chunks with no integrated crystal, and the run-level clen_m is a fallback.
             # --wavelength wins over the .geom there too, as it does in integration (#241).
             stats["n_written"] = write_stream_integrated(
                 results, args.out, geom_text=open(args.geom).read(),

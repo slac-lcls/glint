@@ -809,27 +809,27 @@ def _panel_slab(p):
 
 
 def _common_clen_m(panels, glob):
-    """The run's clen [m]: a shared panel value, else the global key or first panel's own.
+    """The run's clen [m]: the global key if a panel uses it, else the first clen that a panel states.
 
     geom.peaks_to_q indexes each panel at its own clen + coffset, with clen 0 when there is none. Prediction
     has to use the same z, so a .geom without a global clen must not fall back to a number of its own: it
     fell back to 0.1 m here, and frames indexed at 0.25 m were integrated at 0.1 m (glint review r3 C-03)."""
-    clen = glob.get("clen")
-    own = [p["clen"] for p in panels.values() if "clen" in p]
-    if own and len(own) == len(panels) and len(set(own)) == 1:
-        clen = own[0]
-    elif clen is None or isinstance(clen, str):
-        clen = next(iter(own), 0.0)
-    if isinstance(clen, str):
-        raise ValueError(f"`clen = {clen}` is not a plain number of metres, and the --peaks route has no data file "
+    given = glob.get("clen")
+    own = [p.get("clen", 0.0 if given is None else given) for p in panels.values()]
+    text = next((c for c in own or [given] if isinstance(c, str)), None)
+    if text is not None:
+        raise ValueError(f"`clen = {text}` is not a plain number of metres, and the --peaks route has no data file "
                          f"to read it from. Write the distance in the .geom, e.g. `clen = 0.12`.")
-    return float(clen)
+    if given is not None and (given in own or not own):
+        return float(given)
+    return float(next((p["clen"] for p in panels.values() if "clen" in p), 0.0))
 
 
 def panels_from_geom(geom):
     """Convert an ``fftindex.geom.parse_geom()`` result into the panel dicts predict_spots/project_q
     want (same flat-panel model, different key names). Returns (panels, clen_m). A panel whose own clen
-    differs from clen_m carries the difference in its coffset, so clen_m + coffset is its z.
+    differs from clen_m carries the difference in its coffset, so clen_m + coffset is its z. A panel with no
+    clen at all, own or global, is at clen 0, as geom.peaks_to_q indexes it.
 
     ``slab`` is the panel's index along a 3-D dataset's leading axis, from its integer ``dimN``
     key, or None for a plain 2-D layout -- what lets ``integrate_spots_stack`` integrate an
@@ -837,12 +837,13 @@ def panels_from_geom(geom):
     g = geom.get("global", {})
     clen = _common_clen_m(geom["panels"], g); coff = float(g.get("coffset", 0.0)); res_g = float(g.get("res", 1.0))
     from glint.geom import panel_corner
+    unset = g.get("clen", 0.0)                          # what a panel without its own clen is indexed at
     panels = []
     for nm, p in geom["panels"].items():
         cx, cy = panel_corner(nm, p)                    # names the block instead of KeyError 'corner_x'
         panels.append(dict(name=nm, fs=np.array([p["fsx"], p["fsy"]]), ss=np.array([p["ssx"], p["ssy"]]),
                            res=float(p.get("res", res_g)), cx=float(cx), cy=float(cy),
-                           coffset=float(p.get("coffset", coff)) + (float(p.get("clen", clen)) - clen),
+                           coffset=float(p.get("coffset", coff)) + (float(p.get("clen", unset)) - clen),
                            min_fs=int(p["min_fs"]), max_fs=int(p["max_fs"]),
                            min_ss=int(p["min_ss"]), max_ss=int(p["max_ss"]),
                            slab=_panel_slab(p)))
@@ -1206,7 +1207,7 @@ def integrate_cxi(results, geom_path, wavelength_A=None, dmin=2.0, tol=0.006, ha
     # review of #183). Same all-or-nothing construction as integrate_frames.
     _slabs = [_panel_slab(p) for p in panels]
     panel_slabs = _slabs if len(panels) > 1 and all(s is not None for s in _slabs) else None
-    clen_spec, en_spec = clen_spec_of(panels, glob, geom_path), glob.get("photon_energy")
+    clen_spec, en_spec = clen_spec_of(panels, glob, geom_path, clen_scale), glob.get("photon_energy")
     data_key = data_key or glob.get("data", "/entry_1/data_1/data")   # explicit arg > .geom `data` key > default
     handles = {}
     def _h5(p):

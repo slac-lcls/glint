@@ -46,8 +46,8 @@ def ring_qmask(panels, clen_m, wavelength_A, cell6, shape, qlow=None, tol=0.003,
 
     Built with the SAME peaks_to_q geometry as the peak bridge, so mask and peaks are in exact registration.
     qlow: keep only shells with |q| <= qlow (low-order rings -- the sparse, spatially-inner, robust regime).
-    tol: annulus half-width [1/A], >= the peak-position error. Off-panel pixels (NaN q) are False. Built ONCE
-    per run (geometry ~fixed; per-event lambda jitter is absorbed by tol)."""
+    tol: annulus half-width [1/A], >= the peak-position error. Off-panel pixels (NaN q) are False. The
+    caller rebuilds it when the distance moves (lute_bridge.RING_CLEN_TOL); per-event lambda jitter is absorbed by tol."""
     H, W = int(shape[0]), int(shape[1])
     ss, fs = np.mgrid[0:H, 0:W]
     qpx = peaks_to_q(fs.ravel().astype(float), ss.ravel().astype(float), panels, clen_m, wavelength_A)

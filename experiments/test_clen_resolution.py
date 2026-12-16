@@ -10,13 +10,23 @@ WHAT IT CHECKS, on one synthetic .cxi with stored peaks at a true distance of 0.
   * a distance that cannot be read raises ValueError naming the clen, from the peak bridge, from the
     --ring-focus mask and from integrate_cxi;
   * prediction on the --peaks route uses the z each panel was indexed at;
+  * a distance that cannot be read is reported when no frame has enough peaks to index, too, and one bad reading on
+    a blank frame does not stop the other frames;
+  * panels are compared under clen_scale=, which overrides their units;
+  * the --ring-focus mask follows the distance from event to event;
+  * the stream states each frame's distance with --images and --peaks, with and without --integrate and for frames
+    with no crystal (the CLI runs here with the search stubbed, so no torch is needed);
   * parse_geom alone still accepts a .geom without clen (the xtc route supplies the distance itself).
 
 NumPy + h5py, no torch. Run: PYTHONPATH=. python experiments/test_clen_resolution.py
 """
+import contextlib
+import io
 import os
+import re
 import sys
 import tempfile
+from unittest import mock
 
 import numpy as np
 
@@ -26,6 +36,7 @@ import h5py                                                                     
 
 from glint import geom as G                                                       # noqa: E402
 from glint import lute_bridge as LB                                               # noqa: E402
+from glint import ring_mask as RM                                                 # noqa: E402
 from glint.lattice import cell_to_Ar                                              # noqa: E402
 from glint.predict import integrate_cxi, panels_from_geom                         # noqa: E402
 
@@ -69,6 +80,9 @@ BAD = {
     "an HDF5 path that is not in the file": dict(clen="clen = /LCLS/detector_1/EncoderValue"),
     "a unit CrystFEL does not have": dict(clen="clen = 12 cm"),
     "panels at different clen": dict(p0="p0/clen = 0.12", p1="p1/clen = 0.13"),
+    "a number that is not finite": dict(clen="clen = nan"),
+    "an HDF5 value that is not finite": dict(clen="clen = /LCLS/enc_nan"),
+    "an HDF5 array with no entry for the event": dict(clen="clen = /LCLS/enc_other"),
 }
 
 
@@ -77,6 +91,8 @@ def make_cxi(d):
     with h5py.File(cxi, "w") as f:
         f["/entry_1/data_1/data"] = RNG.poisson(5.0, (2, N, N)).astype(np.float32)
         f["/LCLS/enc_mm"] = np.array([120.0, 120.0]); f["/LCLS/enc_m"] = np.array([0.12, 0.12])
+        f["/LCLS/enc_nan"] = np.array([np.nan, np.nan]); f["/LCLS/enc_other"] = np.full((2, 3), 120.0)
+        f["/LCLS/enc_scan"] = np.array([120.0, 240.0]); f["/LCLS/enc_jitter"] = np.array([120.0, 120.01])
         f["/entry_1/result_1/nPeaks"] = np.array([30, 30])
         f["/entry_1/result_1/peakXPosRaw"] = PK[..., 0]; f["/entry_1/result_1/peakYPosRaw"] = PK[..., 1]
         f["/entry_1/result_1/peakTotalIntensity"] = RNG.uniform(1, 2, (2, 30))
@@ -136,11 +152,196 @@ def test_unit_and_explicit_scale(d, cxi):
     check("clen_scale= is applied as given", np.abs(fr[0] - true_q(0)).max() < 1e-9)
 
 
+def test_unreadable_distance_with_few_peaks(d, cxi):
+    few = os.path.join(d, "few.cxi")
+    with h5py.File(cxi, "r") as a, h5py.File(few, "w") as b:
+        for k in ("entry_1", "LCLS"):
+            a.copy(k, b)
+        b["/entry_1/result_1/nPeaks"][...] = 3
+        b["/entry_1/data_1/data"][...] = 0
+    for name, kw in BAD.items():
+        g = put(d, **kw)
+        for pf in ("stored", "v4"):
+            check(f"refused with too few peaks in every frame, {pf}: {name}",
+                  *refused(lambda: LB.frames_from_cxi(few, g, peakfinder=pf)))
+    fr, _ = LB.frames_from_cxi(few, put(d, clen="clen = 0.12"), peakfinder="stored")
+    check("a readable distance: frames with too few peaks still come back empty", [len(q) for q in fr] == [0, 0], fr)
+
+
+def test_bad_reading_on_one_frame(d, cxi):
+    """A frame with no readable distance is harmless when it is blank, and an error when it has peaks to index."""
+    nan, g = np.nan, put(d, clen="clen = /enc mm")
+
+    def make(name, n_peaks, enc):
+        path = os.path.join(d, name)
+        with h5py.File(cxi, "r") as a, h5py.File(path, "w") as b:
+            a.copy("entry_1", b)
+            b["/entry_1/result_1/nPeaks"][...] = n_peaks
+            b["/enc"] = np.array(enc)
+        return path
+
+    def read(path, **k):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            fr, im = LB.frames_from_cxi(path, g, **{"peakfinder": "stored", **k})
+        return [len(q) for q in fr], [i.get("clen_m") for i in im], err.getvalue()
+    bad_blank = make("a.cxi", [30, 0], [120.0, nan])
+    size, clen, err = read(bad_blank)
+    check("NaN on a blank frame: the run goes on and says so",
+          size == [30, 0] and clen == [0.12, None] and "1 event(s)" in err and "clen" in err, (size, clen, err))
+    check("NaN on a frame with peaks: refused", *refused(lambda: read(make("b.cxi", [30, 30], [120.0, nan]))))
+    good, blank = make("good.cxi", [30, 30], [120.0, 120.0]), make("blank.cxi", [0, 0], [nan, nan])
+    for name, files, stops in (("a good file and a blank one", (good, blank), False), ("only blank ones", (blank, blank), True)):
+        lst = os.path.join(d, "f.lst")
+        with open(lst, "w") as f:
+            f.write("\n".join(files) + "\n")
+        stopped, why = refused(lambda: read(lst))
+        check(f"a .lst of {name}, no readable distance in the blank: {'refused' if stops else 'runs'}", stopped == stops, why)
+    for rf in (None, ((60, 70, 80, 90, 90, 90), 0.15)):                           # the finder route: peaks on event 0 only
+        calls = []
+
+        def finder(img, mask=None, **k):
+            calls.append(mask)
+            m = 30 if len(calls) == 1 else 0
+            return dict(x=PK[0][:m, 0], y=PK[0][:m, 1])
+        with mock.patch.object(LB, "_get_finder", lambda n: finder):
+            size, clen, err = read(bad_blank, peakfinder="v4", ring_focus=rf)
+        check(f"the same with the peak finder{', --ring-focus' if rf else ''}", size == [30, 0] and clen == [0.12, None], (size, clen))
+
+
+def test_explicit_scale_compares_panels(d, cxi):
+    two = dict(p0="p0/clen = 0.12 m", p1="p1/clen = 120 mm")                     # one distance, two under a scale
+    for name, fn in (("peaks", lambda g, s: LB.frames_from_cxi(cxi, g, peakfinder="stored", clen_scale=s)),
+                     ("--integrate", lambda g, s: integrate_cxi(results(cxi), g, dmin=3.0, clen_scale=s))):
+        check(f"{name}: clen_scale= makes 0.12 m and 120 mm two distances, refused", *refused(lambda: fn(put(d, **two), 1e-3)))
+        check(f"{name}: without it they are one", not refused(lambda: fn(put(d, **two), None))[0])
+        same = dict(p0="p0/clen = 120 m", p1="p1/clen = 120 mm")                 # and the reverse
+        check(f"{name}: clen_scale= makes 120 m and 120 mm one distance", not refused(lambda: fn(put(d, **same), 1e-3))[0])
+        path = dict(p0="p0/clen = /LCLS/enc_mm mm", p1="p1/clen = /LCLS/enc_mm")  # one dataset, read two ways
+        check(f"{name}: clen_scale= replaces the unit after an HDF5 path", not refused(lambda: fn(put(d, **path), 1e-3))[0])
+        check(f"{name}: without it that unit counts, refused", *refused(lambda: fn(put(d, **path), None)))
+
+
+def test_ring_focus_follows_the_distance(d, cxi):
+    cell, real = (60, 70, 80, 90, 90, 90), RM.ring_qmask
+    for name, key, want in (("a distance that moves", "/LCLS/enc_scan", [0.12, 0.24]),
+                            ("encoder noise of 10 um", "/LCLS/enc_jitter", [0.12]),
+                            ("a constant distance", "/LCLS/enc_mm", [0.12])):
+        built, used = [], []
+
+        def build(pans, clen, *a, **k):
+            built.append((clen, real(pans, clen, *a, **k)))
+            return built[-1][1]
+
+        def finder(img, mask=None, **k):
+            used.append(mask)
+            return dict(x=np.zeros(0), y=np.zeros(0))
+        with mock.patch.object(RM, "ring_qmask", build), mock.patch.object(LB, "_get_finder", lambda n: finder):
+            LB.frames_from_cxi(cxi, put(d, clen=f"clen = {key} mm"), ring_focus=(cell, 0.15))
+        check(f"ring masks built, {name}", np.allclose([c for c, _ in built], want, atol=1e-12) and len(built) == len(want),
+              [c for c, _ in built])
+        check(f"each event is searched on its own distance's mask, {name}",
+              len(used) == 2 and np.array_equal(used[0], built[0][1]) and np.array_equal(used[1], built[-1][1]))
+        if len(want) == len(built) == 2:
+            check("the two masks differ", not np.array_equal(built[0][1], built[1][1]))
+
+
+def test_ring_mask_tolerance_uses_the_panel_z(d, cxi):
+    """The mask is rebuilt by the change of clen + coffset, and of the nearest panel, with clen and coffset of either sign."""
+    for name, steps, kw, n in (("1% of z", [120.0, 121.2], {}, 2),
+                               ("0.12% of z with a coffset of opposite sign", [-450.0, -449.85], dict(coffset="coffset = 0.57"), 2),
+                               ("0.04% of one panel's z, 0.5% of the near one's", [120.0, 120.05],
+                                dict(p1="p1/coffset = -0.11"), 2),
+                               ("0.02% of z", [120.0, 120.024], {}, 1)):
+        with h5py.File(cxi, "a") as f:
+            f.pop("/LCLS/step", None); f["/LCLS/step"] = np.array(steps)
+        built = []
+        with mock.patch.object(RM, "ring_qmask", lambda pans, clen, *a, **k: (built.append(clen), np.ones((N, N), bool))[1]), \
+                mock.patch.object(LB, "_get_finder", lambda n: lambda img, **k: dict(x=np.zeros(0), y=np.zeros(0))):
+            LB.frames_from_cxi(cxi, put(d, clen="clen = /LCLS/step mm", **kw), ring_focus=((60, 70, 80, 90, 90, 90), 0.15))
+        check(f"a step of {name}: {n} mask(s)", len(built) == n, built)
+
+
+def test_ring_focus_on_a_panel_stack(d, cxi):
+    """(event, slab, ss, fs) data with a bad-pixel mask: each slab of each event gets its own rings, bad pixels out."""
+    cell, S, path = (60, 70, 80, 90, 90, 90), N // 2, os.path.join(d, "stack.cxi")
+    scan, good = [0.12, 0.16, 0.20], RNG.random((2, N, S)) > 0.1
+    with h5py.File(path, "w") as f:
+        f["/entry_1/data_1/data"] = np.zeros((3, 2, N, S), np.float32)
+        f["/mask"] = (~good).astype(np.int32); f["/enc"] = np.array(scan)
+    g = os.path.join(d, "stack.geom")
+    with open(g, "w") as f:
+        f.write(f"photon_energy = {EV}\nres = 5000\ncoffset = 0.0\nclen = /enc m\ndata = /entry_1/data_1/data\nmask = /mask\n"
+                "mask_good = 0\ndim0 = %\n" + "".join(
+                    f"p{k}/dim1 = {k}\np{k}/min_fs = 0\np{k}/max_fs = {S - 1}\np{k}/min_ss = 0\np{k}/max_ss = {N - 1}\n"
+                    f"p{k}/corner_x = {k * S - S}\np{k}/corner_y = {-S}\np{k}/fs = +1.0x +0.0y\np{k}/ss = +0.0x +1.0y\n"
+                    for k in (0, 1)))
+    used, pans = [], LB.parse_geom(g)[0]
+    with mock.patch.object(LB, "_get_finder", lambda n: lambda img, mask=None, **k: (used.append(mask), dict(x=np.zeros(0), y=np.zeros(0)))[1]):
+        LB.frames_from_cxi(path, g, ring_focus=(cell, 0.15))
+    want = [RM.ring_qmask([pans[k]], z, WL, cell, (N, S), qlow=0.15) & good[k] for z in scan for k in (0, 1)]
+    check("(precondition) the masks differ between slabs and between distances",
+          not np.array_equal(want[0], want[1]) and not np.array_equal(want[0], want[2]))
+    check("ring masks on a panel stack: every event and slab", len(used) == 6 and all(map(np.array_equal, used, want)), len(used))
+
+
+def headers(d, args, mode="sparse"):
+    """Run the CLI with the search stubbed (event 0 gets a crystal, event 1 none) -> camera lengths in the stream."""
+    try:
+        import torch                                                              # noqa: F401
+    except ImportError:
+        sys.modules["torch"] = mock.MagicMock()                                   # the search is stubbed below
+    from glint import glint_cli, hybrid_stream as H
+    M, first = cell_to_Ar(60, 70, 80, 90, 90, 90), true_q(0)[0]
+
+    def nbest(q, k):                                                              # event 0 by its first peak's azimuth
+        return [(M, 30.0)] if abs(q[0, 0] * first[1] - q[0, 1] * first[0]) < 1e-6 else []
+    out = os.path.join(d, "o.stream")
+    argv = ["glint", *args, "-o", out, "--mode", mode, *(["--cell", "60 70 80 90 90 90"] if mode == "sparse" else [])]
+    with mock.patch.object(H, "index_blind_nbest", nbest), mock.patch.object(H, "index_known_gpu_cell", lambda *a, **k: None), \
+            mock.patch("glint.glint_fast.index_blind_cluster_seeded", lambda q, *a, **k: (nbest(q, 1) or [(None, 0)])[0][0]), \
+            mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
+        glint_cli.main()
+    with open(out) as f:
+        text = f.read()
+    return ([float(v) for v in re.findall(r"average_camera_length = (\S+) m", text)],
+            re.findall(r"indexed_by = (\S+)", text))
+
+
+def test_stream_states_the_distance(d, cxi):
+    peaks = os.path.join(d, "peaks.stream")
+    img = [os.path.join(d, f"e{i}.h5") for i in range(2)]
+    with open(peaks, "w") as f:
+        for i in range(2):
+            with h5py.File(img[i], "w") as h:
+                h["/entry_1/data_1/data"] = np.full((N, N), 5.0, np.float32)
+            f.write(f"----- Begin chunk -----\nImage filename: {img[i]}\nEvent: //0\nPeaks from peak search\n"
+                    "  fs/px   ss/px (1/d)/nm^-1   Intensity  Panel\n"
+                    + "".join(f"{a:.8f} {b:.8f} 1.0 100.0 p0\n" for a, b in PK[i])
+                    + "End of peak list\n----- End chunk -----\n")
+    for name, kw, want in (("120 mm", dict(clen="clen = 120 mm"), [0.12, 0.12]),
+                           ("an HDF5 path that moves", dict(clen="clen = /LCLS/enc_scan mm"), [0.12, 0.24]),
+                           ("per panel", GOOD["the same clen on every panel"], [0.12, 0.12])):
+        for extra in ([], ["--integrate", "--int-dmin", "3"]):
+            got = headers(d, ["--images", cxi, "--geom", put(d, **kw), "--peakfinder", "stored", *extra])
+            check(f"--images {' '.join(extra[:1])} header, crystal and no crystal: {name}", got == (want, ["file", "none"]), got)
+    got = headers(d, ["--images", cxi, "--geom", put(d, clen="clen = /LCLS/enc_scan mm"), "--peakfinder", "stored"], mode="dense")
+    check("--images --mode dense header, crystal and no crystal", got == ([0.12, 0.24], ["file", "none"]), got)
+    for name, kw in (("first panel with no clen, distance in coffset", dict(p0="p0/coffset = 0.12", p1="p1/clen = 0.12")),
+                     ("global", dict(clen="clen = 0.12")), ("per panel", GOOD["the same clen on every panel"]),
+                     ("panels that override a global clen", GOOD["panels that override a global clen"])):
+        for extra in ([], ["--integrate", "--int-dmin", "3", "--image-dir", d]):
+            got = headers(d, ["--peaks", peaks, "--geom", put(d, **kw), *extra])
+            check(f"--peaks {' '.join(extra[:1])} header, crystal and no crystal: {name}", got == ([0.12, 0.12], ["file", "none"]), got)
+
+
 def test_peaks_route_predicts_where_it_indexed(d, cxi):
     for name, kw in {"global clen": dict(clen="clen = 0.12"), "clen on every panel": GOOD["the same clen on every panel"],
                      "panels at different clen": BAD["panels at different clen"],
                      "panels that override a global HDF5 path": dict(clen="clen = /LCLS/enc_m", p0="p0/clen = 0.12",
                                                                      p1="p1/clen = 0.12"),
+                     "one panel with no clen, its distance in coffset": dict(p0="p0/clen = 0.12", p1="p1/coffset = 0.12"),
+                     "the same, first panel": dict(p0="p0/coffset = 0.12", p1="p1/clen = 0.12"),
                      "no clen, distance in coffset": dict(coffset="coffset = 0.12")}.items():
         g = G.parse_geom(put(d, **kw))
         try:

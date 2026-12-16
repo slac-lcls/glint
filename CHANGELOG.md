@@ -12,6 +12,13 @@ in the pages it guards; this file names what changed, not how much.
   different `clen` are refused on this route.
 - `--peaks --integrate`: a `.geom` with `clen` only per panel was indexed at that distance and integrated at 0.1 m.
   Both now use the panel's own value, and the stream header states it.
+  A panel with no `clen` of its own and no global one is integrated at 0 plus its `coffset`, where it was indexed.
+- `--images` and `--peaks`: every chunk of the stream states the `clen` its frame was read at. Without `--integrate`
+  it said 0.15 m, and with it, frames without a crystal did when `clen` is an HDF5 path.
+- `--images` names a `clen` that cannot be read when all frames have too few peaks to index. The run used to end in
+  "no frames". A bad reading on a blank frame of a run that has others to index is counted on stderr.
+- `--images --ring-focus` follows a distance that changes from event to event. The mask was made at the first event's.
+- `frames_from_cxi` and `integrate_cxi` compare panels under `clen_scale` when it is given.
 
 ### Streaming driver
 - `StreamDriver(recurrence_alpha=...)`: an opt-in second lock rule for low-hit-rate runs, where the vote's

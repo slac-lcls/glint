@@ -23,3 +23,10 @@ How to read them:
   one-GPU collision. Step C of `gap.sbatch` is the both-GPUs-visible case.
 - **Step D did not allocate.** The reader stopped on an expired calibration-server certificate, and `nvidia-smi` lists
   no process. Its `worker_allocates_on_parent: true` only means the device resolved.
+
+Two limits of the scripts, left as they ran because they are the record of these jobs. Fix both before reusing them:
+- **PIDs are matched by prefix.** `g256_worker.py`, `probe_gap.py` and `probe_real_reader.py` take the first
+  `nvidia-smi` row that starts with the worker's PID, so 123 would also match 12345. Every PID matched in these logs
+  is exact: 12 of 12 in the two `gap_*.out` files, and none was matched in the 6 Nov logs.
+- **`peaks_total` would read 0.** `g256_worker.py` sums a `counts` field that `run_to_qframes` does not return; the
+  per-frame arrays are in `peaks`. No run here got that far, so the number is in none of the logs.

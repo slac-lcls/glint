@@ -166,7 +166,7 @@ def _escalation_config(escalate):
 
 def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, cascade=None,
                  alias_gate=None, triage_topk=None, escalate=None, select="first", laue=None,
-                 alias_fold=False):
+                 alias_fold=False, vote=None):
     """Fully-blind hybrid. (1) N-BEST blind-index every frame (top-`nbest` distinct cells, not just
     argmax). (2) consensus over the POOLED N-best hypotheses (aliases scatter, truth clusters ->
     sturdier cell). (3) per frame pick the highest-scored N-best cell consistent with the consensus
@@ -196,11 +196,19 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
     known-cell search runs on EVERY frame and the frame keeps whichever consensus-consistent candidate (its
     N-best cells, then the known-cell fit) matches the most peaks (matched_strict; ties keep that order). On
     the cxidb-17 480 set this took 366 to 370 (exp/joint-ceiling RESULTS.md, "ADMM-lite round 0"); see
-    experiments/select_matched/ for the preregistered check. It costs one known-cell search per frame."""
+    experiments/select_matched/ for the preregistered check. It costs one known-cell search per frame.
+
+    `vote` replaces the consensus of step (2) for a caller that holds only part of the run's frames
+    (experiments/xtc_bridge/glint_xtc_mpi.py: one shard per MPI rank). It is called once, with this call's pooled
+    hypotheses as [(event, cell), ...], and returns (Mc or None, support, n_pool, consensus_detail) for the whole
+    run. It is not called when Mc_known is given. The triage and alias options look at this call's frames only,
+    so they cannot be combined with it."""
     if select not in SELECTS:
         raise ValueError(f"hybrid_index(select=...): one of {SELECTS}, got {select!r}")
     if alias_fold and alias_gate is None:
         raise ValueError("hybrid_index(alias_fold=True) needs an alias_gate to decide the pairs")
+    if vote is not None and (triage_topk or alias_gate is not None):
+        raise ValueError("hybrid_index(vote=...) cannot be combined with triage_topk or alias_gate")
     esc_cfg = _escalation_config(escalate)
     # Drop NaN/inf and zero-length rows (glint.geom.q_rows_ok) once, here, so the N-best, the rescue, the
     # gates and the written peaks all see the same rows. One NaN row (a peak on no .geom panel, kept by the
@@ -222,6 +230,8 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
     vote_idx = list(range(n))          # bound on BOTH branches; the known-cell path never votes
     if Mc_known is not None:
         Mc, support = np.asarray(Mc_known, float), -1
+    elif vote is not None:                                       # the caller votes over every shard's hypotheses
+        Mc, support, n_pool, consensus_detail = vote([(images[i]["event"], c) for i in vote_idx for c, _ in NB[i]])
     else:                                                        # consensus over the POOLED hypotheses
         # TRIAGE (opt-in). The streaming path votes over the top-`warm_topk` frames by peak count
         # (warmup_batch); this path has always pooled EVERY frame, which is the worse position to be

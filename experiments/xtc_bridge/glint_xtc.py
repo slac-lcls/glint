@@ -272,16 +272,21 @@ def stream_records(results, out, geom_text, zdist=None, wavelength=0.0):
     return recs
 
 
-def index_and_write(out, args, out_path, report=True):
+def index_and_write(out, args, out_path, report=True, vote=None):
     """Index the reader's q-frames (blind, or --cell known) in conda1/torch and write a CrystFEL
     .stream. Always writes a valid (possibly header-only) stream so an empty shard still produces a
-    mergeable part. Returns (results, stats, n_indexed)."""
+    mergeable part. Returns (results, stats, n_indexed).
+
+    `vote` is hybrid_index's: the MPI wrapper passes it so that a blind run takes one vote over all ranks. It is
+    a collective call there, so a blind shard with no frames calls it too, with no hypotheses."""
     from glint.stream import write_stream
     # The .geom is optional on this route (psana's own pixel coords are the fallback), but when one
     # was given it must reach the writer -- without a geometry block CrystFEL cannot open the file.
     geom_text = open(args.geom).read() if getattr(args, "geom", None) else None
     frames = [np.asarray(q, float) for q in out["qframes"]]
     if not frames:
+        if vote is not None and not args.cell:
+            vote([])
         if not getattr(args, "integrate", False):
             geom_text = stream_geometry(geom_text, args.zdist)
         n_idx = write_stream([], out_path, geom_text=geom_text)   # header-only, valid empty stream
@@ -292,7 +297,7 @@ def index_and_write(out, args, out_path, report=True):
         from glint.lattice import cell_to_Ar
         Mc_known = cell_to_Ar(*[float(x) for x in " ".join(args.cell).split()])
     images = [{"image": f"xtc://{args.exp}_r{args.run}", "event": e} for e in out["events"]]
-    results, stats = hybrid_index(frames, images, Mc_known=Mc_known, nbest=args.nbest)
+    results, stats = hybrid_index(frames, images, Mc_known=Mc_known, nbest=args.nbest, vote=vote)
     if getattr(args, "integrate", False):
         # Pass 2 must predict each event at the wavelength pass 1 built its q with. The psana1 reader
         # returns those as `lams`, aligned with `events`; a reader without them leaves the map empty

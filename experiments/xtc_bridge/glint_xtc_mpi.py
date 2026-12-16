@@ -3,7 +3,13 @@
 The per-rank body IS glint_xtc (read -> peak-find -> blind index -> .stream); this only shards events
 across ranks and merges the partial streams. That is exactly how a LUTE / slurm SFX indexing task
 scales (each rank an event slice, Concat at the end), so wrapping glint_xtc this way turns "works on a
-run" into "scales like indexamajig", for both data eras and with no change to the indexing itself.
+run" into "scales like indexamajig", for both data eras.
+
+Without --cell the run takes ONE consensus vote: every rank sends its frames' blind hypotheses to rank 0,
+rank 0 votes over all of them in event order, and every rank then picks and rescues its own frames with
+that cell. So N ranks reach the cell, or the refusal, that one rank reaches on the same frames, and rank 0
+logs it. With --cell there is no vote. A rank that raises aborts the whole job (MPI_Abort), because the
+other ranks would otherwise wait for it forever in the vote or the final gather.
 
     # -n = ranks = event shards. Pin ONE GPU per rank so each rank's peak-find + index (and, for xtc2,
     # the conda2 bridge worker it spawns and shares an env with) land on a distinct device.
@@ -228,6 +234,41 @@ def concat_streams(part_paths, out_path):
     return nchunks
 
 
+def run_vote(comm):
+    """The vote= callable for one blind run (see glint.hybrid_stream.hybrid_index): one consensus over the
+    hypotheses of every rank. Collective: every rank must call it once, a rank with no frames with [].
+
+    Rank 0 votes and broadcasts, so the ranks cannot differ. It sorts by event first (the sort is stable, so
+    each frame keeps its own N-best order): that is the order a single rank pools in, and the vote can
+    depend on the order when two groups tie."""
+    def vote(hypotheses):
+        shards = comm.gather(hypotheses, root=0)
+        decision = None
+        if comm.Get_rank() == 0:
+            from glint.multishot import CONSENSUS_MIN_FRAC, CONSENSUS_MIN_LEAD, consensus_cell
+            pool = [c for _, c in sorted((h for shard in shards for h in shard), key=lambda h: h[0])]
+            detail = {}
+            Mc, support = consensus_cell(pool, min_frac=CONSENSUS_MIN_FRAC, min_lead=CONSENSUS_MIN_LEAD,
+                                         detail=detail)
+            decision = (Mc, support, len(pool), detail)
+            print(vote_line(*decision, len(shards)), flush=True)
+        return comm.bcast(decision, root=0)
+    return vote
+
+
+def vote_line(Mc, support, n_pool, detail, nranks):
+    """Rank 0's log line for the run's one vote: the cell, or why it was refused."""
+    of = f"support {support} of {n_pool} hypotheses pooled from {nranks} ranks"
+    if Mc is not None:
+        import numpy as np
+        edges = " ".join(f"{e:.1f}" for e in sorted(np.linalg.norm(Mc, axis=0)))
+        return f"[glint_xtc_mpi] consensus cell: {edges} A, {of}"
+    from glint.running_consensus import refusal_reason
+    why = refusal_reason(detail) if detail.get("failed") else "no valid cell in the pool"
+    return (f"[glint_xtc_mpi] consensus REFUSED: {of} -- {why}; every rank writes each frame's own top-1 cell, "
+            f"NO rescue")
+
+
 def build_parser():
     """glint_xtc's parser plus this wrapper's options. Needs no MPI, so --help text is testable on CPU."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))  # import sibling glint_xtc + readers
@@ -249,8 +290,25 @@ def main(argv=None):
     comm = MPI.COMM_WORLD
     rank, size = comm.Get_rank(), comm.Get_size()
 
-    args = build_parser().parse_args(argv)   # also puts this directory on sys.path
-    import glint_xtc
+    parsing = False
+    try:
+        parser = build_parser()              # also puts this directory on sys.path; imports glint_xtc
+        parsing = True
+        args = parser.parse_args(argv)
+        parsing = False
+        return run_ranks(comm, args)
+    except BaseException as e:   # SystemExit too: --integrate refuses with sys.exit, possibly on one rank only
+        if size > 1 and not (parsing and isinstance(e, SystemExit)):   # --help or a bad flag exits every rank alike
+            import traceback
+            sys.stderr.write(f"[glint_xtc_mpi] rank {rank} failed; aborting all {size} ranks\n{traceback.format_exc()}")
+            sys.stderr.flush()
+            comm.Abort(1)
+        raise
+
+
+def run_ranks(comm, args):
+    """Check the placement, then read, index and merge. Collective; main() aborts the job when it raises on any rank."""
+    rank, size = comm.Get_rank(), comm.Get_size()
     if not args.exp:
         if rank == 0:
             sys.stderr.write("set --exp or GLINT_EXP (the beamtime id is not committed)\n")
@@ -268,10 +326,20 @@ def main(argv=None):
     if problems:
         return 2
 
+    return index_shards(comm, args)
+
+
+def index_shards(comm, args):
+    """Read and index this rank's shard, then merge the parts on rank 0. Collective; main() aborts the job when
+    it raises on any rank."""
+    import glint_xtc
+    rank, size = comm.Get_rank(), comm.Get_size()
+
     # each rank reads + indexes its event shard into a partial stream
     out = glint_xtc.read_qframes(args, rank=rank, nranks=size, verbose=(rank == 0))
     part = f"{args.out}.rank{rank:04d}"
-    _, _, n_idx = glint_xtc.index_and_write(out, args, part, report=False)
+    _, _, n_idx = glint_xtc.index_and_write(out, args, part, report=False,
+                                             vote=None if args.cell else run_vote(comm))
 
     # gather per-rank counts; rank 0 concatenates the partials in rank order and reports the totals
     counts = comm.gather((rank, out["n_sent"], n_idx, out["n_events"], out["n_skipped_wl"]), root=0)

@@ -420,6 +420,25 @@ def test_a_panel_at_no_distance_is_refused(d, cxi):
         check(f"--peaks --min-peaks 0, blank frames only, {kw['clen']}: {'refused' if stops else 'runs'}", stopped == stops, why)
 
 
+def test_peaks_route_needs_no_pixel_bounds(d, cxi):
+    """A single-panel .geom may leave out min_fs etc. Indexing never needed them, so reading its distance may not either."""
+    peaks, geom = os.path.join(d, "nb.stream"), os.path.join(d, "nb.geom")
+    with open(peaks, "w") as f:
+        for pk in (PK[0], PK[1][:0]):                                             # one frame with peaks, one blank
+            f.write("----- Begin chunk -----\nImage filename: x.h5\nEvent: //0\nPeaks from peak search\n"
+                    "  fs/px   ss/px (1/d)/nm^-1   Intensity  Panel\n"
+                    + "".join(f"{a:.8f} {b:.8f} 1.0 100.0 p0\n" for a, b in pk) + "End of peak list\n----- End chunk -----\n")
+    for lines, want in (("clen = 0.12", [0.12, 0.12]), ("p0/clen = 0.12", [0.12, 0.12]), ("coffset = 0.12", [0.0, 0.0]),
+                        ("clen = 0", None), ("", None), ("clen = 0.12\ncoffset = -0.12", None), ("clen = /LCLS/enc_mm", None)):
+        with open(geom, "w") as f:
+            f.write(f"photon_energy = {EV}\nres = 5000\n{lines}\np0/corner_x = {-N // 2}\np0/corner_y = {-N // 2}\n"
+                    "p0/fs = +1.0x +0.0y\np0/ss = +0.0x +1.0y\n")
+        got = []
+        stopped, why = refused(lambda: got.append(headers(d, ["--peaks", peaks, "--geom", geom, "--min-peaks", "0"])))
+        check(f"--peaks, no pixel bounds, {lines.splitlines() or 'no clen'}: {'refused' if want is None else 'runs'}",
+              stopped if want is None else got == [(want, ["file", "none"])], (got, why))
+
+
 def test_unknown_distance_is_not_stated(d, cxi):
     """--min-peaks 0 keeps a blank frame whose encoder cannot be read; its chunk said 0.15 m."""
     path = os.path.join(d, "unknown.cxi")

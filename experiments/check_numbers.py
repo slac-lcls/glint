@@ -1526,6 +1526,10 @@ class Rule:
     needs_all: tuple[tuple[str, ...], ...] = ()  # each any-of group must have a nearby match
     exempt: tuple[str, ...] = ()     # a match is OK when one of these is nearby (e.g. "LEGACY")
     window: int = 240                # how far to look for `needs` / `exempt`, in characters
+    # If set, a match counts only when one of these stands within 80 characters of it, on either side, in the
+    # same sentence (line wraps allowed). The pattern then names only the value, so every occurrence of the
+    # value is judged on its own and none can use up the comparator another one needs.
+    comparator: tuple[str, ...] = ()
     # Scope `exempt` to the CLAUSE containing the match instead of the character window. The
     # window form lets one properly-retired mention exempt a SEPARATE live claim in the same
     # paragraph -- "The previously quoted N*=32 does not reproduce. The reconstructed protocol
@@ -1676,17 +1680,14 @@ RETIRED = [
          "12x was a 3.1 ms 'pipelined ffbidx' over 0.26 ms; that comparator is withdrawn (rule ffbidx-18x)",
          "~1.9x against ffbidx v1.1.3 on 8 threads, same node (Slurm 49812617), at 308 vs 373 strict"),
     # Same retirement one step later: the ~18x was the same unharnessed 3.1 ms over 0.17 ms. Both orderings.
-    # The gap may wrap a line but not cross a sentence end or a blank line, so a hard wrap cannot hide the
-    # claim and a match cannot reach into the next sentence; and the exemption is
-    # clause-scoped, so a withdrawn mention cannot cover a separate live claim beside it (Copilot, #288).
-    # Groups v/v2 mark the RATIO: the exemption is judged in the ratio's clause, not where the match starts,
-    # or "The old ffbidx comparison was withdrawn, but ... 18x faster" is exempted by the first clause.
-    Rule("ffbidx-18x",
-         r"(?P<v>(?<![\d.])18\s*(?:×|x|\\times))(?=(?:(?![.!?;]\s|\n\s*\n)[\s\S]){0,80}(?:ffbidx|pipelined))"
-         r"|(?:ffbidx|pipelined)(?:(?![.!?;]\s|\n\s*\n)[\s\S]){0,80}?(?P<v2>(?<![\d.])18\s*(?:×|x|\\times))",
+    # `comparator`, not a two-ordering pattern: that consumed the one "ffbidx" with the first 18x, so "The ffbidx
+    # ratio of 18x is withdrawn, but the fused engine is still 18x faster" passed. The exemption is clause-scoped,
+    # so a withdrawn mention cannot cover a separate live claim beside it (both from Copilot's review of #288).
+    Rule("ffbidx-18x", r"(?<![\d.])18\s*(?:×|x|\\times)",
          "18x was a 3.1 ms 'pipelined ffbidx' (no committed harness) over 0.17 ms; withdrawn 2026-12-14",
          "~1.9x against ffbidx v1.1.3 on 8 threads, same node (Slurm 49812617), at 308 vs 373 strict",
-         exempt=("withdrawn", "WITHDRAWN", "retired", "RETIRED"), clause_exempt=True),
+         exempt=("withdrawn", "WITHDRAWN", "retired", "RETIRED"), clause_exempt=True,
+         comparator=("ffbidx", "pipelined")),
     Rule("speedup-160", r"(?<![\d.])160\s*(?:×|x|\\times)",
          "the scalar->GPU blind ratio follows 2342/26, not 2342/15", "~90x"),
     # Two traps here, both live for months. (1) HARD-CODED PROSE DRIFTS. This rule named 76%/71%, the
@@ -2703,6 +2704,18 @@ def _near(hay: str, pos: int, words: tuple[str, ...], window: int) -> bool:
 _CLAUSE_END = re.compile(r"[.?!](?=\s|$)|[,;:]")     # see Rule.clause_exempt for why each is here
 
 
+_SENTENCE_BREAK = re.compile(r"[.!?;](?=\s)|\n\s*\n")
+
+
+def _beside(hay: str, lo: int, hi: int, words: tuple[str, ...], reach: int = 80) -> bool:
+    """Is one of `words` within `reach` characters of hay[lo:hi], before or after, in the same sentence?"""
+    before = _SENTENCE_BREAK.split(hay[:lo])[-1]
+    after = _SENTENCE_BREAK.split(hay[hi:], maxsplit=1)[0]
+    pad = max(map(len, words))
+    near = (before[-(reach + pad):] + "\0" + after[:reach + pad]).lower()
+    return any(w.lower() in near for w in words)
+
+
 def _in_clause(hay: str, pos: int, words: tuple[str, ...], rx: "re.Pattern | None" = None) -> bool:
     """Like _near, but the segment is the CLAUSE containing `pos` (see Rule.clause_exempt).
 
@@ -2804,20 +2817,16 @@ def scan(path: Path, text: str) -> list[str]:
     for group, rules in (("RETIRED", RETIRED), ("OVERCLAIM", OVERCLAIM), ("AMBIGUOUS", AMBIGUOUS)):
         for rule in rules:
             for m in rule._rx.finditer(norm):
-                # A rule may name the retired VALUE with group v (or v2, for its other ordering); the
-                # exemption is then judged where the value is, not where the match starts -- a match
-                # that opens on the comparator in an earlier, retired clause must not inherit that
-                # clause's exemption (Copilot review of #288). Rules without those groups: unchanged.
-                at = next((m.start(g) for g in ("v", "v2")
-                           if g in rule._rx.groupindex and m.start(g) >= 0), m.start())
-                _exempted = (_in_clause(norm, at, rule.exempt, rule._rx)
+                if rule.comparator and not _beside(norm, m.start(), m.end(), rule.comparator):
+                    continue
+                _exempted = (_in_clause(norm, m.start(), rule.exempt, rule._rx)
                              if rule.clause_exempt
-                             else _near(norm, at, rule.exempt, rule.window))
+                             else _near(norm, m.start(), rule.exempt, rule.window))
                 _rx_gate = rule._rx if rule.clause_exempt else None
                 if not _exempted and rule.exempt_after:
-                    _exempted = _after_match(norm, at, rule.exempt_after, _rx_gate)
+                    _exempted = _after_match(norm, m.start(), rule.exempt_after, _rx_gate)
                 if not _exempted and rule.exempt_before:
-                    _exempted = _before_match(norm, at, rule.exempt_before, _rx_gate)
+                    _exempted = _before_match(norm, m.start(), rule.exempt_before, _rx_gate)
                 if (rule.exempt or rule.exempt_after or rule.exempt_before) and _exempted:
                     continue
                 if rule.needs and _near(norm, m.start(), rule.needs, rule.window):

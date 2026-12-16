@@ -139,11 +139,16 @@ MUST_FIRE_18 = [
     "The old 18x comparison against ffbidx is withdrawn. The fused engine is 18x faster than ffbidx.",
     # the reverse match opens on the retired clause's "ffbidx"; the exemption must follow the 18x (Copilot, #288)
     "The old ffbidx comparison was withdrawn, but the fused engine is still 18x faster than ffbidx.",
+    # a withdrawn 18x must not use up the only "ffbidx" that a later live 18x is measured against
+    "The ffbidx ratio of 18x is withdrawn, but the fused engine is still 18x faster.",
+    "Over ffbidx the old 18x is withdrawn, but the new engine is 18x faster.",
+    "Pipelined FFBIDX is 18x slower.",
 ]
 MUST_NOT_FIRE_18 = [
     "the triclinic grid costs 18x more than the default",
     "The ~18× against a pipelined ffbidx quoted here before is withdrawn.",
     "ffbidx was slow there.\n\nThe 18x figure is for the triclinic grid.",  # no reach across a paragraph
+    "The triclinic grid costs 18x more. We ran ffbidx v1.1.3 on the same node.",  # nor across a sentence
 ]
 
 

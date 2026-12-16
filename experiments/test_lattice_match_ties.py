@@ -1,0 +1,104 @@
+"""same_lattice and its copies give one verdict per lattice, whichever reduced basis buerger_reduce returns.
+
+WHY THIS EXISTS (review r3, finding D-01). A reduced basis is the three shortest independent lattice vectors, and
+it is not unique when vectors tie in length. A face-centered cubic lattice has six shortest pairs, so refinement
+noise decides between |cos| (0.5, 0.5, 0.5) and (0, 0.5, 0.5); rhombohedral cells with c/a above about 2.45 and
+some body-centered orthorhombic cells have the same ties. same_lattice compared the sorted |cos| of one basis
+each, so it called right cells wrong: hybrid_index dropped correctly indexed frames and the consensus split one
+lattice in two. The same comparison accepted some different lattices, because sorting |cos| loses the signs and
+which angle belongs to which axes.
+
+The truth here comes from how each pair is made (an integer change of basis, or not), never from the fingerprint.
+
+  PYTHONPATH=. python experiments/test_lattice_match_ties.py      # exit 0 = all pass  (numpy only)
+"""
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from glint import alias_gate, lattice                                   # noqa: E402
+from glint.lattice import cell_to_Ar, random_rotation                   # noqa: E402
+from glint.multishot import consensus_cell, same_lattice                # noqa: E402
+from glint.recurrence import fingerprint, matches                       # noqa: E402
+from glint.running_consensus import RunningConsensus                    # noqa: E402
+
+FAILS = []
+
+
+def check(name, ok, detail=""):
+    print(f"  {'ok  ' if ok else 'FAIL'}  {name}{'  ' + str(detail) if detail != '' else ''}", flush=True)
+    if not ok:
+        FAILS.append(name)
+
+
+F = .5 * np.array([[0, 1, 1], [1, 0, 1], [1, 1, 0.]])
+I = .5 * np.array([[-1, 1, 1], [1, -1, 1], [1, 1, -1.]])
+
+
+def hR(a, c):
+    return np.column_stack([[a / 2, a / (2 * 3 ** .5), c / 3], [-a / 2, a / (2 * 3 ** .5), c / 3],
+                            [0, -a / 3 ** .5, c / 3]])
+
+
+TIED = [("cF a=80", 80 * F), ("hR 60/180", hR(60, 180)), ("hR 60/300", hR(60, 300)),
+        ("oI 50/70/90", np.diag([50., 70, 90]) @ I)]
+PLAIN = [("cP 60", 60 * np.eye(3)), ("cI a=66", 66 * I), ("tP 79/79/38", np.diag([79., 79, 38])),
+         ("hP 60/60/100", cell_to_Ar(60, 60, 100, 90, 90, 120)), ("hR 60/120", hR(60, 120)),
+         ("aP 50/60/70/80/85/95", cell_to_Ar(50, 60, 70, 80, 85, 95))]
+rng = np.random.default_rng(3)
+_U = [u for u in rng.integers(-1, 2, (3000, 3, 3)) if abs(round(np.linalg.det(u))) == 1]
+
+
+def copies(M, n, noise=0.002):
+    """n crystals of lattice M: random orientation, random integer basis, `noise` relative error on the cell."""
+    return [random_rotation(rng) @ M @ (np.eye(3) + rng.normal(0, noise, (3, 3))) @ _U[rng.integers(len(_U))]
+            for _ in range(n)]
+
+
+print("noisy copies of one lattice match its cell and each other, in both argument orders")
+for name, M in TIED + PLAIN:
+    X = copies(M, 60)
+    ref = sum(same_lattice(x, M) and same_lattice(M, x) for x in X)
+    pair = sum(same_lattice(a, b) and same_lattice(b, a) for a, b in zip(X, X[1:]))
+    check(f"{name}", ref == 60 and pair == 59, f"to the cell {ref}/60, pairs {pair}/59")
+
+print("\nevery cached copy of the rule agrees: one lattice is one group")
+reduced = getattr(lattice, "reduced_cell", lattice.reduced_params)
+for name, M in TIED:
+    X = copies(M, 60)
+    check(f"{name}: consensus_cell support", consensus_cell(X)[1] == 60, consensus_cell(X)[1])
+    for merge in (True, False):
+        rc = RunningConsensus(merge=merge)
+        rc.add_frame(X)
+        check(f"{name}: RunningConsensus(merge={merge}) support", rc.leaders()[1:] == (60, 0), rc.leaders()[1:])
+    k = int(matches(fingerprint(M), np.array([fingerprint(x) for x in X])).sum())
+    check(f"{name}: recurrence.matches", k == 60, f"{k}/60")
+    k = sum(alias_gate._family_index([reduced(M)], x) == 0 for x in X)
+    check(f"{name}: alias_gate._family_index", k == 60, f"{k}/60")
+
+print("\ndifferent lattices with the same lengths and the same sorted |cos| do not match")
+for name, a, b in (("the 80 degree angle between other axes", (50, 60, 70, 80, 90, 90), (50, 60, 70, 90, 90, 80)),
+                   ("three acute angles against three obtuse", (50, 60, 70, 78, 78, 78), (50, 60, 70, 102, 102, 102))):
+    A, B = cell_to_Ar(*a), cell_to_Ar(*b)
+    check(f"same_lattice: {name}", not same_lattice(A, B) and not same_lattice(B, A))
+    check(f"consensus_cell: {name}", consensus_cell(copies(A, 6) + copies(B, 5))[1] == 6)
+    check(f"recurrence.matches: {name}", not matches(fingerprint(A), fingerprint(B)[None])[0])
+
+print("\nno new false match: sublattices, near misses, and noise on a right angle")
+bad = 0
+for name, M in TIED + PLAIN:
+    D = alias_gate.derivative_lattices(M, 3)[1:]
+    bad += sum(same_lattice(x, d) for d in D for x in copies(M, 1) + copies(d * 1.06, 1))
+check("index-2 and index-3 sublattices, and copies 6 % larger", bad == 0, f"{bad} matched")
+check("cF against the cP, cI cells of the same volume",
+      not any(same_lattice(80 * F, X) for X in (80 * 4 ** (-1 / 3) * np.eye(3), 80 * 2 ** (-1 / 3) * I)))
+check("one orthogonal cell refined to 92 and to 88 degrees still matches",
+      same_lattice(cell_to_Ar(50, 60, 70, 92, 92, 92), cell_to_Ar(50, 60, 70, 88, 88, 88)))
+
+print(f"\n{'FAILURES: ' + ', '.join(FAILS) if FAILS else 'ALL PASS'}")
+if FAILS:
+    print(f"{len(FAILS)} checks failed")
+sys.exit(1 if FAILS else 0)

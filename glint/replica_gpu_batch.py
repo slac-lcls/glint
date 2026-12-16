@@ -18,7 +18,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1"); os.environ.setdefault("CDIRS", "1
 import numpy as np, torch
 from glint.replica_gpu import (DIRS, TRIML, TRIMH, DELTA, NC, NANG, AXIS0_DEDUP_COS, _axes_from_cell,
                                _third_axis, _fib_halfsphere, _azimuth_grid, _depth, _canonical_laue,
-                               _both_hands, _ref_setting, _ref_settings)
+                               _both_hands, _ref_setting, _ref_settings, _setting_step)
 from glint.multishot import same_lattice
 from glint.geom import clean_frames
 
@@ -345,10 +345,10 @@ def index_known_gpu_cell_batch(frames, Mc, topa=8, nc=None, full_grid=False, lau
 
 
 def _settle(res, Mc, laue=None):
-    """replica_gpu._ref_setting on every frame, for the cells that take the two-handed seed (s4-01). Applied
+    """replica_gpu._ref_setting on every frame, for the cells _setting_step names (s4-01). Applied
     after _cpu_stage, which the fused kernels replace with their own (fused_kernels.patch(cpu=True))."""
     L, c01, c02, c12, _ = _axes_from_cell(Mc)
-    return _ref_settings(res, Mc) if _both_hands(float(L[2]), c01, c02, c12, laue) else res
+    return _ref_settings(res, Mc) if _setting_step(float(L[2]), c01, c02, c12, laue) else res
 
 
 def index_known_deep_batch(frames, Mc, topa, nc, full_grid=True, budget=12000, return_errors=False, laue=None):

@@ -64,7 +64,7 @@ default None => the gate never runs => the lock path is bit-identical to today.
 """
 import numpy as np
 
-from .lattice import buerger_reduce, reduced_params
+from .lattice import buerger_reduce, reduced_cell, reduced_params, same_angles, setting_gap
 
 
 # --------------------------------------------------------------------------- derivative lattices ----
@@ -236,16 +236,15 @@ def _family_index(fam_params, W, rtol=0.05, ctol=0.06):
     orientation-invariant), or -1. Needed because a per-frame winner is expressed in that frame's basis:
     the index-<=N derivative SET of a lattice is basis-independent, but the enumeration ORDER is not, so
     winners are matched back by cell, never by position."""
-    lw, cw = reduced_params(W)
+    lw, cw = reduced_cell(W)
     if not (np.all(np.isfinite(lw)) and np.all(np.isfinite(cw))):
         return -1
     best, bd = -1, np.inf
     for j, (lj, cj) in enumerate(fam_params):
         dl = np.abs(lj - lw) / np.maximum(lw, 1e-9)
-        dc = np.abs(cj - cw)
-        if not (np.all(dl <= rtol) and np.all(dc <= ctol)):
+        if not np.all(dl <= rtol) or not same_angles(lw, cw, lj, cj, rtol, ctol):   # as same_lattice: over tied bases
             continue
-        d = float(dl.max() + dc.max())
+        d = float(dl.max() + setting_gap(lw, cw, lj, cj, 2 * rtol, ctol))
         if d < bd:
             bd, best = d, j
     return best
@@ -423,7 +422,7 @@ class AliasGate:
         # reduced cell and take the plurality. No match (or no majority) means we know the leader is
         # wrong but not what to replace it with -> refuse rather than guess.
         fam = derivative_lattices(M_leader, self.max_index)
-        fam_params = [reduced_params(F) for F in fam]
+        fam_params = [reduced_cell(F) for F in fam]
         counts = np.zeros(len(fam))
         for W in winners:
             j = _family_index(fam_params, W)

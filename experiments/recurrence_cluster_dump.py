@@ -81,6 +81,7 @@ def summary(cells, ref):
     P = [params(M) for M in cells]
     L = np.array([p[0] for p in P]); A = np.array([p[1] for p in P])
     fp = np.array([fingerprint(M) for M in cells])
+    fp[:, 4:] = np.sort(np.abs(fp[:, 4:]), axis=1)              # signs and axis pairing depend on the basis
     scale = np.r_[fp[:, 0].mean(), fp[:, 1:4].mean(0), 1, 1, 1]
     D = np.abs(fp[:, None, :] - fp[None, :, :]) / scale
     med = int(np.argmin(D.max(2).sum(1)))

@@ -29,6 +29,7 @@ import os
 import re
 import sys
 import tempfile
+import warnings
 from unittest import mock
 
 import numpy as np
@@ -437,6 +438,39 @@ def test_peaks_route_needs_no_pixel_bounds(d, cxi):
         stopped, why = refused(lambda: got.append(headers(d, ["--peaks", peaks, "--geom", geom, "--min-peaks", "0"])))
         check(f"--peaks, no pixel bounds, {lines.splitlines() or 'no clen'}: {'refused' if want is None else 'runs'}",
               stopped if want is None else got == [(want, ["file", "none"])], (got, why))
+
+
+def test_one_value_in_any_shape(d, cxi):
+    """One value serves every event, and a column gives one per event. NumPy 1.25 warns on float(array of one element)
+    and 2.5 refuses it, so the warning counts as a failure here."""
+    path = os.path.join(d, "shapes.cxi")
+    with h5py.File(cxi) as src, h5py.File(path, "w") as f:
+        src.copy("entry_1", f)
+        for nm, shape in (("scalar", ()), ("one", (1,)), ("one_one", (1, 1))):
+            f[f"/mm/{nm}"] = np.full(shape, 120.0); f[f"/ev/{nm}"] = np.full(shape, EV)
+        f["/mm/column"] = np.array([[120.0], [240.0]]); f["/ev/column"] = np.array([[EV], [EV]])
+        f["/mm/short"] = np.array([120.0, 120.0])[:, None].repeat(2, 1)           # two values per event
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*(ndim > 0|0-dimensional).*")
+        for nm, want in (("scalar", [0.12, 0.12]), ("one", [0.12, 0.12]), ("one_one", [0.12, 0.12]), ("column", [0.12, 0.24])):
+            try:
+                got = [m["clen_m"] for m in LB.frames_from_cxi(path, put(d, clen=f"clen = /mm/{nm} mm"), peakfinder="stored")[1]]
+            except Exception as e:
+                got = repr(e)
+            check(f"--images, encoder stored as {nm}", got == want, got)
+            geom = put(d, clen="clen = 0.12")
+            with open(geom) as f:
+                text = f.read().replace(f"photon_energy = {EV}", f"photon_energy = /ev/{nm}")
+            with open(geom, "w") as f:
+                f.write(text)
+            try:
+                q = LB.frames_from_cxi(path, geom, peakfinder="stored")[0]
+                ok, why = len(q) == 2 and all(np.allclose(q[i], true_q(i), atol=1e-6) for i in range(2)), len(q)
+            except Exception as e:
+                ok, why = False, repr(e)
+            check(f"--images, photon energy stored as {nm}", ok, why)
+        check("--images, two encoder values per event: refused", *refused(
+            lambda: LB.frames_from_cxi(path, put(d, clen="clen = /mm/short mm"), peakfinder="stored")))
 
 
 def test_unknown_distance_is_not_stated(d, cxi):

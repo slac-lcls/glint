@@ -151,7 +151,9 @@ def lambda_from_eV(eV):
 
 
 def _meta(spec, h5, i, default):
-    """A .geom global value: a plain float, or an h5 path ('/...') read per event from the CXI."""
+    """A .geom global value: a plain float, or an h5 path ('/...') read per event from the CXI.
+
+    A dataset that holds one value, in any shape, gives that value for every event."""
     if spec is None:
         return default
     try:
@@ -160,7 +162,8 @@ def _meta(spec, h5, i, default):
         pass
     if isinstance(spec, str) and spec.startswith("/") and h5 is not None and spec in h5:
         v = h5[spec]
-        return float(v[i]) if getattr(v, "ndim", 0) >= 1 and v.shape[0] > i else float(v[()])
+        x = np.asarray(v[i] if getattr(v, "ndim", 0) >= 1 and v.shape[0] > i else v[()])
+        return float(x.item())                           # not float(x): NumPy 2.5 refuses an array of one element
     return default
 
 

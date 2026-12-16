@@ -809,14 +809,17 @@ def _panel_slab(p):
 
 
 def _common_clen_m(panels, glob):
-    """The run's clen [m] for a glint.geom.parse_geom result: the global key, else the first panel's own.
+    """The run's clen [m]: a shared panel value, else the global key or first panel's own.
 
     geom.peaks_to_q indexes each panel at its own clen + coffset, with clen 0 when there is none. Prediction
     has to use the same z, so a .geom without a global clen must not fall back to a number of its own: it
     fell back to 0.1 m here, and frames indexed at 0.25 m were integrated at 0.1 m (glint review r3 C-03)."""
     clen = glob.get("clen")
-    if clen is None or isinstance(clen, str):        # a panel's own number wins over a global HDF5 path
-        clen = next((p["clen"] for p in panels.values() if "clen" in p), 0.0)
+    own = [p["clen"] for p in panels.values() if "clen" in p]
+    if own and len(own) == len(panels) and len(set(own)) == 1:
+        clen = own[0]
+    elif clen is None or isinstance(clen, str):
+        clen = next(iter(own), 0.0)
     if isinstance(clen, str):
         raise ValueError(f"`clen = {clen}` is not a plain number of metres, and the --peaks route has no data file "
                          f"to read it from. Write the distance in the .geom, e.g. `clen = 0.12`.")

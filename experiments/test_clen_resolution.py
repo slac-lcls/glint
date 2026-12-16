@@ -21,6 +21,7 @@ WHAT IT CHECKS, on one synthetic .cxi with stored peaks at a true distance of 0.
 NumPy + h5py, no torch. Run: PYTHONPATH=. python experiments/test_clen_resolution.py
 """
 import contextlib
+import gc
 import io
 import os
 import re
@@ -189,6 +190,20 @@ def test_bad_reading_on_one_frame(d, cxi):
     size, clen, err = read(bad_blank)
     check("NaN on a blank frame: the run goes on and says so",
           size == [30, 0] and clen == [0.12, None] and "1 event(s)" in err and "clen" in err, (size, clen, err))
+    size, clen, _ = read(bad_blank, min_peaks=0)
+    check("the same with min_peaks=0", size == [30, 0] and clen == [0.12, None], (size, clen))
+    n_open = []
+
+    def count(*a, real=LB.parse_geom):                                            # files open as each one is started
+        n_open.append(sum(1 for o in gc.get_objects() if isinstance(o, h5py.File) and o))
+        return real(*a)
+    many = os.path.join(d, "many.lst")
+    with open(many, "w") as f:
+        f.write("\n".join(make(f"m{i}.cxi", [30, 0], [120.0, nan]) for i in range(4)) + "\n")
+    gc.collect()
+    with mock.patch.object(LB, "parse_geom", count):
+        read(many)
+    check("a .lst does not keep the files with a bad reading open", len(n_open) == 4 and len(set(n_open)) == 1, n_open)
     check("NaN on a frame with peaks: refused", *refused(lambda: read(make("b.cxi", [30, 30], [120.0, nan]))))
     good, blank = make("good.cxi", [30, 30], [120.0, 120.0]), make("blank.cxi", [0, 0], [nan, nan])
     for name, files, stops in (("a good file and a blank one", (good, blank), False), ("only blank ones", (blank, blank), True)):
@@ -207,6 +222,16 @@ def test_bad_reading_on_one_frame(d, cxi):
         with mock.patch.object(LB, "_get_finder", lambda n: finder):
             size, clen, err = read(bad_blank, peakfinder="v4", ring_focus=rf)
         check(f"the same with the peak finder{', --ring-focus' if rf else ''}", size == [30, 0] and clen == [0.12, None], (size, clen))
+    calls = []
+
+    def found(img, mask=None, **k):                                               # two hits; a mask hides what is under it
+        calls.append(mask)
+        x, y = PK[0][:, 0], PK[0][:, 1]
+        ok = np.ones(30, bool) if mask is None or len(calls) == 1 else mask[y.astype(int), x.astype(int)]
+        return dict(x=x[ok], y=y[ok])
+    with mock.patch.object(LB, "_get_finder", lambda n: found):
+        check("--ring-focus: NaN on a hit off the last distance's rings is refused, not taken for a blank",
+              *refused(lambda: read(bad_blank, peakfinder="v4", ring_focus=rf)))
 
 
 def test_explicit_scale_compares_panels(d, cxi):

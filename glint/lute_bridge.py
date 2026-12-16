@@ -334,7 +334,7 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
         try:
             images[-1]["clen_m"] = resolve_clen_m(clen_spec, f, i, clen_scale, geom_path)
         except ValueError as e:
-            unread.append(e)
+            unread.append(ValueError(str(e)))                       # a copy: the traceback of e would keep f open
         return images[-1].get("clen_m")
 
     def _q(xarr, yarr, i, clen, pans=panels, clean=True):           # (fs,ss) peaks -> q for event i, at its clen
@@ -420,7 +420,7 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
                 else:
                     keep = np.arange(top_n)
                 x, y = x[keep], y[keep]
-            q = _q(x, y, i, clen) if len(x) >= min_peaks else np.empty((0, 3))
+            q = _q(x, y, i, clen) if len(x) and len(x) >= min_peaks else np.empty((0, 3))
             frames.append(q if len(q) >= min_peaks else np.empty((0, 3)))     # min_peaks counts usable rows
         _report_dropped(); _report_unread()
         return frames, images
@@ -529,15 +529,12 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
         m = masks[k]
         if m is not None and m.ndim == 3:                          # (event, ss, fs)
             m = m[i if m.shape[0] > 1 else 0]
-        if ring_focus is None or (clen is None and not rings):
-            return m
+        if ring_focus is None or clen is None:                     # no distance, no rings: search the whole frame, so
+            return m                                               # that a hit is not taken for a blank and _q raises
         # The rings sit at this event's distance. A mask is reused while the distance stays within RING_CLEN_TOL
         # of the one it was built at, so encoder noise does not rebuild it on every event.
-        if clen is None:                                           # unreadable: the newest mask
-            hit = rings[-1][1]
-        else:
-            near = min((abs(clen + p["coffset"]) for p in panels), default=0.0)
-            hit = next((r for c, r in rings if abs(c - clen) <= RING_CLEN_TOL * near), None)
+        near = min((abs(clen + p["coffset"]) for p in panels), default=0.0)
+        hit = next((r for c, r in rings if abs(c - clen) <= RING_CLEN_TOL * near), None)
         if hit is None:
             hit = {s: ring_qmask(grp, clen, wl0, cell6, (H, W), qlow=qlow)   # panels carry the coffset
                    for s, grp in groups.items()}                   # one canvas per slab: windows overlap across slabs

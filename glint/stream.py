@@ -172,6 +172,13 @@ def escalation_lines(r):
             f"glint/escalation_null_max = {int(max(null))}"]
 
 
+def camera_length_line(r, clen_m):
+    """The chunk's average_camera_length line: the frame's own clen_m, else the run's. Nothing when the frame says
+    None, i.e. its distance could not be read: CrystFEL leaves the line out too when it has no geometry."""
+    own = r.get("clen_m", clen_m)
+    return "" if own is None else f"average_camera_length = {float(own):.6f} m\n"
+
+
 def write_stream(results, path, geom_text=None, panel=None, photon_eV=9392.7, clen_m=0.15):
     """results: list of dicts {image, event, M (3x3 or None), q (N,3), hkl (N,3 int) or None}, and
     optionally `peaks` (n,3) [fs, ss, intensity] in the .geom's slab coordinates with `peaks_invd`
@@ -197,7 +204,7 @@ def write_stream(results, path, geom_text=None, panel=None, photon_eV=9392.7, cl
             f.write(f"indexed_by = {'file' if valid else 'none'}\n")
             f.write(f"photon_energy_eV = {float(r.get('photon_eV', photon_eV)):.2f}\n")
             f.write("beam_divergence = 0.00e+00 rad\nbeam_bandwidth = 1.00e-08 %\n")
-            f.write(f"average_camera_length = {float(r.get('clen_m', clen_m)):.6f} m\n")
+            f.write(camera_length_line(r, clen_m))
             # A chunk needs a peak-list block even when empty, or the reader reports the chunk
             # incomplete. The peaks, when the caller has them, are what a strict score needs: the
             # reflection rows below are only predicted labels.

@@ -166,9 +166,9 @@ def _escalation_config(escalate):
 
 def _frame_meta(meta):
     """What a result keeps of its images[i] entry: the frame's name, and the distance it was read at when the
-    front end gives one, so that the stream writers state that distance for frames with no crystal too."""
-    kept = {"image": meta["image"], "event": meta["event"]}
-    return kept if meta.get("clen_m") is None else {**kept, "clen_m": meta["clen_m"]}
+    front end gives one, so that the stream writers state that distance for frames with no crystal too. None (the
+    front end could not read it) is kept as None, and the writers then state no distance."""
+    return {k: meta[k] for k in ("image", "event", "clen_m") if k in meta}
 
 
 def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, cascade=None,

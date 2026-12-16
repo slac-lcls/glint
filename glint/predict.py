@@ -351,7 +351,7 @@ def _write_chunk(f, serial, r, panel_name="p0", photon_eV=9392.7, clen_m=0.15, p
     So every field below may be supplied per-result, and each falls back to the previous constant when
     absent (so existing callers are byte-identical):
       det_shift_mm  (x, y) mm  -> predict_refine/det_shift   [was hardcoded 0.000/0.000]
-      clen_m        m          -> average_camera_length      [was the run-level kwarg]
+      clen_m        m          -> average_camera_length      [was the run-level kwarg; None = unknown, no line]
       photon_eV     eV         -> photon_energy_eV           [was the run-level kwarg]
       lattice_type/centering/unique_axis                     [were hardcoded triclinic/P/*]
     integrate_cxi sets clen_m and photon_eV per event, so a .geom whose photon_energy / clen are HDF5
@@ -360,7 +360,7 @@ def _write_chunk(f, serial, r, panel_name="p0", photon_eV=9392.7, clen_m=0.15, p
     convention CrystFEL uses for its own namespaced keys (``predict_refine/...``); readers skip
     unrecognised ``key = value`` lines, so this stays parseable while a GLINT-aware merger can use it.
     Returns True if the chunk carried an indexed crystal."""
-    from glint.stream import has_cell
+    from glint.stream import camera_length_line, has_cell
     M = r.get("M")
     valid = has_cell(M)
     f.write("----- Begin chunk -----\n")
@@ -375,7 +375,7 @@ def _write_chunk(f, serial, r, panel_name="p0", photon_eV=9392.7, clen_m=0.15, p
     f.write(f"indexed_by = {'file' if valid else 'none'}\n")   # 'file' = externally-supplied orientation
     f.write(f"photon_energy_eV = {float(r.get('photon_eV', photon_eV)):.2f}\n")
     f.write("beam_divergence = 0.00e+00 rad\nbeam_bandwidth = 1.00e-08 %\n")
-    f.write(f"average_camera_length = {float(r.get('clen_m', clen_m)):.6f} m\n")
+    f.write(camera_length_line(r, clen_m))
     # OBSERVED peaks. Optional, but it is what makes a chunk re-indexable downstream: the reflection
     # rows below are PREDICTED under the orientation the indexer chose, so they cannot rescue a frame
     # whose orientation was itself the problem -- only the observed peaks can. r["peaks"] is (n,3) of
@@ -829,14 +829,15 @@ def panels_from_geom(geom):
     """Convert an ``fftindex.geom.parse_geom()`` result into the panel dicts predict_spots/project_q
     want (same flat-panel model, different key names). Returns (panels, clen_m). A panel whose own clen
     differs from clen_m carries the difference in its coffset, so clen_m + coffset is its z. A panel with no
-    clen at all, own or global, is at clen 0, as geom.peaks_to_q indexes it.
+    clen at all, own or global, is at clen 0, as geom.peaks_to_q indexes it, and refused when it has no coffset
+    either (geom.check_panel_z).
 
     ``slab`` is the panel's index along a 3-D dataset's leading axis, from its integer ``dimN``
     key, or None for a plain 2-D layout -- what lets ``integrate_spots_stack`` integrate an
     un-assembled panel stack slab-locally instead of refusing it (glint#148)."""
     g = geom.get("global", {})
     clen = _common_clen_m(geom["panels"], g); coff = float(g.get("coffset", 0.0)); res_g = float(g.get("res", 1.0))
-    from glint.geom import panel_corner
+    from glint.geom import check_panel_z, panel_corner
     unset = g.get("clen", 0.0)                          # what a panel without its own clen is indexed at
     panels = []
     for nm, p in geom["panels"].items():
@@ -847,6 +848,7 @@ def panels_from_geom(geom):
                            min_fs=int(p["min_fs"]), max_fs=int(p["max_fs"]),
                            min_ss=int(p["min_ss"]), max_ss=int(p["max_ss"]),
                            slab=_panel_slab(p)))
+        check_panel_z(nm, clen + panels[-1]["coffset"])
     return panels, clen
 
 
@@ -1235,7 +1237,7 @@ def integrate_cxi(results, geom_path, wavelength_A=None, dmin=2.0, tol=0.006, ha
             # clen alone: every panel carries its coffset (its own, else the .geom's global one) and
             # project_q adds it, so z = clen + coffset once, as in CrystFEL and the --peaks route.
             # Adding the global coffset here as well put the detector at clen + 2*coffset.
-            clen_m = resolve_clen_m(clen_spec, f, ev, clen_scale, geom_path)
+            clen_m = resolve_clen_m(clen_spec, f, ev, clen_scale, geom_path, panels)
             wl = wavelength_A
             eV = None
             if wl is None:

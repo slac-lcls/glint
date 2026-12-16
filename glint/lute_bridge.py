@@ -22,7 +22,7 @@ import numpy as np
 
 from glint.geom import Q_FLOOR, _q_from_panels, clean_q   # one geometry core, two panel schemas -- see geom.py
 from glint.geom import _vec             # ...and one fs/ss direction parser, so the routes agree
-from glint.geom import _check_basis, is_bad_region, warn_bad_regions
+from glint.geom import _check_basis, check_panel_z, is_bad_region, warn_bad_regions
 
 HC_EV_A = 12398.419843320026     # h*c in eV*Angstrom -> lambda[A] = HC/E[eV]
 
@@ -224,11 +224,23 @@ def clen_spec_of(panels, glob, geom_path="", clen_scale=None):
     return min(specs, key=str)
 
 
-def resolve_clen_m(spec, h5, i, clen_scale=None, geom_path=""):
+def resolve_clen_m(spec, h5, i, clen_scale=None, geom_path="", panels=()):
     """Detector distance [m] of event i, WITHOUT coffset, from a .geom clen (number or HDF5 path, unit optional).
 
     Raises ValueError when the distance cannot be read. It used to fall back to 0.1 m without a message,
-    which scaled every |q| of the run by the wrong distance (glint review r3 F-02)."""
+    which scaled every |q| of the run by the wrong distance (glint review r3 F-02). With `panels`, also when one of
+    them ends at clen + coffset = 0, e.g. for an encoder that reads 0."""
+    clen = _read_clen_m(spec, h5, i, clen_scale, geom_path)
+    for p in panels:
+        try:
+            check_panel_z(p["name"], clen + p["coffset"])
+        except ValueError as e:
+            raise ValueError(f"{geom_path}: `clen = {spec}`, event {i}: {e}") from None
+    return clen
+
+
+def _read_clen_m(spec, h5, i, clen_scale, geom_path):
+    """resolve_clen_m without the panels: the number, or a ValueError that says why there is none."""
     fix = "Write the distance in the .geom, e.g. `clen = 0.12` (metres) or `clen = 120 mm`."
     if spec is None:
         raise ValueError(f"{geom_path}: the .geom has no clen, so the detector distance is unknown. {fix}")
@@ -269,7 +281,7 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
                     event_axis=None, _unread=None, **pf_kw):
     """Self-contained GLINT front end: read a .cxi and bridge detector peaks to reciprocal q-vectors -- no
     CrystFEL peak-search stream in between. Returns (frames [(N,3) q in 1/A], images [{image,event,clen_m}]),
-    where clen_m is the distance [m] that event was read at, without coffset (absent if it could not be read).
+    where clen_m is the distance [m] that event was read at, without coffset (None if it could not be read).
 
     peakfinder: 'v4' (default) / 'pf9' -> self peak-find each image with the vendored DRP finder; 'stored'
     -> REUSE the .cxi's own peakfinder8/Cheetah peaks in /entry_1/result_1 (no redundant peak-find -- the
@@ -330,12 +342,12 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
         # Read for every event, before any peak count: a run whose frames all have too few peaks used to end in
         # "no frames" when the real fault was a distance that cannot be read. None = unreadable; _q raises it.
         # no coffset here: peaks_to_q adds each panel's (parse_geom)
-        images.append({"image": cxi_path, "event": i})
+        images.append({"image": cxi_path, "event": i, "clen_m": None})
         try:
-            images[-1]["clen_m"] = resolve_clen_m(clen_spec, f, i, clen_scale, geom_path)
+            images[-1]["clen_m"] = resolve_clen_m(clen_spec, f, i, clen_scale, geom_path, panels)
         except ValueError as e:
             unread.append(ValueError(str(e)))                       # a copy: the traceback of e would keep f open
-        return images[-1].get("clen_m")
+        return images[-1]["clen_m"]
 
     def _q(xarr, yarr, i, clen, pans=panels, clean=True):           # (fs,ss) peaks -> q for event i, at its clen
         if clen is None:

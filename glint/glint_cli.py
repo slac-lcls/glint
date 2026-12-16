@@ -113,8 +113,8 @@ def _load_frames(args):
             frames.append(peaks_to_q(ch["peaks"], geom, wavelength_A=args.wavelength))
             images.append({"image": ch["image"] or "glint.cxi", "event": ch["event"]})
         if images:                                               # the distance every frame was indexed at
-            from glint.predict import _common_clen_m
-            clen = _common_clen_m(geom["panels"], geom.get("global", {}))
+            from glint.predict import panels_from_geom           # refuses a panel at no distance, blank frames or not
+            clen = panels_from_geom(geom)[1]
             images = [{**im, "clen_m": clen} for im in images]
     # Every route, --qframes included: drop NaN/inf and zero-length rows before --min-peaks counts them
     # (glint.geom.q_rows_ok). --images and --peaks already did; a clean frame is the same object.

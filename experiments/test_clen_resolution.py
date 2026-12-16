@@ -10,6 +10,8 @@ WHAT IT CHECKS, on one synthetic .cxi with stored peaks at a true distance of 0.
   * a distance that cannot be read raises ValueError naming the clen, from the peak bridge, from the
     --ring-focus mask and from integrate_cxi;
   * prediction on the --peaks route uses the z each panel was indexed at;
+  * a panel at clen + coffset = 0 is refused on both routes;
+  * a frame whose distance could not be read gets a chunk with no camera length;
   * a distance that cannot be read is reported when no frame has enough peaks to index, too, and one bad reading on
     a blank frame does not stop the other frames;
   * panels are compared under clen_scale=, which overrides their units;
@@ -39,7 +41,7 @@ from glint import geom as G                                                     
 from glint import lute_bridge as LB                                               # noqa: E402
 from glint import ring_mask as RM                                                 # noqa: E402
 from glint.lattice import cell_to_Ar                                              # noqa: E402
-from glint.predict import integrate_cxi, panels_from_geom                         # noqa: E402
+from glint.predict import integrate_cxi, integrate_frames, panels_from_geom                         # noqa: E402
 
 FAILS = []
 TRUE, EV, N = 0.12, 12000.0, 400
@@ -84,6 +86,10 @@ BAD = {
     "a number that is not finite": dict(clen="clen = nan"),
     "an HDF5 value that is not finite": dict(clen="clen = /LCLS/enc_nan"),
     "an HDF5 array with no entry for the event": dict(clen="clen = /LCLS/enc_other"),
+    "a number that is 0": dict(clen="clen = 0"),
+    "an encoder that reads 0": dict(clen="clen = /LCLS/enc_zero mm"),
+    "a clen that the coffset cancels": dict(clen="clen = 0.12", coffset="coffset = -0.12"),
+    "a clen that the coffset of one panel cancels": dict(clen="clen = 0.12", p1="p1/coffset = -0.12"),
 }
 
 
@@ -93,6 +99,7 @@ def make_cxi(d):
         f["/entry_1/data_1/data"] = RNG.poisson(5.0, (2, N, N)).astype(np.float32)
         f["/LCLS/enc_mm"] = np.array([120.0, 120.0]); f["/LCLS/enc_m"] = np.array([0.12, 0.12])
         f["/LCLS/enc_nan"] = np.array([np.nan, np.nan]); f["/LCLS/enc_other"] = np.full((2, 3), 120.0)
+        f["/LCLS/enc_zero"] = np.zeros(2)
         f["/LCLS/enc_scan"] = np.array([120.0, 240.0]); f["/LCLS/enc_jitter"] = np.array([120.0, 120.01])
         f["/entry_1/result_1/nPeaks"] = np.array([30, 30])
         f["/entry_1/result_1/peakXPosRaw"] = PK[..., 0]; f["/entry_1/result_1/peakYPosRaw"] = PK[..., 1]
@@ -320,7 +327,7 @@ def headers(d, args, mode="sparse"):
     M, first = cell_to_Ar(60, 70, 80, 90, 90, 90), true_q(0)[0]
 
     def nbest(q, k):                                                              # event 0 by its first peak's azimuth
-        return [(M, 30.0)] if abs(q[0, 0] * first[1] - q[0, 1] * first[0]) < 1e-6 else []
+        return [(M, 30.0)] if len(q) and abs(q[0, 0] * first[1] - q[0, 1] * first[0]) < 1e-6 else []
     out = os.path.join(d, "o.stream")
     argv = ["glint", *args, "-o", out, "--mode", mode, *(["--cell", "60 70 80 90 90 90"] if mode == "sparse" else [])]
     with mock.patch.object(H, "index_blind_nbest", nbest), mock.patch.object(H, "index_known_gpu_cell", lambda *a, **k: None), \
@@ -377,6 +384,69 @@ def test_peaks_route_predicts_where_it_indexed(d, cxi):
         z = {p["name"]: clen + p["coffset"] for p in pans}
         want = {nm: G._panel_z(nm, p) for nm, p in g["panels"].items()}
         check(f"--peaks prediction z = indexing z: {name}", all(abs(z[k] - want[k]) < 1e-12 for k in want), (z, want))
+
+
+def test_a_panel_at_no_distance_is_refused(d, cxi):
+    """--peaks: at clen + coffset = 0 every predicted spot falls on the beam centre, so one pixel was integrated for all."""
+    M, peaks = cell_to_Ar(60, 70, 80, 90, 90, 90), PK[0]
+    h5 = os.path.join(d, "frame.h5")
+    with h5py.File(h5, "w") as f:
+        f["/entry_1/data_1/data"] = np.full((N, N), 5.0, np.float32)
+    for name, kw in (("no clen, no coffset", {}), ("clen = 0", dict(clen="clen = 0")), ("clen = nan", dict(clen="clen = nan")),
+                     ("clen = inf", dict(clen="clen = inf")),
+                     ("one panel with neither", dict(p0="p0/clen = 0.12")),
+                     ("a coffset that cancels clen", dict(clen="clen = 0.12", coffset="coffset = -0.12"))):
+        g = G.parse_geom(put(d, **kw))
+        check(f"--peaks prediction, {name}: refused", *refused(lambda: panels_from_geom(g)))
+        check(f"--peaks indexing, {name}: refused", *refused(lambda: G.peaks_to_q(peaks, g, WL)))
+        check(f"integrate_frames, {name}: refused", *refused(
+            lambda: integrate_frames([{"image": h5, "event": 0, "M": M}], g, image_dir=d, data_path="/entry_1/data_1/data")))
+    for name, kw in (("coffset only", dict(coffset="coffset = 0.12")), ("clen only", dict(clen="clen = 0.12"))):
+        g = G.parse_geom(put(d, **kw)); r = [{"image": h5, "event": 0, "M": M}]
+        n, tot = integrate_frames(r, g, image_dir=d, data_path="/entry_1/data_1/data", dmin=3.0)
+        spots = len({(round(float(a), 1), round(float(b), 1)) for a, b in zip(r[0]["pred"]["fs"], r[0]["pred"]["ss"])})
+        check(f"integrate_frames, {name}: runs, spots spread over the detector", n == 1 and tot > 20 and spots > 20, (n, tot, spots))
+
+
+    g = G.parse_geom(put(d, clen="clen = -0.12"))
+    stopped, why = refused(lambda: (panels_from_geom(g), G.peaks_to_q(peaks, g, WL)))
+    check("a negative distance is still accepted", why == "no error raised", why)
+    blank = os.path.join(d, "blank.stream")                                       # no peaks, so peaks_to_q checks nothing
+    with open(blank, "w") as f:
+        f.write(f"----- Begin chunk -----\nImage filename: {h5}\nEvent: //0\nPeaks from peak search\n"
+                "  fs/px   ss/px (1/d)/nm^-1   Intensity  Panel\nEnd of peak list\n----- End chunk -----\n")
+    for kw, stops in ((dict(clen="clen = 0"), True), (dict(clen="clen = 0.12"), False)):
+        stopped, why = refused(lambda: headers(d, ["--peaks", blank, "--geom", put(d, **kw), "--min-peaks", "0"]))
+        check(f"--peaks --min-peaks 0, blank frames only, {kw['clen']}: {'refused' if stops else 'runs'}", stopped == stops, why)
+
+
+def test_unknown_distance_is_not_stated(d, cxi):
+    """--min-peaks 0 keeps a blank frame whose encoder cannot be read; its chunk said 0.15 m."""
+    path = os.path.join(d, "unknown.cxi")
+    with h5py.File(cxi) as src, h5py.File(path, "w") as f:
+        src.copy("entry_1", f)
+        f["/entry_1/result_1/nPeaks"][...] = [30, 0]
+        f["/enc"] = np.array([120.0, np.nan])
+    g = put(d, clen="clen = /enc mm")
+    for extra in ([], ["--integrate", "--int-dmin", "3"]):
+        with contextlib.redirect_stderr(io.StringIO()):
+            got = headers(d, ["--images", path, "--geom", g, "--peakfinder", "stored", "--min-peaks", "0", *extra])
+        check(f"--images --min-peaks 0 {' '.join(extra[:1])}: two chunks, one distance, the one that was read",
+              got == ([0.12], ["file", "none"]), got)
+    from glint.predict import StreamWriter, write_stream_integrated
+    from glint.stream import write_stream
+    out = os.path.join(d, "w.stream")
+
+    def one_by_one(rs, p, **k):
+        with StreamWriter(p, **k) as w:
+            for r in rs:
+                w.write(r)
+    for fn in (write_stream, write_stream_integrated, one_by_one):
+        fn([{"event": 0, "clen_m": None}, {"event": 1}, {"event": 2, "clen_m": 0.2}], out, clen_m=0.3)
+        with open(out) as f:
+            got = re.findall(r"average_camera_length = (\S+) m|End chunk", f.read())
+        check(f"{fn.__name__}: None = no line, absent = the run's, a number = the frame's",
+              got == ["", "0.300000", "", "0.200000", ""], got)
 
 
 def test_parse_geom_needs_no_clen(d, cxi):

@@ -19,6 +19,10 @@ in the pages it guards; this file names what changed, not how much.
   "no frames". A bad reading on a blank frame of a run that has others to index is counted on stderr.
 - `--images --ring-focus` follows a distance that changes from event to event. The mask was made at the first event's.
 - `frames_from_cxi` and `integrate_cxi` compare panels under `clen_scale` when it is given.
+- `--images` and `--peaks` refuse a panel whose `clen` + `coffset` is 0 or not finite, e.g. a `.geom` with neither, or
+  an encoder that reads 0. Every predicted spot then fell on the beam center.
+- `--images --min-peaks 0`: the chunk of a blank frame whose distance could not be read has no
+  `average_camera_length` line. It said 0.15 m.
 
 ### Streaming driver
 - `StreamDriver(recurrence_alpha=...)`: an opt-in second lock rule for low-hit-rate runs, where the vote's

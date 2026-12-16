@@ -325,6 +325,20 @@ def clean_frames(frames):
     return [clean_q(f) for f in frames]
 
 
+Z_FLOOR = 1e-6                                            # m; a panel nearer than this has no distance
+
+
+def check_panel_z(name, z):
+    """z [m] of a panel, or a ValueError when it is 0 or not finite: the .geom or the encoder gave no distance.
+
+    At z = 0 every |q| is sqrt(2)/lambda and every predicted spot falls on the beam centre, so indexing finds
+    nothing and integration reads one pixel for all reflections, both without a message."""
+    if not (np.isfinite(z) and abs(z) > Z_FLOOR):
+        raise ValueError(f"panel {name}: clen + coffset = {z:g} m, so the detector distance is unknown. "
+                         f"Write it in the .geom, e.g. `clen = 0.12`.")
+    return z
+
+
 def _panel_z(name, p):
     """clen + coffset [m], insisting BOTH are literals.
 
@@ -340,7 +354,7 @@ def _panel_z(name, p):
                 f"no file to read it from -- edit the .geom to a literal, or use a route that "
                 f"supplies the distance per event.")
         out += float(v)
-    return out
+    return check_panel_z(name, out)
 
 
 def panel_corner(name, p):

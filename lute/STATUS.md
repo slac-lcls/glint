@@ -829,7 +829,60 @@ The serial GLINT integration does not have to wait for it.
     (`experiments/xtc_bridge/placement_validation/`):
     - one GPU per task runs, and two tasks on one GPU, or both seeing both GPUs, stop;
     - `--share-gpu` runs;
-    - each rank's reader child lands on the rank's GPU.
+    - each rank's **conda1 child** lands on the rank's GPU. That probe spawns `sys.executable`
+      (`placement_validation/probe_placement.py:33-35`), so it is a child in the *parent's*
+      environment and says nothing about the conda2 reader — @monarin's caveat on glint#256.
+  - **Checked through the conda2 worker** (S3DF jobs 43534733 and 43534839, 6 Nov 2026, `d7fce31`,
+    `srun --mpi=pmix`; scripts and logs for all four jobs below are in
+    `experiments/xtc_bridge/placement_validation/conda2/`). No data was opened. The worker is started
+    the way `glint_xtc.py` starts the reader — `envbridge.Env.conda(stack="conda2")` +
+    `envbridge.Worker` — and is asked what device it holds:
+    - 1 rank, `--gpus-per-task=1`: the worker is genuinely conda2 (`xpp_drp_gpu_311`, python 3.11.14,
+      CuPy 13.6.0, psana importable) and **resolves to the rank's GPU**;
+    - 2 ranks, `--gpus-per-task=1` on 2× A100: both ranks report the identical mask `'0'` while on
+      **different** physical GPUs, and each rank's conda2 worker resolves to its own rank's GPU — the
+      case that makes identity, not the mask string, the only workable check;
+    - 2 ranks on one GPU without `--share-gpu` stop; with `--share-gpu` they run;
+    - behind a shifted mask the worker still selects local device zero, and that device
+      resolves to a **non-zero physical** GPU. `gpu_identity()` queries
+      `cupy.cuda.Device(0)` under the inherited mask, so the local ordinal is always zero
+      and only the physical identity behind it moves.
+
+    GLINT left `CUDA_VISIBLE_DEVICES` unchanged in every case.
+
+    **Checked by the driver** (S3DF job 49822313, 14 Dec 2026, `5a21ce4`, 2× A100,
+    `srun --mpi=pmix`). The runs above identified the device with `cupy.cuda.Device(0).pci_bus_id`,
+    which queries it without creating a context, so `nvidia-smi --query-compute-apps` reported no
+    process on any GPU and the driver never corroborated CuPy. Here the conda2 worker allocates
+    64 MB and holds it. A context outlives the call that made it, so the driver can still be asked
+    which GPU holds that PID:
+    - 2 ranks, `--gpus-per-task=1`: rank 0 on `0000:41:00.0` and rank 1 on `0000:81:00.0`, both
+      behind the identical mask `'0'`, and `nvidia-smi` names each rank's conda2 worker PID on that
+      rank's own GPU. Asked once by the worker and once by the parent, which agree.
+    - So the conda2 worker **allocates** on the rank's GPU, and not only resolves to it.
+
+    **The both-GPUs-visible case, through the conda2 worker.** Forcing `CUDA_VISIBLE_DEVICES=0,1`
+    inside the task, after Slurm has set its own, gives the mask `'0,1'` on both ranks. Within a
+    run both ranks are on one host, where they resolve to the same `0000:41:00.0` and the run
+    stops with the launch fix. That is the refusal being tested: `decide_placement` compares
+    identities only within a hostname, and the same key on *different* hosts is deliberately
+    allowed (`experiments/test_gpu_binding.py`, "same key on different hosts"). Two runs show
+    it, job 49822198 with both ranks on `sdfampere003` and job 49822313 with both on
+    `sdfampere012`, so the node is reproduced and never the comparison. The 6 Nov
+    attempt used `--gpu-bind=none`, saw the mask `'1'`, and so tested the one-GPU collision twice.
+    Setting the mask inside the task is deterministic.
+
+    **The `PS_PARALLEL` override is observed** (job 49822313). With the launcher exporting `PS_PARALLEL=mpi` the
+    conda2 worker inherits `mpi`, and a call into the real `xtc_qreader.run_to_qframes` leaves
+    `PS_PARALLEL=none` behind, which is that override running before psana is imported. It is no
+    longer source-verified only.
+
+    **What this does not establish.** The real reader has not processed an event through this path.
+    `run_to_qframes` imported psana and overrode `PS_PARALLEL`, then stopped while fetching
+    calibration from `psdmint.sdf.slac.stanford.edu` with
+    `CERTIFICATE_VERIFY_FAILED: certificate has expired`; that certificate expired 1 Nov 2026. The
+    allocation recorded above is therefore a 64 MB probe allocation and not a peak-find under load.
+    Closing it needs the certificate renewed or a local calib directory, not a disabled TLS check.
 
     Under `--gpus-per-task=1` both tasks see the mask `'0'` on different GPUs, so the check has to
     use identity, not the string.

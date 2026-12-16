@@ -33,3 +33,5 @@ the check.
 
 To rerun: copy the three scripts to an S3DF home directory, set `GLINT_ROOT` in `val.sbatch` to a
 checkout, and run `sbatch val.sbatch` from `sdfiana027`. Use an account with GPU time on `ampere`.
+
+The follow-up runs with the conda2 worker, with their scripts and logs, are in `conda2/`.

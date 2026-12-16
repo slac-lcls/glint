@@ -199,6 +199,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_stream_header_energy.py
 
+      # The detector distance comes from the .geom's clen or the run stops. `clen = 120 mm`, a per-panel
+      # clen, a missing clen and an HDF5 path absent from the .cxi were all read as 0.1 m without a message.
+      - name: experiments/test_clen_resolution.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_clen_resolution.py
+
       # A GLOBAL .geom coffset is applied once on the --images route: z = clen + coffset, as CrystFEL
       # and the --peaks route have it. frames_from_cxi and integrate_cxi added it to clen AND let every
       # panel inherit it, so q, the ring_focus mask and predicted (fs, ss) belonged to a detector at

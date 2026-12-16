@@ -808,22 +808,38 @@ def _panel_slab(p):
     return ints[0] if len(ints) == 1 else None
 
 
+def _common_clen_m(panels, glob):
+    """The run's clen [m] for a glint.geom.parse_geom result: the global key, else the first panel's own.
+
+    geom.peaks_to_q indexes each panel at its own clen + coffset, with clen 0 when there is none. Prediction
+    has to use the same z, so a .geom without a global clen must not fall back to a number of its own: it
+    fell back to 0.1 m here, and frames indexed at 0.25 m were integrated at 0.1 m (glint review r3 C-03)."""
+    clen = glob.get("clen")
+    if clen is None or isinstance(clen, str):        # a panel's own number wins over a global HDF5 path
+        clen = next((p["clen"] for p in panels.values() if "clen" in p), 0.0)
+    if isinstance(clen, str):
+        raise ValueError(f"`clen = {clen}` is not a plain number of metres, and the --peaks route has no data file "
+                         f"to read it from. Write the distance in the .geom, e.g. `clen = 0.12`.")
+    return float(clen)
+
+
 def panels_from_geom(geom):
     """Convert an ``fftindex.geom.parse_geom()`` result into the panel dicts predict_spots/project_q
-    want (same flat-panel model, different key names). Returns (panels, clen_m).
+    want (same flat-panel model, different key names). Returns (panels, clen_m). A panel whose own clen
+    differs from clen_m carries the difference in its coffset, so clen_m + coffset is its z.
 
     ``slab`` is the panel's index along a 3-D dataset's leading axis, from its integer ``dimN``
     key, or None for a plain 2-D layout -- what lets ``integrate_spots_stack`` integrate an
     un-assembled panel stack slab-locally instead of refusing it (glint#148)."""
     g = geom.get("global", {})
-    clen = float(g.get("clen", 0.1)); coff = float(g.get("coffset", 0.0)); res_g = float(g.get("res", 1.0))
+    clen = _common_clen_m(geom["panels"], g); coff = float(g.get("coffset", 0.0)); res_g = float(g.get("res", 1.0))
     from glint.geom import panel_corner
     panels = []
     for nm, p in geom["panels"].items():
         cx, cy = panel_corner(nm, p)                    # names the block instead of KeyError 'corner_x'
         panels.append(dict(name=nm, fs=np.array([p["fsx"], p["fsy"]]), ss=np.array([p["ssx"], p["ssy"]]),
                            res=float(p.get("res", res_g)), cx=float(cx), cy=float(cy),
-                           coffset=float(p.get("coffset", coff)),
+                           coffset=float(p.get("coffset", coff)) + (float(p.get("clen", clen)) - clen),
                            min_fs=int(p["min_fs"]), max_fs=int(p["max_fs"]),
                            min_ss=int(p["min_ss"]), max_ss=int(p["max_ss"]),
                            slab=_panel_slab(p)))
@@ -1178,7 +1194,7 @@ def integrate_cxi(results, geom_path, wavelength_A=None, dmin=2.0, tol=0.006, ha
     -- with peak search, indexing AND integration all in GLINT. For the best (prediction-refined) merge,
     hand orientations to CrystFEL via ``write_solution_file``."""
     import h5py
-    from glint.lute_bridge import parse_geom as _parse_geom, lambda_from_eV, _meta, HC_EV_A
+    from glint.lute_bridge import parse_geom as _parse_geom, HC_EV_A, _meta, clen_spec_of, lambda_from_eV, resolve_clen_m
     panels, glob = _parse_geom(geom_path)
     # The shared layout decision needs the geometry's SLAB MAPPING, not just its panel count:
     # where asics share modules the slab count differs from the panel count, so a slab-mapped
@@ -1187,7 +1203,7 @@ def integrate_cxi(results, geom_path, wavelength_A=None, dmin=2.0, tol=0.006, ha
     # review of #183). Same all-or-nothing construction as integrate_frames.
     _slabs = [_panel_slab(p) for p in panels]
     panel_slabs = _slabs if len(panels) > 1 and all(s is not None for s in _slabs) else None
-    clen_spec, en_spec = glob.get("clen"), glob.get("photon_energy")
+    clen_spec, en_spec = clen_spec_of(panels, glob, geom_path), glob.get("photon_energy")
     data_key = data_key or glob.get("data", "/entry_1/data_1/data")   # explicit arg > .geom `data` key > default
     handles = {}
     def _h5(p):
@@ -1212,12 +1228,10 @@ def integrate_cxi(results, geom_path, wavelength_A=None, dmin=2.0, tol=0.006, ha
             # standard setting (unique axis c): cross-frame-consistent hkl for the merge
             f = _h5(str(r.get("image")))
             ev = int(r.get("event", 0))
-            clen = _meta(clen_spec, f, ev, 0.1)
-            scale = clen_scale if clen_scale is not None else (0.001 if abs(clen) > 10 else 1.0)
             # clen alone: every panel carries its coffset (its own, else the .geom's global one) and
             # project_q adds it, so z = clen + coffset once, as in CrystFEL and the --peaks route.
             # Adding the global coffset here as well put the detector at clen + 2*coffset.
-            clen_m = clen * scale
+            clen_m = resolve_clen_m(clen_spec, f, ev, clen_scale, geom_path)
             wl = wavelength_A
             eV = None
             if wl is None:

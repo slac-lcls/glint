@@ -60,6 +60,8 @@ def parse_geom(path):
             min_fs=int(d["min_fs"]), max_fs=int(d["max_fs"]),
             min_ss=int(d["min_ss"]), max_ss=int(d["max_ss"]))
         _check_basis(name, p["fs"][0], p["fs"][1], p["ss"][0], p["ss"][1])
+        if d.get("clen", glob.get("clen")) is not None:
+            p["clen"] = d.get("clen", glob.get("clen"))     # raw text, for clen_spec_of; no z is taken from it here
         # Carry the dimN keys through in geom.parse_geom's convention -- integers as floats, axis
         # names ('%', 'ss', 'fs') as strings -- so predict._panel_slab reads the slab mapping off
         # THESE panels too. This schema dropped them, which left integrate_cxi's layout decision
@@ -162,6 +164,76 @@ def _meta(spec, h5, i, default):
     return default
 
 
+_CLEN_UNIT_M = {"m": 1.0, "mm": 1e-3}
+
+
+def _split_clen(spec):
+    """A .geom clen -> (number or HDF5 path as text, metres per unit or None when no unit is written).
+
+    CrystFEL allows `clen = 0.12`, `clen = 120 mm`, `clen = 0.12 m`, and the same units after an HDF5 path."""
+    parts = str(spec).split()
+    if len(parts) == 2 and parts[1] in _CLEN_UNIT_M:
+        return parts[0], _CLEN_UNIT_M[parts[1]]
+    return str(spec).strip(), None
+
+
+def _clen_scale(value, unit, clen_scale):
+    """Metres per unit of `value`: the caller's clen_scale, else the .geom's unit, else metres, or mm above 10."""
+    if clen_scale is not None:
+        return clen_scale
+    if unit is not None:
+        return unit
+    return 0.001 if abs(value) > 10 else 1.0
+
+
+def literal_clen_m(spec, clen_scale=None):
+    """The distance [m] a .geom clen states as a number, or None for an HDF5 path, an unreadable value or no clen."""
+    if spec is None:
+        return None
+    text, unit = _split_clen(spec)
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value * _clen_scale(value, unit, clen_scale)
+
+
+def clen_spec_of(panels, glob, geom_path=""):
+    """The one clen of a parsed .geom (parse_geom): the global key, or the panels' own when they all agree.
+
+    A panel's own value wins over the global one, as for every other CrystFEL panel default. The --images
+    route carries a single distance per event, so panels at different clen are refused here and not read
+    at one of the values."""
+    specs = {p["clen"] if "clen" in p else glob.get("clen") for p in panels} or {glob.get("clen")}
+    distinct = {s if literal_clen_m(s) is None else round(literal_clen_m(s), 9) for s in specs}   # 0.12 == 120 mm
+    if len(distinct) > 1:
+        raise ValueError(
+            f"{geom_path}: the panels give different clen values ({', '.join(sorted(map(str, specs)))}). The "
+            f"--images route reads one clen per event: write one global clen and put the differences in "
+            f"each panel's coffset.")
+    return min(specs, key=str)
+
+
+def resolve_clen_m(spec, h5, i, clen_scale=None, geom_path=""):
+    """Detector distance [m] of event i, WITHOUT coffset, from a .geom clen (number or HDF5 path, unit optional).
+
+    Raises ValueError when the distance cannot be read. It used to fall back to 0.1 m without a message,
+    which scaled every |q| of the run by the wrong distance (glint review r3 F-02)."""
+    fix = "Write the distance in the .geom, e.g. `clen = 0.12` (metres) or `clen = 120 mm`."
+    if spec is None:
+        raise ValueError(f"{geom_path}: the .geom has no clen, so the detector distance is unknown. {fix}")
+    literal = literal_clen_m(spec, clen_scale)
+    if literal is not None:
+        return literal
+    text, unit = _split_clen(spec)
+    value = _meta(text, h5, i, None)
+    if value is None:
+        why = (f"is an HDF5 path that is not in {getattr(h5, 'filename', 'the data file')}"
+               if text.startswith("/") else "is neither a number, with or without the unit m or mm, nor an HDF5 path")
+        raise ValueError(f"{geom_path}: `clen = {spec}` {why}. {fix}")
+    return value * _clen_scale(value, unit, clen_scale)
+
+
 def _get_finder(name):
     """Peakfinder dispatch. v4/pf9 self-peak-find the image (portable numpy/cupy DRP finders)."""
     if name == "v4":
@@ -186,7 +258,8 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
     top_n: keep only the N strongest peaks per frame (0 = all; guards a finder that over-finds on background).
     per_panel: on a multi-panel slab, run the finder once per panel rectangle (slab_rects), so nothing it
     computes reaches across a panel seam. Off by default: one finder per panel costs a fixed overhead per panel.
-    clen/photon_energy may be per-event h5 paths; clen_scale converts encoder units to metres (auto: >10 => mm).
+    clen/photon_energy may be per-event h5 paths. clen may carry a unit (m or mm); clen_scale overrides it, and
+    without either a value above 10 is read as mm. A clen that cannot be read raises ValueError (resolve_clen_m).
 
     cxi_path may also be a CrystFEL .list/.lst of .cxi files (FindPeaksSFX's result); frames from all listed
     .cxi are concatenated so IndexGLINT is a drop-in for the .list that feeds CrystFELIndexer.
@@ -224,14 +297,13 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
     panel_slabs = _slabs if len(panels) > 1 and all(s is not None for s in _slabs) else None
     n_slabs_geom = len(set(panel_slabs)) if panel_slabs is not None else 0
     data_key = data_key or glob.get("data", "/entry_1/data_1/data")
-    clen_spec, en_spec, mask_key = glob.get("clen"), glob.get("photon_energy"), glob.get("mask")
+    clen_spec, en_spec, mask_key = clen_spec_of(panels, glob, geom_path), glob.get("photon_energy"), glob.get("mask")
     f = h5py.File(cxi_path, "r")
     dropped = [0, 0]                                                # rows dropped by _q, frames they were in
 
     def _q(xarr, yarr, i, pans=panels, clean=True):                 # (fs,ss) peaks -> q for event i
-        clen = _meta(clen_spec, f, i, 0.1)
-        scale = clen_scale if clen_scale is not None else (0.001 if abs(clen) > 10 else 1.0)
-        clen = clen * scale                     # no coffset: peaks_to_q adds each panel's (parse_geom)
+        # no coffset here: peaks_to_q adds each panel's (parse_geom)
+        clen = resolve_clen_m(clen_spec, f, i, clen_scale, geom_path)
         wl = wavelength_A
         if wl is None:
             eV = _meta(en_spec, f, i, None)
@@ -404,11 +476,11 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
             good[0] if (stack and good.ndim == 3) else good) for k in groups}
     if ring_focus is not None:                                     # KNOWN-CELL: search only the powder-ring annuli
         cell6, qlow = ring_focus
-        c0 = _meta(clen_spec, f, 0, 0.1); sc = clen_scale if clen_scale is not None else (0.001 if abs(c0) > 10 else 1.0)
+        c0 = resolve_clen_m(clen_spec, f, 0, clen_scale, geom_path)
         e0 = _meta(en_spec, f, 0, None); wl0 = wavelength_A or (lambda_from_eV(e0) if e0 else None)
         from glint.ring_mask import ring_qmask
         for k, grp in groups.items():                              # one canvas per slab: windows overlap across slabs
-            rmask = ring_qmask(grp, c0 * sc, wl0, cell6, (H, W), qlow=qlow)   # panels carry the coffset
+            rmask = ring_qmask(grp, c0, wl0, cell6, (H, W), qlow=qlow)   # panels carry the coffset
             masks[k] = rmask if masks[k] is None else (masks[k] & rmask)
     finder = _get_finder(peakfinder)
     # per_panel on a multi-panel slab: one finder per panel rectangle, so no background ring, local-max

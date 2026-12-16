@@ -5,6 +5,14 @@ in the pages it guards; this file names what changed, not how much.
 
 ## Unreleased
 
+### Detector distance
+- `--images`: a `.geom` `clen` with a unit (`120 mm`, `0.12 m`, also after an HDF5 path) or written per panel is now
+  read. A `clen` that is missing, unreadable, or an HDF5 path absent from the `.cxi` stops the run and names the
+  line. All of these were read as 0.1 m without a message, in peak finding and in `--integrate`. Panels with
+  different `clen` are refused on this route.
+- `--peaks --integrate`: a `.geom` with `clen` only per panel was indexed at that distance and integrated at 0.1 m.
+  Both now use the panel's own value, and the stream header states it.
+
 ### Streaming driver
 - `StreamDriver(recurrence_alpha=...)`: an opt-in second lock rule for low-hit-rate runs, where the vote's
   pool-share gate cannot be met. A cell locks when it recurs as a frame's top blind candidate more often than

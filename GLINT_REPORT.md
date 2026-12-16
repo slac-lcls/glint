@@ -6,8 +6,10 @@ reproduced from the experiment scripts in `experiments/`.*
 
 > **Snapshot: 2026-06-29. The throughput figures here are superseded.** The known-cell
 > engine has since been CUDA-graphed and fused (issue #5, PRs #14/#15/#16): the 16.5 ms
-> row below is now **0.17 ms/hit** at batch 120, i.e. ~18× *faster* than pipelined ffbidx
-> rather than slower, and §7's "remaining gap to ffbidx" is closed. The XGANDALF speed ratio of
+> row below is now **0.17 ms/hit** at batch 120. Measured on the same node in Dec 2026, it is about 1.9× faster per
+> frame than ffbidx v1.1.3 on 8 CPU threads, at a lower strict yield (308 against 373 of 480), and 3.3× slower at
+> matched yield (`docs/results.md`).
+> The ~18× against a "pipelined ffbidx" quoted here before is withdrawn. The XGANDALF speed ratio of
 > this snapshot is withdrawn too: the paper (arXiv:2609.07722v2) compares the two on r0016, where GLINT
 > takes a sixteenth of the time per frame (one A100 against one CPU core).
 > For current numbers use `python experiments/check_numbers.py --facts`, which is the

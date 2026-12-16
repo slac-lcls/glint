@@ -445,9 +445,13 @@ instead of reading a peak stream; `--per-panel-finder` runs it per panel of a mu
   so two species on one detector would be new evidence for the cell registry.
 
 **GPU / algorithms**
-- Throughput: the *known-cell* engine is batched and fused down to sub-ms (`index_fused`, PR #16) and now
-  beats ffbidx; the *blind* front end is not — the same treatment on M1/M3 (and trimming the 70,400-seed
-  start grid) is the open lever.
+- Throughput: the *known-cell* engine is batched and fused down to sub-ms (`index_fused`, PR #16). On one A100 it is
+  about 1.9× faster per frame than ffbidx v1.1.3 on 8 CPU threads, at a lower strict yield (308 against 373 of 480),
+  and makes more chance fits on sparse frames. At ffbidx's yield (the deep search, 379) it is 3.3× slower
+  ([results](results.md#known-cell-rescue--2-faster-than-ffbidx-per-frame-at-a-lower-yield-slower-at-the-same-yield)).
+  Closing that is an open lever. The *blind*
+  front end is not batched that way; the same treatment on M1/M3 (and trimming the 70,400-seed start grid) is the
+  open lever.
 - A symmetry-constrained (Bravais) GPU orientation refiner, or the learned CNN peakfinder on the FFT volume.
 - ~~**Open question** — the rescue's half-turn azimuth sweep on oblique cells.~~ **RESOLVED 2026-07-19:
   it was a bug, and it cost a lot.** `replica_gpu.py` built the second axis over `TH = linspace(0, π, 360)`,

@@ -690,8 +690,23 @@ FACTS: dict[str, float | str] = {
     # ruling): the fast-execution timing now rests on r0016 (j7_r0016_xgandalf_ms_median, 16x on medians).
     # Retired as keys only; the submitted manuscript still prints the ~40x.
     "ffbidx_latency_ms":   4.4,     # per single call -- a LATENCY
-    "ffbidx_pipelined_ms": 3.1,     # persistent indexer -- the THROUGHPUT comparator
-    "ffbidx_speedup":      18.0,    # = ffbidx_pipelined_ms / fused_b120_ms (throughput vs throughput)
+    # ffbidx_pipelined_ms (3.1) and ffbidx_speedup (18.0 = 3.1 / fused_b120_ms) RETIRED 2026-12-14: the 3.1 ms has no
+    # committed harness, and ffbidx 0.11.0 (S3DF's build) cannot reuse an indexer across frames at all (its C API
+    # re-pins the cell on every call after the first; fixed upstream c7477c2). Replaced by the same-node
+    # measurement below. Rule ffbidx-18x rejects the old ratio.
+    # Same node, Slurm 49812617 (sdfampere013, exclusive A100), 480 set; ffbidx v1.1.3 (ca9e174) via its C API.
+    "ffbidx_v113_threads8_ms_480": 0.286,   # 8 indexers on 8 CPU threads, mean ms/frame
+    "ffbidx_v113_persistent_ms_480": 2.27,  # one persistent indexer
+    "fused_b120_fp64_ms_480_samenode": 0.149,  # GLINT index_fused, B=120, fp64, same job
+    "ffbidx_v113_speedup_480": 1.92,        # = ffbidx_v113_threads8_ms_480 / fused_b120_fp64_ms_480_samenode
+    # Scrambled control and matched yield, Slurm 49822171 (sdfampere002, exclusive A100), 4 azimuth-scrambled copies
+    # per frame, same gate. Arm A = precise_arms.py's deep known-cell search on every frame.
+    "fused_scr_pass_480": 103,              # of 1920 scrambled copies
+    "ffbidx_v113_scr_pass_480": 7,          # of 1920
+    "scr_copies_480": 1920,
+    "precise_armA_strict_of480": 379,
+    "precise_armA_ms_480": 0.942,
+    "ffbidx_v113_vs_armA_480": 3.29,        # = precise_armA_ms_480 / ffbidx_v113_threads8_ms_480
 
     # SI S17: indexing under ROIBIN-SZ-style compression -------------------------------------------
     # Pinned 2026-08-28 (papers 14e78c9). The emulator (~/roibin_emu.py on S3DF) keeps a bit-exact
@@ -1656,9 +1671,22 @@ RETIRED = [
     # precedes the number. Same one-directional gap as the fp32 pairing rules further down --
     # a retired value must not be able to hide behind sentence structure.
     Rule("ffbidx-12x",
-         r"(?<![\d.])12\s*(?:×|x|\\times)(?=[^\n]{0,80}(?:ffbidx|pipelined))"
-         r"|(?:ffbidx|pipelined)[^\n]{0,80}?(?<![\d.])12\s*(?:×|x|\\times)",
-         "12x was ffbidx_pipelined_ms/0.26; against 0.17 it is ~18x", "~18x"),
+         r"(?<![\d.])12\s*(?:×|x|\\times)(?=(?:(?![.!?;]\s|\n\s*\n)[\s\S]){0,80}(?:ffbidx|pipelined))"
+         r"|(?:ffbidx|pipelined)(?:(?![.!?;]\s|\n\s*\n)[\s\S]){0,80}?(?<![\d.])12\s*(?:×|x|\\times)",
+         "12x was a 3.1 ms 'pipelined ffbidx' over 0.26 ms; that comparator is withdrawn (rule ffbidx-18x)",
+         "~1.9x against ffbidx v1.1.3 on 8 threads, same node (Slurm 49812617), at 308 vs 373 strict"),
+    # Same retirement one step later: the ~18x was the same unharnessed 3.1 ms over 0.17 ms. Both orderings.
+    # The gap may wrap a line but not cross a sentence end or a blank line, so a hard wrap cannot hide the
+    # claim and a match cannot reach into the next sentence; and the exemption is
+    # clause-scoped, so a withdrawn mention cannot cover a separate live claim beside it (Copilot, #288).
+    # Groups v/v2 mark the RATIO: the exemption is judged in the ratio's clause, not where the match starts,
+    # or "The old ffbidx comparison was withdrawn, but ... 18x faster" is exempted by the first clause.
+    Rule("ffbidx-18x",
+         r"(?P<v>(?<![\d.])18\s*(?:×|x|\\times))(?=(?:(?![.!?;]\s|\n\s*\n)[\s\S]){0,80}(?:ffbidx|pipelined))"
+         r"|(?:ffbidx|pipelined)(?:(?![.!?;]\s|\n\s*\n)[\s\S]){0,80}?(?P<v2>(?<![\d.])18\s*(?:×|x|\\times))",
+         "18x was a 3.1 ms 'pipelined ffbidx' (no committed harness) over 0.17 ms; withdrawn 2026-12-14",
+         "~1.9x against ffbidx v1.1.3 on 8 threads, same node (Slurm 49812617), at 308 vs 373 strict",
+         exempt=("withdrawn", "WITHDRAWN", "retired", "RETIRED"), clause_exempt=True),
     Rule("speedup-160", r"(?<![\d.])160\s*(?:×|x|\\times)",
          "the scalar->GPU blind ratio follows 2342/26, not 2342/15", "~90x"),
     # Two traps here, both live for months. (1) HARD-CODED PROSE DRIFTS. This rule named 76%/71%, the
@@ -2776,14 +2804,20 @@ def scan(path: Path, text: str) -> list[str]:
     for group, rules in (("RETIRED", RETIRED), ("OVERCLAIM", OVERCLAIM), ("AMBIGUOUS", AMBIGUOUS)):
         for rule in rules:
             for m in rule._rx.finditer(norm):
-                _exempted = (_in_clause(norm, m.start(), rule.exempt, rule._rx)
+                # A rule may name the retired VALUE with group v (or v2, for its other ordering); the
+                # exemption is then judged where the value is, not where the match starts -- a match
+                # that opens on the comparator in an earlier, retired clause must not inherit that
+                # clause's exemption (Copilot review of #288). Rules without those groups: unchanged.
+                at = next((m.start(g) for g in ("v", "v2")
+                           if g in rule._rx.groupindex and m.start(g) >= 0), m.start())
+                _exempted = (_in_clause(norm, at, rule.exempt, rule._rx)
                              if rule.clause_exempt
-                             else _near(norm, m.start(), rule.exempt, rule.window))
+                             else _near(norm, at, rule.exempt, rule.window))
                 _rx_gate = rule._rx if rule.clause_exempt else None
                 if not _exempted and rule.exempt_after:
-                    _exempted = _after_match(norm, m.start(), rule.exempt_after, _rx_gate)
+                    _exempted = _after_match(norm, at, rule.exempt_after, _rx_gate)
                 if not _exempted and rule.exempt_before:
-                    _exempted = _before_match(norm, m.start(), rule.exempt_before, _rx_gate)
+                    _exempted = _before_match(norm, at, rule.exempt_before, _rx_gate)
                 if (rule.exempt or rule.exempt_after or rule.exempt_before) and _exempted:
                     continue
                 if rule.needs and _near(norm, m.start(), rule.needs, rule.window):
@@ -2846,8 +2880,10 @@ def check_arithmetic() -> list[str]:
                                     "unattributed_ms")))
     close("gpus_at_10pct = rep*hit*t_index", float(F["gpus_at_10pct"]),
           float(F["rep_rate_hz"]) * float(F["hit_rate"]) * float(F["fused_b120_ms"]) / 1000.0, tol=0.12)
-    close("ffbidx_speedup = pipelined/fused (throughput:throughput)", float(F["ffbidx_speedup"]),
-          float(F["ffbidx_pipelined_ms"]) / float(F["fused_b120_ms"]), tol=0.05)
+    close("ffbidx_v113_speedup_480 = threads8/fused (same node)", float(F["ffbidx_v113_speedup_480"]),
+          float(F["ffbidx_v113_threads8_ms_480"]) / float(F["fused_b120_fp64_ms_480_samenode"]), tol=0.01)
+    close("ffbidx_v113_vs_armA_480 = armA/threads8 (same node)", float(F["ffbidx_v113_vs_armA_480"]),
+          float(F["precise_armA_ms_480"]) / float(F["ffbidx_v113_threads8_ms_480"]), tol=0.01)
 
     # The pool-gate block, EXACT (integer counts -- see the note on close()'s relative tolerance).
     if F["poolgate_bad_locks_gaponly"] - F["poolgate_bad_true_gaponly"] != F["poolgate_bad_wrong_gaponly"]:

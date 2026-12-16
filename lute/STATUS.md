@@ -842,7 +842,10 @@ The serial GLINT integration does not have to wait for it.
       **different** physical GPUs, and each rank's conda2 worker resolves to its own rank's GPU — the
       case that makes identity, not the mask string, the only workable check;
     - 2 ranks on one GPU without `--share-gpu` stop; with `--share-gpu` they run;
-    - behind a shifted mask the worker resolves to a **non-zero** physical GPU rather than `cuda:0`.
+    - behind a shifted mask the worker still selects local device zero, and that device
+      resolves to a **non-zero physical** GPU. `gpu_identity()` queries
+      `cupy.cuda.Device(0)` under the inherited mask, so the local ordinal is always zero
+      and only the physical identity behind it moves.
 
     GLINT left `CUDA_VISIBLE_DEVICES` unchanged in every case.
 
@@ -858,8 +861,13 @@ The serial GLINT integration does not have to wait for it.
     - So the conda2 reader **allocates** on the rank's GPU, and not only resolves to it.
 
     **The both-GPUs-visible case, through the conda2 reader.** Forcing `CUDA_VISIBLE_DEVICES=0,1`
-    inside the task, after Slurm has set its own, gives the mask `'0,1'` on both ranks, on two
-    different nodes. Both resolve to `0000:41:00.0` and the run stops with the launch fix. The 6 Nov
+    inside the task, after Slurm has set its own, gives the mask `'0,1'` on both ranks. Within a
+    run both ranks are on one host, where they resolve to the same `0000:41:00.0` and the run
+    stops with the launch fix. That is the refusal being tested: `decide_placement` compares
+    identities only within a hostname, and the same key on *different* hosts is deliberately
+    allowed (`experiments/test_gpu_binding.py`, "same key on different hosts"). Two runs show
+    it, job 49822198 with both ranks on `sdfampere003` and job 49822313 with both on
+    `sdfampere012`, so the node is reproduced and never the comparison. The 6 Nov
     attempt used `--gpu-bind=none`, saw the mask `'1'`, and so tested the one-GPU collision twice.
     Setting the mask inside the task is deterministic.
 

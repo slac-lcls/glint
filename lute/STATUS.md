@@ -832,10 +832,11 @@ The serial GLINT integration does not have to wait for it.
     - each rank's **conda1 child** lands on the rank's GPU. That probe spawns `sys.executable`
       (`placement_validation/probe_placement.py:33-35`), so it is a child in the *parent's*
       environment and says nothing about the conda2 reader — @monarin's caveat on glint#256.
-  - **Checked through the real conda2 reader** (S3DF jobs 43534733 and 43534839, 6 Nov 2026, `d7fce31`,
-    real XTC2 `mfx101343025` r194, `srun --mpi=pmix`). The worker is started the way `glint_xtc.py`
-    starts it — `envbridge.Env.conda(stack="conda2")` + `envbridge.Worker` — and is asked what device
-    it holds:
+  - **Checked through the conda2 worker** (S3DF jobs 43534733 and 43534839, 6 Nov 2026, `d7fce31`,
+    `srun --mpi=pmix`; scripts and logs for all four jobs below are in
+    `experiments/xtc_bridge/placement_validation/conda2/`). No data was opened. The worker is started
+    the way `glint_xtc.py` starts the reader — `envbridge.Env.conda(stack="conda2")` +
+    `envbridge.Worker` — and is asked what device it holds:
     - 1 rank, `--gpus-per-task=1`: the worker is genuinely conda2 (`xpp_drp_gpu_311`, python 3.11.14,
       CuPy 13.6.0, psana importable) and **resolves to the rank's GPU**;
     - 2 ranks, `--gpus-per-task=1` on 2× A100: both ranks report the identical mask `'0'` while on
@@ -849,7 +850,7 @@ The serial GLINT integration does not have to wait for it.
 
     GLINT left `CUDA_VISIBLE_DEVICES` unchanged in every case.
 
-    **Checked by the driver** (S3DF jobs 49822198 and 49822313, 14 Dec 2026, `5a21ce4`, 2× A100,
+    **Checked by the driver** (S3DF job 49822313, 14 Dec 2026, `5a21ce4`, 2× A100,
     `srun --mpi=pmix`). The runs above identified the device with `cupy.cuda.Device(0).pci_bus_id`,
     which queries it without creating a context, so `nvidia-smi --query-compute-apps` reported no
     process on any GPU and the driver never corroborated CuPy. Here the conda2 worker allocates
@@ -858,9 +859,9 @@ The serial GLINT integration does not have to wait for it.
     - 2 ranks, `--gpus-per-task=1`: rank 0 on `0000:41:00.0` and rank 1 on `0000:81:00.0`, both
       behind the identical mask `'0'`, and `nvidia-smi` names each rank's conda2 worker PID on that
       rank's own GPU. Asked once by the worker and once by the parent, which agree.
-    - So the conda2 reader **allocates** on the rank's GPU, and not only resolves to it.
+    - So the conda2 worker **allocates** on the rank's GPU, and not only resolves to it.
 
-    **The both-GPUs-visible case, through the conda2 reader.** Forcing `CUDA_VISIBLE_DEVICES=0,1`
+    **The both-GPUs-visible case, through the conda2 worker.** Forcing `CUDA_VISIBLE_DEVICES=0,1`
     inside the task, after Slurm has set its own, gives the mask `'0,1'` on both ranks. Within a
     run both ranks are on one host, where they resolve to the same `0000:41:00.0` and the run
     stops with the launch fix. That is the refusal being tested: `decide_placement` compares
@@ -871,7 +872,7 @@ The serial GLINT integration does not have to wait for it.
     attempt used `--gpu-bind=none`, saw the mask `'1'`, and so tested the one-GPU collision twice.
     Setting the mask inside the task is deterministic.
 
-    **The `PS_PARALLEL` override is observed.** With the launcher exporting `PS_PARALLEL=mpi` the
+    **The `PS_PARALLEL` override is observed** (job 49822313). With the launcher exporting `PS_PARALLEL=mpi` the
     conda2 worker inherits `mpi`, and a call into the real `xtc_qreader.run_to_qframes` leaves
     `PS_PARALLEL=none` behind, which is that override running before psana is imported. It is no
     longer source-verified only.

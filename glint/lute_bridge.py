@@ -224,6 +224,8 @@ def resolve_clen_m(spec, h5, i, clen_scale=None, geom_path=""):
         raise ValueError(f"{geom_path}: the .geom has no clen, so the detector distance is unknown. {fix}")
     literal = literal_clen_m(spec, clen_scale)
     if literal is not None:
+        if not np.isfinite(literal):
+            raise ValueError(f"{geom_path}: `clen = {spec}` is not finite. {fix}")
         return literal
     text, unit = _split_clen(spec)
     value = _meta(text, h5, i, None)
@@ -231,7 +233,10 @@ def resolve_clen_m(spec, h5, i, clen_scale=None, geom_path=""):
         why = (f"is an HDF5 path that is not in {getattr(h5, 'filename', 'the data file')}"
                if text.startswith("/") else "is neither a number, with or without the unit m or mm, nor an HDF5 path")
         raise ValueError(f"{geom_path}: `clen = {spec}` {why}. {fix}")
-    return value * _clen_scale(value, unit, clen_scale)
+    resolved = value * _clen_scale(value, unit, clen_scale)
+    if not np.isfinite(resolved):
+        raise ValueError(f"{geom_path}: `clen = {spec}` is not finite for event {i}. {fix}")
+    return resolved
 
 
 def _get_finder(name):

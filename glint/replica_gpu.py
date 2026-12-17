@@ -316,6 +316,8 @@ SETTING_TOL = float(os.environ.get("KC_SETTING_TOL", "0.005"))   # scale-free me
 
 # The four proper 2-fold sign flips of a basis, identity first: (a,b,c) -> (+-a, +-b, +-c) with det +1.
 _FLIPS = np.array([np.diag(d) for d in ((1., 1., 1.), (-1., -1., 1.), (-1., 1., -1.), (1., -1., -1.))])
+# _UNIMOD's changes of basis that only change signs. _ref_settings leaves them to its sign-flip step (FLIP_MIN below).
+_SIGN_ONLY = (_UNIMOD * (1 - np.eye(3)) == 0).all((1, 2))
 _FLIP_SIGN = np.array([[d[0] * d[1], d[0] * d[2], d[1] * d[2]] for d in np.diagonal(_FLIPS, axis1=1, axis2=2)])
 # Only the reference's cosines whose sign a flip changes by at least 2 sin(KC_FLIP_MIN_DEG) -- angles at least
 # this far from 90 deg -- take part in the sign-flip step. Closer to 90 the choice would follow rounding (an exact
@@ -411,12 +413,13 @@ def _setting_radius(G0_bytes):
     The frame's metric is G = G0 + E with |E| <= dev0 (each entry on the scale nrm). Then dev(U^T G U) is at least
     r - a * dev0, where r is U's own deviation on the reference and a = max(|U|^T nrm |U| / nrm) bounds how much U
     magnifies E. Halving dev0 therefore needs dev0 > r / (a + 0.5); the smallest such bound over all U is returned.
-    A U with r = 0 is a symmetry of the reference metric: it leads to the same cell, so it is left out."""
+    A U with r = 0 is a symmetry of the reference metric: it leads to the same cell, so it is left out. So is a U
+    that only changes signs, because the search does not apply it."""
     G0 = np.frombuffer(G0_bytes).reshape(3, 3)
     nrm = np.sqrt(np.outer(np.diag(G0), np.diag(G0)))
     r = (np.abs(np.einsum('kji,jl,klm->kim', _UNIMOD, G0, _UNIMOD) - G0) / nrm).max((1, 2))
     a = (np.einsum('kji,jl,klm->kim', np.abs(_UNIMOD), nrm, np.abs(_UNIMOD)) / nrm).max((1, 2))
-    far = (r / (a + 0.5))[r > 1e-9]
+    far = (r / (a + 0.5))[(r > 1e-9) & ~_SIGN_ONLY]
     return float(far.min()) if far.size else float("inf")
 
 
@@ -446,7 +449,9 @@ def _ref_settings(Ms, Mc):
     off = np.flatnonzero(dev0 > tol)                          # the step of review r2 s4-01
     if len(off):
         k, _ = _closest_settings(G[off], G0, nrm, 0.5 * dev0[off])
-        for t, kt in zip(off[k >= 0], k[k >= 0]):
+        move = k >= 0
+        move[move] = ~_SIGN_ONLY[k[move]]                      # the closest is this basis with other signs: decided below
+        for t, kt in zip(off[move], k[move]):
             Fk[t] = Fk[t] @ _UNIMOD[kt]; Mk[t] = Fk[t]; G[t] = Fk[t].T @ Fk[t]
     cS = _cosines(S)
     res = 2.0 * np.abs(cS) >= FLIP_MIN * (1.0 - 1e-9)          # cosines a sign flip visibly changes (89.9 counts)

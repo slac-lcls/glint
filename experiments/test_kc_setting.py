@@ -211,6 +211,11 @@ for label, cell, D, want_flip in (
     check(f"{label}: {'back in the reference metric' if want_flip else 'left exactly as it is'}",
           (got and back) if want_flip else (not got), f"changed={got}")
 
+for ref, fr in (((50., 60., 70., 90., 90., 89.91), (50., 60., 70., 90., 90., 90.22)),
+                ((60., 70., 80., 90.08, 90., 90.), (60., 70., 80., 89.7, 90., 90.))):
+    Mi = R @ _sf(fr)                                           # over SETTING_TOL, and closer with the other sign
+    check(f"noise across 90 ({ref[3:]} refined to {fr[3:]}) changes no sign", np.array_equal(rg._ref_setting(Mi, cell_to_Ar(*ref)), Mi))
+
 print("\n_closest_settings (batched, columns pruned) picks what the full 3480-way search picks, ties included")
 rs = np.random.default_rng(5); nbad = 0; ntot = 0; ncut = 0
 for cell in ((50., 60., 70., 80., 85., 95.), (79.1, 79.1, 38., 90., 90., 90.), (60., 60., 40., 90., 90., 120.),

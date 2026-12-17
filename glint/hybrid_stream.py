@@ -210,6 +210,8 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
     if vote is not None and (triage_topk or alias_gate is not None):
         raise ValueError("hybrid_index(vote=...) cannot be combined with triage_topk or alias_gate")
     esc_cfg = _escalation_config(escalate)
+    if vote is not None and esc_cfg is not None:
+        raise ValueError("hybrid_index(vote=...) cannot be combined with escalate")
     # Drop NaN/inf and zero-length rows (glint.geom.q_rows_ok) once, here, so the N-best, the rescue, the
     # gates and the written peaks all see the same rows. One NaN row (a peak on no .geom panel, kept by the
     # --images route) used to make both searches return nothing and the frame was dropped without a word

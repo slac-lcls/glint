@@ -211,18 +211,24 @@ for label, cell, D, want_flip in (
     check(f"{label}: {'back in the reference metric' if want_flip else 'left exactly as it is'}",
           (got and back) if want_flip else (not got), f"changed={got}")
 
-print("\n_closest_setting (shortlist + exact einsum) picks what the full 3480-way search picks, ties included")
-rs = np.random.default_rng(5); nbad = 0; ntot = 0
+print("\n_closest_settings (batched, columns pruned) picks what the full 3480-way search picks, ties included")
+rs = np.random.default_rng(5); nbad = 0; ntot = 0; ncut = 0
 for cell in ((50., 60., 70., 80., 85., 95.), (79.1, 79.1, 38., 90., 90., 90.), (60., 60., 40., 90., 90., 120.),
-             (27.24, 31.87, 34.23, 88.52, 108.53, 111.89), (50., 50., 50., 90., 90., 90.)):
-    S = _sf(cell); G0 = S.T @ S; nrm = np.abs(G0).max()
-    for t in range(40):
-        Mb = S @ rg._UNIMOD[rs.integers(len(rg._UNIMOD))] @ (np.eye(3) + (t % 2) * rs.normal(0, 1e-3, (3, 3)))
-        G = Mb.T @ Mb
-        full = np.abs(np.einsum('kji,jl,klm->kim', rg._UNIMOD, G, rg._UNIMOD) - G0).max((1, 2)) / nrm
-        k, dk = rg._closest_setting(G, G0, nrm); kf = int(np.argmin(full))
-        nbad += (k != kf) or (dk != full[kf]); ntot += 1
+             (27.24, 31.87, 34.23, 88.52, 108.53, 111.89), (50., 50., 50., 90., 90., 90.), (40., 60., 90., 90., 90., 110.)):
+    S = _sf(cell); G0 = S.T @ S
+    for nrm in (np.abs(G0).max(), np.sqrt(np.outer(np.diag(G0), np.diag(G0)))):
+        Mb = [S @ rg._UNIMOD[rs.integers(len(rg._UNIMOD))] @ (np.eye(3) + (0, 1e-3, 5e-2)[t % 3] * rs.normal(size=(3, 3)))
+              for t in range(39)] + [rs.normal(0, 60, (3, 3))]        # the last one is unrelated to the cell
+        G = np.stack([m.T @ m for m in Mb])
+        full = np.stack([np.abs(np.einsum('kji,jl,klm->kim', rg._UNIMOD, g, rg._UNIMOD) - G0) / nrm for g in G]).max((2, 3))
+        kf = full.argmin(1); df = full.min(1)
+        k, dk = rg._closest_settings(G, G0, nrm, np.full(40, np.inf))
+        nbad += int(((k != kf) | (dk != df)).sum()); ntot += 40
+        cut = np.where(np.arange(40) % 2, df, np.nextafter(df, np.inf))   # at its minimum: none; just above: found
+        k, dk = rg._closest_settings(G, G0, nrm, cut)
+        ncut += int((k != np.where(np.arange(40) % 2, -1, kf)).sum())
 check("same index and deviation on every metric (exact-tie metrics included)", nbad == 0, f"{nbad}/{ntot} differ")
+check("the cut is strict: no setting at the minimum, the same one just above it", ncut == 0, f"{ncut}/{ntot} wrong")
 
 print("\nStreamDriver passes its class for the primary cell only, not for a relocked extra cell")
 dP = StreamDriver(Mt, PANELS, 0.1, 1.3, (NPAN, NPAN), dtype=np.uint16, B=4, dmin=2.0, use_gpu=False, laue="-1")
@@ -253,8 +259,8 @@ for label, A, B, want in (
     check(label, fused == host == [want] * 40, f"fused {sum(fused)}/40, host {sum(host)}/40")
 
 print("\nrefinement noise alone starts no setting search, and changes no frame")
-_rng, _n, _full = np.random.default_rng(2), [0], rg._closest_setting
-rg._closest_setting = lambda *a: (_n.__setitem__(0, _n[0] + 1), _full(*a))[1]
+_rng, _n, _full = np.random.default_rng(2), [0], rg._closest_settings
+rg._closest_settings = lambda *a: (_n.__setitem__(0, _n[0] + len(a[0])), _full(*a))[1]
 for c in ((60, 60, 100, 90, 90, 120), (50, 62, 71, 90, 104, 90), (30, 35, 40, 75, 82, 70)):
     S = cell_to_Ar(*c); S = S[:, np.argsort(np.linalg.norm(S, axis=0))]
     Ms = [(np.eye(3) + 0.003 * _rng.normal(size=(3, 3))) @ S for _ in range(60)]
@@ -262,7 +268,7 @@ for c in ((60, 60, 100, 90, 90, 120), (50, 62, 71, 90, 104, 90), (30, 35, 40, 75
     out = rg._ref_settings(Ms, S)
     check(f"{c}: 60 frames at 0.3% noise, 0 searched, 0 moved",
           _n[0] == 0 and all(np.array_equal(a, b) for a, b in zip(out, Ms)), _n[0])
-rg._closest_setting = _full
+rg._closest_settings = _full
 
 print("\nthe CUDA-graph cache is keyed on the handedness branch, not on the cell alone")
 P0 = rgb._cell_params(cell_to_Ar(*NEAR[0][1])); P1 = rgb._cell_params(cell_to_Ar(*NEAR[0][1]), laue="-1")

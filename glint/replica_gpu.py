@@ -358,23 +358,51 @@ def _ref_setting(M, Mc):
     return _ref_settings([M], Mc)[0]
 
 
-# vec(G) -> the 6 unique entries of U^T G U for all 3480 U in one product: a shortlist for _closest_setting.
-_IU = np.triu_indices(3)
-_UPROJ = np.einsum('kji,klm->kimjl', _UNIMOD, _UNIMOD)[:, _IU[0], _IU[1]].reshape(-1, 9)
+# For _closest_settings: the 26 columns a _UNIMOD matrix can have, and the index of the matrix with columns
+# (u, v, w), -1 where there is none.
+_UCOLS = np.array([v for v in itertools.product((-1, 0, 1), repeat=3) if any(v)], dtype=float)
+_UCOL_OF = np.full((3, 3, 3), -1)
+_UCOL_OF[tuple(_UCOLS.astype(int).T + 1)] = np.arange(26)
+_UINDEX = np.full((26, 26, 26), -1)
+_UINDEX[tuple(_UCOL_OF[tuple(_UNIMOD[:, :, j].astype(int).T + 1)] for j in range(3))] = np.arange(len(_UNIMOD))
 
 
-def _closest_setting(G, G0, nrm):
-    """(k, dev[k]) for k = argmin over the 3480 U of max(|U^T G U - G0| / nrm), nrm a scalar or 3x3, EXACTLY as
-    the full einsum gives it (same values, the first index among exact ties), at a fraction of its cost: one product
-    over the 6 unique entries shortlists every U within a rounding margin of the minimum, and only those are evaluated with the
-    original einsum (whose per-U arithmetic does not depend on how many U it is handed)."""
-    approx = np.abs((_UPROJ @ G.ravel()).reshape(-1, 6) - G0[_IU]) / np.broadcast_to(nrm, (3, 3))[_IU]
-    approx = approx.max(1)
-    c = np.flatnonzero(approx <= approx.min() + 1e-9)
-    dev = np.abs(np.einsum('kji,jl,klm->kim', _UNIMOD[c], G, _UNIMOD[c]) - G0) / nrm
-    dev = dev.max((1, 2))
-    j = int(np.argmin(dev))
-    return int(c[j]), dev[j]
+def _closest_settings(G, G0, nrm, cut, first=0.05):
+    """For each metric G[t], (k, dev[k]) of the U that minimizes dev = max(|U^T G U - G0| / nrm) over the 3480, the
+    first index among exact ties, or (-1, inf) when no U has dev < cut[t]. nrm is a scalar or 3x3.
+
+    The whole batch at once, and the answer is that of the full search: the three diagonal entries of U^T G U
+    depend on one column of U each, so a column whose own entry is off by cut or more cannot be part of an
+    accepted U. Few columns pass, and dev is computed for their combinations only. A large cut lets many pass, so
+    the search starts at the cut `first` and quadruples it for the frames with no U yet: a U found below a smaller
+    cut is the minimum over all."""
+    cut = np.asarray(cut, float); nrm = np.broadcast_to(nrm, (3, 3))
+    k = np.full(len(G), -1); dk = np.full(len(G), np.inf)
+    todo = np.arange(len(G))
+    while len(todo):
+        k[todo], dk[todo] = _settings_below(G[todo], G0, nrm, np.minimum(cut[todo], first))
+        todo = todo[(k[todo] < 0) & (cut[todo] > first)]
+        first *= 4
+    return k, dk
+
+
+def _settings_below(G, G0, nrm, cut):
+    """_closest_settings at one cut per frame."""
+    k = np.full(len(G), -1); dk = np.full(len(G), np.inf)
+    d = np.einsum('vj,tjl,vl->tv', _UCOLS, G, _UCOLS)
+    ok = np.abs(d[:, None] - np.diag(G0)[:, None]) / np.diag(nrm)[:, None] < cut[:, None, None] + 1e-9
+    t, u = np.nonzero(ok[:, 0])
+    r, v = np.nonzero(ok[t, 1]); t, u = t[r], u[r]
+    r, w = np.nonzero(ok[t, 2] & (_UINDEX[u, v] >= 0)); t = t[r]
+    c = _UINDEX[u[r], v[r], w]
+    if len(t):
+        U = _UNIMOD[c]
+        dev = (np.abs(np.einsum('nji,njl,nlm->nim', U, G[t], U) - G0) / nrm).max((1, 2))
+        o = np.lexsort((c, dev, t))                            # per frame: smallest dev, then smallest index
+        o = o[np.r_[True, t[o][1:] != t[o][:-1]]]
+        o = o[dev[o] < cut[t[o]]]
+        k[t[o]] = c[o]; dk[t[o]] = dev[o]
+    return k, dk
 
 
 @functools.lru_cache(maxsize=8)
@@ -389,7 +417,8 @@ def _setting_radius(G0_bytes):
 
 def _ref_settings(Ms, Mc):
     """_ref_setting for a batch of frames against one reference: the same result per frame, with the per-frame
-    host work cut to one 3x3 product (the guard, the cosines and the sign-flip choice run on the whole batch)."""
+    host work cut to one 3x3 product (the guard, the setting search, the cosines and the sign-flip choice run on
+    the whole batch)."""
     out = list(Ms)
     idx = [i for i, M in enumerate(Ms) if M is not None]
     if not idx:
@@ -409,10 +438,11 @@ def _ref_settings(Ms, Mc):
     G = np.stack([f.T @ f for f in Fk])
     dev0 = (np.abs(G - G0) / nrm).max((1, 2))
     tol = max(SETTING_TOL, 0.25 * _setting_radius(G0.tobytes()))     # refinement noise alone starts no search
-    for t in np.flatnonzero(dev0 > tol):                      # the step of review r2 s4-01
-        k, dk = _closest_setting(G[t], G0, nrm)
-        if dk < 0.5 * dev0[t]:
-            Fk[t] = Fk[t] @ _UNIMOD[k]; Mk[t] = Fk[t]; G[t] = Fk[t].T @ Fk[t]
+    off = np.flatnonzero(dev0 > tol)                          # the step of review r2 s4-01
+    if len(off):
+        k, _ = _closest_settings(G[off], G0, nrm, 0.5 * dev0[off])
+        for t, kt in zip(off[k >= 0], k[k >= 0]):
+            Fk[t] = Fk[t] @ _UNIMOD[kt]; Mk[t] = Fk[t]; G[t] = Fk[t].T @ Fk[t]
     cS = _cosines(S)
     res = 2.0 * np.abs(cS) >= FLIP_MIN * (1.0 - 1e-9)          # cosines a sign flip visibly changes (89.9 counts)
     if res.any():

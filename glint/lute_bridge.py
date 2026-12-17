@@ -22,7 +22,7 @@ import numpy as np
 
 from glint.geom import Q_FLOOR, _q_from_panels, clean_q   # one geometry core, two panel schemas -- see geom.py
 from glint.geom import _vec             # ...and one fs/ss direction parser, so the routes agree
-from glint.geom import _check_basis, is_bad_region, warn_bad_regions
+from glint.geom import _check_basis, check_panel_z, is_bad_region, warn_bad_regions
 
 HC_EV_A = 12398.419843320026     # h*c in eV*Angstrom -> lambda[A] = HC/E[eV]
 
@@ -60,6 +60,8 @@ def parse_geom(path):
             min_fs=int(d["min_fs"]), max_fs=int(d["max_fs"]),
             min_ss=int(d["min_ss"]), max_ss=int(d["max_ss"]))
         _check_basis(name, p["fs"][0], p["fs"][1], p["ss"][0], p["ss"][1])
+        if d.get("clen", glob.get("clen")) is not None:
+            p["clen"] = d.get("clen", glob.get("clen"))     # raw text, for clen_spec_of; no z is taken from it here
         # Carry the dimN keys through in geom.parse_geom's convention -- integers as floats, axis
         # names ('%', 'ss', 'fs') as strings -- so predict._panel_slab reads the slab mapping off
         # THESE panels too. This schema dropped them, which left integrate_cxi's layout decision
@@ -149,7 +151,9 @@ def lambda_from_eV(eV):
 
 
 def _meta(spec, h5, i, default):
-    """A .geom global value: a plain float, or an h5 path ('/...') read per event from the CXI."""
+    """A .geom global value: a plain float, or an h5 path ('/...') read per event from the CXI.
+
+    A dataset that holds one value, in any shape, gives that value for every event."""
     if spec is None:
         return default
     try:
@@ -158,8 +162,109 @@ def _meta(spec, h5, i, default):
         pass
     if isinstance(spec, str) and spec.startswith("/") and h5 is not None and spec in h5:
         v = h5[spec]
-        return float(v[i]) if getattr(v, "ndim", 0) >= 1 and v.shape[0] > i else float(v[()])
+        x = np.asarray(v[i] if getattr(v, "ndim", 0) >= 1 and v.shape[0] > i else v[()])
+        return float(x.item())                           # not float(x): NumPy 2.5 refuses an array of one element
     return default
+
+
+_CLEN_UNIT_M = {"m": 1.0, "mm": 1e-3}
+# Relative change of the panel distance before --ring-focus builds a new mask. |q| moves by at most this
+# fraction, so by 3e-4 1/A at ring_qmask's qmax = 0.6: a tenth of its annulus half-width.
+RING_CLEN_TOL = 5e-4
+
+
+def _split_clen(spec):
+    """A .geom clen -> (number or HDF5 path as text, metres per unit or None when no unit is written).
+
+    CrystFEL allows `clen = 0.12`, `clen = 120 mm`, `clen = 0.12 m`, and the same units after an HDF5 path."""
+    parts = str(spec).split()
+    if len(parts) == 2 and parts[1] in _CLEN_UNIT_M:
+        return parts[0], _CLEN_UNIT_M[parts[1]]
+    return str(spec).strip(), None
+
+
+def _clen_scale(value, unit, clen_scale):
+    """Metres per unit of `value`: the caller's clen_scale, else the .geom's unit, else metres, or mm above 10."""
+    if clen_scale is not None:
+        return clen_scale
+    if unit is not None:
+        return unit
+    return 0.001 if abs(value) > 10 else 1.0
+
+
+def literal_clen_m(spec, clen_scale=None):
+    """The distance [m] a .geom clen states as a number, or None for an HDF5 path, an unreadable value or no clen."""
+    if spec is None:
+        return None
+    text, unit = _split_clen(spec)
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value * _clen_scale(value, unit, clen_scale)
+
+
+def clen_spec_of(panels, glob, geom_path="", clen_scale=None):
+    """The one clen of a parsed .geom (parse_geom): the global key, or the panels' own when they all agree.
+
+    A panel's own value wins over the global one, as for every other CrystFEL panel default. The --images
+    route carries a single distance per event, so panels at different clen are refused here and not read
+    at one of the values. The values are compared under the caller's clen_scale, which overrides their units:
+    0.12 m and 120 mm are one distance without it and two with it."""
+    specs = {p["clen"] if "clen" in p else glob.get("clen") for p in panels} or {glob.get("clen")}
+    metres = {s: literal_clen_m(s, clen_scale) for s in specs}
+
+    def key(s):                                                    # 0.12 == 120 mm; a path by its name and unit
+        if metres[s] is not None:
+            return round(metres[s], 9)
+        return s if s is None else _split_clen(s) if clen_scale is None else _split_clen(s)[0]
+    distinct = {key(s) for s in specs}
+    if len(distinct) > 1:
+        raise ValueError(
+            f"{geom_path}: the panels give different clen values ({', '.join(sorted(map(str, specs)))}). The "
+            f"--images route reads one clen per event: write one global clen and put the differences in "
+            f"each panel's coffset.")
+    return min(specs, key=str)
+
+
+def resolve_clen_m(spec, h5, i, clen_scale=None, geom_path="", panels=()):
+    """Detector distance [m] of event i, WITHOUT coffset, from a .geom clen (number or HDF5 path, unit optional).
+
+    Raises ValueError when the distance cannot be read. It used to fall back to 0.1 m without a message,
+    which scaled every |q| of the run by the wrong distance (glint review r3 F-02). With `panels`, also when one of
+    them ends at clen + coffset = 0, e.g. for an encoder that reads 0."""
+    clen = _read_clen_m(spec, h5, i, clen_scale, geom_path)
+    for p in panels:
+        try:
+            check_panel_z(p["name"], clen + p["coffset"])
+        except ValueError as e:
+            raise ValueError(f"{geom_path}: `clen = {spec}`, event {i}: {e}") from None
+    return clen
+
+
+def _read_clen_m(spec, h5, i, clen_scale, geom_path):
+    """resolve_clen_m without the panels: the number, or a ValueError that says why there is none."""
+    fix = "Write the distance in the .geom, e.g. `clen = 0.12` (metres) or `clen = 120 mm`."
+    if spec is None:
+        raise ValueError(f"{geom_path}: the .geom has no clen, so the detector distance is unknown. {fix}")
+    literal = literal_clen_m(spec, clen_scale)
+    if literal is not None:
+        if not np.isfinite(literal):
+            raise ValueError(f"{geom_path}: `clen = {spec}` is not finite. {fix}")
+        return literal
+    text, unit = _split_clen(spec)
+    try:
+        value = _meta(text, h5, i, None)
+    except (TypeError, ValueError) as e:                           # a group, a string, an array with no entry for i
+        raise ValueError(f"{geom_path}: `clen = {spec}` cannot be read for event {i} ({e}). {fix}") from e
+    if value is None:
+        why = (f"is an HDF5 path that is not in {getattr(h5, 'filename', 'the data file')}"
+               if text.startswith("/") else "is neither a number, with or without the unit m or mm, nor an HDF5 path")
+        raise ValueError(f"{geom_path}: `clen = {spec}` {why}. {fix}")
+    resolved = value * _clen_scale(value, unit, clen_scale)
+    if not np.isfinite(resolved):
+        raise ValueError(f"{geom_path}: `clen = {spec}` is not finite for event {i}. {fix}")
+    return resolved
 
 
 def _get_finder(name):
@@ -176,9 +281,10 @@ def _get_finder(name):
 
 def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, data_key=None,
                     clen_scale=None, peakfinder="v4", top_n=0, ring_focus=None, per_panel=False,
-                    event_axis=None, **pf_kw):
+                    event_axis=None, _unread=None, **pf_kw):
     """Self-contained GLINT front end: read a .cxi and bridge detector peaks to reciprocal q-vectors -- no
-    CrystFEL peak-search stream in between. Returns (frames [(N,3) q in 1/A], images [{image,event}]).
+    CrystFEL peak-search stream in between. Returns (frames [(N,3) q in 1/A], images [{image,event,clen_m}]),
+    where clen_m is the distance [m] that event was read at, without coffset (None if it could not be read).
 
     peakfinder: 'v4' (default) / 'pf9' -> self peak-find each image with the vendored DRP finder; 'stored'
     -> REUSE the .cxi's own peakfinder8/Cheetah peaks in /entry_1/result_1 (no redundant peak-find -- the
@@ -186,7 +292,10 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
     top_n: keep only the N strongest peaks per frame (0 = all; guards a finder that over-finds on background).
     per_panel: on a multi-panel slab, run the finder once per panel rectangle (slab_rects), so nothing it
     computes reaches across a panel seam. Off by default: one finder per panel costs a fixed overhead per panel.
-    clen/photon_energy may be per-event h5 paths; clen_scale converts encoder units to metres (auto: >10 => mm).
+    clen/photon_energy may be per-event h5 paths. clen may carry a unit (m or mm); clen_scale overrides it, and
+    without either a value above 10 is read as mm. A clen that cannot be read raises ValueError (resolve_clen_m)
+    for an event with enough peaks to index, and at the end when no event has enough. One bad reading on a blank
+    event does not stop a run: it is counted on stderr. (_unread: the .list recursion collects those here.)
 
     cxi_path may also be a CrystFEL .list/.lst of .cxi files (FindPeaksSFX's result); frames from all listed
     .cxi are concatenated so IndexGLINT is a drop-in for the .list that feeds CrystFELIndexer.
@@ -205,16 +314,18 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
     if str(cxi_path).endswith((".list", ".lst")):
         with open(cxi_path) as fh:
             paths = [ln.split()[0] for ln in fh if ln.strip() and not ln.lstrip().startswith("#")]
-        frames, images = [], []
+        frames, images, unread = [], [], []
         for pth in paths:
             remaining = (n - len(frames)) if n else 0   # pass the REMAINING budget so we don't read whole files
             fr, im = frames_from_cxi(pth, geom_path, wavelength_A=wavelength_A, n=remaining, min_peaks=min_peaks,
                                      data_key=data_key, clen_scale=clen_scale, peakfinder=peakfinder,
                                      top_n=top_n, ring_focus=ring_focus, per_panel=per_panel,
-                                     event_axis=event_axis, **pf_kw)
+                                     event_axis=event_axis, _unread=unread, **pf_kw)
             frames += fr; images += im
             if n and len(frames) >= n:
                 break
+        if unread and not any(len(q) for q in frames):
+            raise unread[0]
         return (frames[:n], images[:n]) if n else (frames, images)
     import h5py
     from glint.predict import _leading_axis_is_events, _panel_slab
@@ -224,14 +335,26 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
     panel_slabs = _slabs if len(panels) > 1 and all(s is not None for s in _slabs) else None
     n_slabs_geom = len(set(panel_slabs)) if panel_slabs is not None else 0
     data_key = data_key or glob.get("data", "/entry_1/data_1/data")
-    clen_spec, en_spec, mask_key = glob.get("clen"), glob.get("photon_energy"), glob.get("mask")
+    clen_spec = clen_spec_of(panels, glob, geom_path, clen_scale)
+    en_spec, mask_key = glob.get("photon_energy"), glob.get("mask")
     f = h5py.File(cxi_path, "r")
     dropped = [0, 0]                                                # rows dropped by _q, frames they were in
+    unread = []                                                     # the error of each event whose distance is unreadable
 
-    def _q(xarr, yarr, i, pans=panels, clean=True):                 # (fs,ss) peaks -> q for event i
-        clen = _meta(clen_spec, f, i, 0.1)
-        scale = clen_scale if clen_scale is not None else (0.001 if abs(clen) > 10 else 1.0)
-        clen = clen * scale                     # no coffset: peaks_to_q adds each panel's (parse_geom)
+    def _event(i):                                                  # metadata of event i, its distance included
+        # Read for every event, before any peak count: a run whose frames all have too few peaks used to end in
+        # "no frames" when the real fault was a distance that cannot be read. None = unreadable; _q raises it.
+        # no coffset here: peaks_to_q adds each panel's (parse_geom)
+        images.append({"image": cxi_path, "event": i, "clen_m": None})
+        try:
+            images[-1]["clen_m"] = resolve_clen_m(clen_spec, f, i, clen_scale, geom_path, panels)
+        except ValueError as e:
+            unread.append(ValueError(str(e)))                       # a copy: the traceback of e would keep f open
+        return images[-1]["clen_m"]
+
+    def _q(xarr, yarr, i, clen, pans=panels, clean=True):           # (fs,ss) peaks -> q for event i, at its clen
+        if clen is None:
+            raise unread[-1]
         wl = wavelength_A
         if wl is None:
             eV = _meta(en_spec, f, i, None)
@@ -256,6 +379,15 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
             sys.stderr.write(
                 f"glint: {cxi_path}: dropped {dropped[0]} peak(s) in {dropped[1]} frame(s) that fall on no "
                 f".geom panel or at |q| <= {Q_FLOOR:g} 1/A (the beam centre); the rest of each frame is kept.\n")
+
+    def _report_unread():
+        if _unread is not None:
+            _unread.extend(unread)
+        elif unread and not any(len(q) for q in frames):            # nothing to index: the distance is the fault to name
+            raise unread[0]
+        if unread:
+            sys.stderr.write(f"glint: the distance of {len(unread)} event(s) with too few peaks to index could not be "
+                             f"read, and they are kept as empty frames. The first: {unread[0]}\n")
 
     frames, images = [], []
     if peakfinder == "stored":                                     # reuse the .cxi's own peakfinder8/Cheetah peaks
@@ -295,7 +427,7 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
                 pint = None
         nfr = min(n, px.shape[0]) if n else px.shape[0]
         for i in range(nfr):
-            k = int(npk[i]); images.append({"image": cxi_path, "event": i})
+            clen, k = _event(i), int(npk[i])
             x, y = np.asarray(px[i, :k], float), np.asarray(py[i, :k], float)
             if top_n and k > top_n:
                 if pint is not None:
@@ -303,9 +435,9 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
                 else:
                     keep = np.arange(top_n)
                 x, y = x[keep], y[keep]
-            q = _q(x, y, i) if len(x) >= min_peaks else np.empty((0, 3))
+            q = _q(x, y, i, clen) if len(x) and len(x) >= min_peaks else np.empty((0, 3))
             frames.append(q if len(q) >= min_peaks else np.empty((0, 3)))     # min_peaks counts usable rows
-        _report_dropped()
+        _report_dropped(); _report_unread()
         return frames, images
 
     data = f[data_key]
@@ -404,12 +536,25 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
             good[0] if (stack and good.ndim == 3) else good) for k in groups}
     if ring_focus is not None:                                     # KNOWN-CELL: search only the powder-ring annuli
         cell6, qlow = ring_focus
-        c0 = _meta(clen_spec, f, 0, 0.1); sc = clen_scale if clen_scale is not None else (0.001 if abs(c0) > 10 else 1.0)
         e0 = _meta(en_spec, f, 0, None); wl0 = wavelength_A or (lambda_from_eV(e0) if e0 else None)
         from glint.ring_mask import ring_qmask
-        for k, grp in groups.items():                              # one canvas per slab: windows overlap across slabs
-            rmask = ring_qmask(grp, c0 * sc, wl0, cell6, (H, W), qlow=qlow)   # panels carry the coffset
-            masks[k] = rmask if masks[k] is None else (masks[k] & rmask)
+    rings = []                                                     # [(clen, {slab: ring mask})], newest last
+
+    def _mask(k, i, clen):                                         # the search mask of slab k for event i
+        m = masks[k]
+        if m is not None and m.ndim == 3:                          # (event, ss, fs)
+            m = m[i if m.shape[0] > 1 else 0]
+        if ring_focus is None or clen is None:                     # no distance, no rings: search the whole frame, so
+            return m                                               # that a hit is not taken for a blank and _q raises
+        # The rings sit at this event's distance. A mask is reused while the distance stays within RING_CLEN_TOL
+        # of the one it was built at, so encoder noise does not rebuild it on every event.
+        near = min((abs(clen + p["coffset"]) for p in panels), default=0.0)
+        hit = next((r for c, r in rings if abs(c - clen) <= RING_CLEN_TOL * near), None)
+        if hit is None:
+            hit = {s: ring_qmask(grp, clen, wl0, cell6, (H, W), qlow=qlow)   # panels carry the coffset
+                   for s, grp in groups.items()}                   # one canvas per slab: windows overlap across slabs
+            rings[:] = rings[-7:] + [(clen, hit)]                  # a distance scan keeps the last eight
+        return hit[k] if m is None else (m & hit[k])
     finder = _get_finder(peakfinder)
     # per_panel on a multi-panel slab: one finder per panel rectangle, so no background ring, local-max
     # window or component reaches across a panel seam (peakfinder_v4.PerPanelFinder). One panel: unchanged.
@@ -417,10 +562,10 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
     if rects is not None:
         from glint.peakfinder_v4 import merge_panel_peaks
     for i in range(nfr):
-        images.append({"image": cxi_path, "event": i})
+        clen = _event(i)
         if not stack:
             img = np.asarray(data[i] if data.ndim >= 3 else data, np.float32)
-            m = masks[None]
+            m = _mask(None, i, clen)
             if rects is None:
                 pk = finder(img, mask=m, **pf_kw)
             else:
@@ -430,7 +575,7 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
             if top_n and len(x) > top_n:                           # keep the strongest (guards over-finding)
                 s = np.asarray(pk.get("intensity", pk.get("snr", np.zeros(len(x)))))
                 keep = np.argsort(s)[::-1][:top_n]; x, y = x[keep], y[keep]
-            q = _q(x, y, i) if len(x) else np.empty((0, 3))
+            q = _q(x, y, i, clen) if len(x) and len(x) >= min_peaks else np.empty((0, 3))
             frames.append(q if len(q) >= min_peaks else np.empty((0, 3)))     # min_peaks counts usable rows
             continue
         # PANEL STACK: peak-find each slab on its own, map its peaks through ITS panels only, and join
@@ -438,10 +583,7 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
         stk = data[i] if data.ndim >= 4 else data
         xs, ys, ws, ks = [], [], [], []
         for k, grp in groups.items():
-            mask = masks[k]
-            if mask is not None and mask.ndim == 3:
-                mask = mask[i if mask.shape[0] > 1 else 0]
-            pk = finder(np.asarray(stk[k], np.float32), mask=mask, **pf_kw)
+            pk = finder(np.asarray(stk[k], np.float32), mask=_mask(k, i, clen), **pf_kw)
             xk = np.asarray(pk["x"], float)
             xs.append(xk); ys.append(np.asarray(pk["y"], float))
             ws.append(np.asarray(pk.get("intensity", pk.get("snr", np.zeros(len(xk)))), float))
@@ -456,8 +598,8 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
         for k, grp in groups.items():
             r = kk == k
             if r.any():
-                q[r] = _q(x[r], y[r], i, grp, clean=False)   # raw, so rows stay aligned with x, y
+                q[r] = _q(x[r], y[r], i, clen, grp, clean=False)   # raw, so rows stay aligned with x, y
         q = _clean(q)                                       # then drop unusable rows once per event
         frames.append(q if len(q) >= min_peaks else np.empty((0, 3)))
-    _report_dropped()
+    _report_dropped(); _report_unread()
     return frames, images

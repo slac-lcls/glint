@@ -5,6 +5,27 @@ in the pages it guards; this file names what changed, not how much.
 
 ## Unreleased
 
+### Detector distance
+- `--images`: a `.geom` `clen` with a unit (`120 mm`, `0.12 m`, also after an HDF5 path) or written per panel is now
+  read. A `clen` that is missing, unreadable, or an HDF5 path absent from the `.cxi` stops the run and names the
+  line. All of these were read as 0.1 m without a message, in peak finding and in `--integrate`. Panels with
+  different `clen` are refused on this route.
+- `--peaks --integrate`: a `.geom` with `clen` only per panel was indexed at that distance and integrated at 0.1 m.
+  Both now use the panel's own value, and the stream header states it.
+  A panel with no `clen` of its own and no global one is integrated at 0 plus its `coffset`, where it was indexed.
+- `--images` and `--peaks`: every chunk of the stream states the `clen` its frame was read at. Without `--integrate`
+  it said 0.15 m, and with it, frames without a crystal did when `clen` is an HDF5 path.
+- `--images` names a `clen` that cannot be read when all frames have too few peaks to index. The run used to end in
+  "no frames". A bad reading on a blank frame of a run that has others to index is counted on stderr.
+- `--images`: a `clen` or `photon_energy` dataset that holds one value as an array is read with any NumPy. NumPy 2.5
+  refuses the conversion that was used, and the run stopped. The same for one value per event stored as a column.
+- `--images --ring-focus` follows a distance that changes from event to event. The mask was made at the first event's.
+- `frames_from_cxi` and `integrate_cxi` compare panels under `clen_scale` when it is given.
+- `--images` and `--peaks` refuse a panel whose `clen` + `coffset` is 0 or not finite, e.g. a `.geom` with neither, or
+  an encoder that reads 0. Every predicted spot then fell on the beam center.
+- `--images --min-peaks 0`: the chunk of a blank frame whose distance could not be read has no
+  `average_camera_length` line. It said 0.15 m.
+
 ### Streaming driver
 - `StreamDriver(recurrence_alpha=...)`: an opt-in second lock rule for low-hit-rate runs, where the vote's
   pool-share gate cannot be met. A cell locks when it recurs as a frame's top blind candidate more often than

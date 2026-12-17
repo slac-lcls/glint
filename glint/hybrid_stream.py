@@ -164,6 +164,13 @@ def _escalation_config(escalate):
         cfg[key] = int(v)
     return cfg
 
+def _frame_meta(meta):
+    """What a result keeps of its images[i] entry: the frame's name, and the distance it was read at when the
+    front end gives one, so that the stream writers state that distance for frames with no crystal too. None (the
+    front end could not read it) is kept as None, and the writers then state no distance."""
+    return {k: meta[k] for k in ("image", "event", "clen_m") if k in meta}
+
+
 def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, cascade=None,
                  alias_gate=None, triage_topk=None, escalate=None, select="first", laue=None,
                  alias_fold=False):
@@ -356,7 +363,7 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
             hkl, qin, _ = _hkl(q, M); n_idx += 1
         else:
             hkl, qin = None, q
-        results.append({"image": meta["image"], "event": meta["event"], "M": M, "q": qin, "hkl": hkl})
+        results.append({**_frame_meta(meta), "M": M, "q": qin, "hkl": hkl})
     n_casc = 0                                                   # (5) optional external cascade on the still-unindexed
     if cascade is not None and Mc is not None:
         resid = [i for i, r in enumerate(results) if r["M"] is None]
@@ -440,7 +447,7 @@ def dense_index(frames, images=None, warmup=True):
             hkl, qin, _ = _hkl(q, M); n_idx += 1
         else:
             hkl, qin = None, q
-        results.append({"image": meta["image"], "event": meta["event"], "M": M, "q": qin, "hkl": hkl})
+        results.append({**_frame_meta(meta), "M": M, "q": qin, "hkl": hkl})
     stats = {"n": n, "mode": "dense", "n_blind": n_idx, "support": -1, "edges": None,
              "n_nbest": 0, "n_resc": 0, "n_casc": 0, "n_idx": n_idx, "Mc": None}
     return results, stats
@@ -564,7 +571,7 @@ def index_known_fast(frames, Mc, batch=32, images=None, laue=None):
             hkl, qin, _ = _hkl(q, M); n_idx += 1
         else:
             M, hkl, qin = None, None, q
-        results.append({"image": meta["image"], "event": meta["event"], "M": M, "q": qin, "hkl": hkl})
+        results.append({**_frame_meta(meta), "M": M, "q": qin, "hkl": hkl})
     stats = {"n": n, "n_idx": n_idx, "mode": "known_fast", "Mc": Mcn,
              "edges": np.round(np.sort(np.linalg.norm(Mcn, axis=0)), 1)}
     return results, stats

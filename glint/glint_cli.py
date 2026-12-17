@@ -82,7 +82,7 @@ def _stream_photon_eV(wavelength_A, geom_energy, geom_wavelength_A=None):
 
 
 def _load_frames(args):
-    """Return (frames [list of (N,3) q in 1/A], images [list of {image,event}])."""
+    """Return (frames [list of (N,3) q in 1/A], images [list of {image,event}, and clen_m [m] with --images or --peaks])."""
     from glint.geom import clean_frames, parse_geom, read_crystfel_peaks, peaks_to_q
     if args.qframes:
         from glint.glint_fast import load
@@ -112,6 +112,13 @@ def _load_frames(args):
         for ch in chunks:
             frames.append(peaks_to_q(ch["peaks"], geom, wavelength_A=args.wavelength))
             images.append({"image": ch["image"] or "glint.cxi", "event": ch["event"]})
+        if images:                                               # the distance every frame was indexed at
+            from glint.geom import _panel_z
+            from glint.predict import _common_clen_m
+            clen = _common_clen_m(geom["panels"], geom.get("global", {}))
+            for name, p in geom["panels"].items():               # blank frames too. Not panels_from_geom: it needs min_fs etc.
+                _panel_z(name, p)
+            images = [{**im, "clen_m": clen} for im in images]
     # Every route, --qframes included: drop NaN/inf and zero-length rows before --min-peaks counts them
     # (glint.geom.q_rows_ok). --images and --peaks already did; a clean frame is the same object.
     frames = clean_frames(frames)
@@ -305,7 +312,7 @@ def main():
         _ev_axis = _EVENT_AXIS[args.event_axis]
         if args.images:                                          # stacked .cxi: read data[event] directly (self-contained)
             from glint.predict import integrate_cxi
-            from glint.lute_bridge import parse_geom as _pg
+            from glint.lute_bridge import clen_spec_of, literal_clen_m, parse_geom as _pg
             code = str(args.lattice or "").strip()
             lt = _lattice_type_from_lattice_code(code)
             if lt is not None:
@@ -319,15 +326,17 @@ def main():
                                       data_key=args.data_path, event_axis=_ev_axis)
             _panels, _g = _pg(args.geom)
             _pnames = [p["name"] for p in _panels]
+            _clen = literal_clen_m(clen_spec_of(_panels, _g, args.geom))     # None for an HDF5 path
             # integrate_cxi gives each integrated frame its own photon_eV / clen_m, and its chunk header
-            # uses those. These run-level values reach only the chunks with no integrated crystal;
+            # uses those; a frame with no crystal brings its clen_m from _load_frames. The run-level energy
+            # reaches only the chunks with no integrated crystal, and the run-level clen_m is a fallback.
             # --wavelength wins over the .geom there too, as it does in integration (#241).
             stats["n_written"] = write_stream_integrated(
                 results, args.out, geom_text=open(args.geom).read(),
                 photon_eV=_stream_photon_eV(args.wavelength, _g.get("photon_energy")),
-                clen_m=_num(_g.get("clen"), 0.15), panel_names=_pnames)
+                clen_m=0.15 if _clen is None else _clen, panel_names=_pnames)
         else:                                                    # per-file images (legacy detectors)
-            from glint.predict import integrate_frames
+            from glint.predict import integrate_frames, panels_from_geom
             from glint.geom import parse_geom
             geomd = parse_geom(args.geom); gg = geomd.get("global", {})
             # Predict at the wavelength the frames were INDEXED at: _load_frames handed --wavelength to
@@ -342,7 +351,7 @@ def main():
             stats["n_written"] = write_stream_integrated(
                 results, args.out, geom_text=open(args.geom).read(),
                 photon_eV=_stream_photon_eV(args.wavelength, gg.get("photon_energy"), geomd["wavelength_A"]),
-                clen_m=_num(gg.get("clen"), 0.15), panel_names=_pnames or None)
+                clen_m=panels_from_geom(geomd)[1], panel_names=_pnames or None)
     else:
         # the .geom is what makes the stream readable at all -- see stream.write_stream
         stats["n_written"] = write_stream(results, args.out,

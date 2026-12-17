@@ -459,18 +459,31 @@ def _grp_reduced(reps, RP, rtol, ctol, vtol, runner_out=None, groups_out=None):
             if k is not None:                      # a degenerate cell seeds nothing
                 dens[k] = dens.get(k, 0) + w
         reps = sorted(reps, key=lambda t: (-dens.get(_cellof(t[0]), 0), _key(t[0])))
+    # First match wins, one group at a time: the next cell without a group starts one, and takes every cell left that
+    # matches it. Those are the pairs a cell-by-cell loop tests, so the groups are the same; here each seed meets all
+    # of them in one array operation. Cells are kept sorted by volume, so a seed only looks at the volumes in reach.
     groups = []                                               # [rep_index, total_weight, members]
-    for idx, w in reps:
-        (li, ci), di = RP[idx]
-        for grp in groups:
-            (lj, cj), dj = RP[grp[0]]
-            if (abs(di - dj) <= vtol * (0.5 * (di + dj))
-                    and bool(np.all(np.abs(li - lj) <= rtol * (0.5 * (li + lj))))
-                    and same_angles(li, ci, lj, cj, rtol, ctol)):
-                grp[1] += w; grp[2].append(idx)
-                break
-        else:
-            groups.append([idx, w, [idx]])
+    n = len(reps)
+    L = np.array([RP[i][0][0] for i, _ in reps], float).reshape(n, 3)
+    C = np.array([RP[i][0][1] for i, _ in reps], float).reshape(n, 3)
+    D = np.array([RP[i][1] for i, _ in reps], float)
+    by_vol = np.argsort(D, kind="stable"); Dv = D[by_vol]     # nan last
+    free = np.ones(n, bool)
+    reach = (1 + 0.5 * vtol) / (1 - 0.5 * vtol) * (1 + 1e-9) if vtol < 2 else np.inf     # a little wide: tested below
+    for s in range(n):
+        if not free[s]:
+            continue
+        free[s] = False
+        t = by_vol[np.searchsorted(Dv, D[s] / reach):np.searchsorted(Dv, D[s] * reach, side="right")]
+        t = t[free[t]]
+        with np.errstate(invalid="ignore"):
+            t = t[np.abs(D[t] - D[s]) <= vtol * (0.5 * (D[t] + D[s]))]
+            t = t[(np.abs(L[t] - L[s]) <= rtol * (0.5 * (L[t] + L[s]))).all(1)]
+        if len(t):
+            t = np.sort(t[same_angles(L[s], C[s], L[t], C[t], rtol, ctol)])
+            free[t] = False
+        mem = [s, *t.tolist()]
+        groups.append([reps[s][0], sum(reps[m][1] for m in mem), [reps[m][0] for m in mem]])
     ranked = sorted(groups, key=lambda g: g[1], reverse=True)
     if runner_out is not None and len(ranked) > 1:
         runner_out.append(ranked[1])                          # for the refusal log; no effect on the vote

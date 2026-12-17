@@ -19,7 +19,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from glint import alias_gate, lattice                                   # noqa: E402
+from glint import alias_gate, lattice, multishot                             # noqa: E402
 from glint.lattice import cell_to_Ar, random_rotation                   # noqa: E402
 from glint.multishot import consensus_cell, same_lattice, same_lattice_many   # noqa: E402
 from glint.recurrence import fingerprint, matches                       # noqa: E402
@@ -113,6 +113,50 @@ for x, name in ((flat, "a very flat cell"), (80 * F, "cF")):
     L, C = lattice.reduced_cell(x)
     check(f"reduced_cells agrees with reduced_cell on {name}", np.allclose(l, L) and np.allclose(c, C, atol=1e-12))
 check("an empty batch gives an empty mask", same_lattice_many(np.zeros((0, 3, 3)), 80 * F).shape == (0,))
+
+print("\nthe vote: one pass per group gives the groups of the cell-by-cell loop, for far fewer comparisons")
+
+
+def by_cell(reps, RP, rtol, ctol, vtol):
+    """First match wins, one cell at a time: the definition the vote has to keep."""
+    groups = []
+    for idx, w in reps:
+        (l, c), d = RP[idx]
+        for g in groups:
+            (lj, cj), dj = RP[g[0]]
+            if (abs(d - dj) <= vtol * 0.5 * (d + dj) and (np.abs(l - lj) <= rtol * 0.5 * (l + lj)).all()
+                    and lattice.same_angles(l, c, lj, cj, rtol, ctol)):
+                g[1] += w; g[2].append(idx)
+                break
+        else:
+            groups.append([idx, w, [idx]])
+    return sorted(groups, key=lambda g: g[1], reverse=True)
+
+
+rng = np.random.default_rng(5)
+false = [cell_to_Ar(*np.sort(rng.uniform(35, 130, 3)), *rng.uniform(70, 110, 3)) for _ in range(400)]
+pool = false + [x for _, M in TIED[:3] + PLAIN[:3] for x in copies(M, 25, 0.03)]
+pool += [np.zeros((3, 3)), np.zeros((3, 3)), np.full((3, 3), np.nan), np.full((3, 3), np.inf), pool[0], pool[0]]
+pool = [pool[i] for i in rng.permutation(len(pool))]
+reps = [(i, int(w)) for i, w in enumerate(rng.integers(1, 4, len(pool)))]
+with np.errstate(all="ignore"):
+    RP = [(lattice.reduced_cell(M), abs(np.linalg.det(M))) for M in pool]
+    real, calls = multishot.same_angles, [0]
+    old = os.environ.get("GLINT_CONSENSUS_STABLE")
+    os.environ["GLINT_CONSENSUS_STABLE"] = "0"                # arrival order, so the loop above sees the same order
+    multishot.same_angles = lambda *x: (calls.__setitem__(0, calls[0] + 1), real(*x))[1]
+    try:
+        for tol in ((0.05, 0.06, 0.10), (0.10, 0.12, 0.30)):
+            want, got = by_cell(reps, RP, *tol), []
+            calls[0] = 0
+            multishot._grp_reduced(reps, RP, *tol, groups_out=got)
+            check(f"tolerances {tol}", got == want and 20 < len(got) < len(pool) - 100 and calls[0] <= len(got),
+                  f"{len(got)} groups of {len(pool)} cells, {calls[0]} angle comparisons")
+    finally:
+        multishot.same_angles = real
+        os.environ.pop("GLINT_CONSENSUS_STABLE")
+        if old is not None:
+            os.environ["GLINT_CONSENSUS_STABLE"] = old
 
 print(f"\n{'FAILURES: ' + ', '.join(FAILS) if FAILS else 'ALL PASS'}")
 if FAILS:

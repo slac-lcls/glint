@@ -27,7 +27,7 @@ def _smi_for(pid):
                            capture_output=True, text=True, timeout=60)
         rows = r.stdout.strip() or "(none)"
         mine = next((ln for ln in r.stdout.splitlines()
-                     if ln.strip().startswith(str(pid))), "none")
+                     if ln.split(",")[0].strip() == str(pid)), "none")
         return {"all": rows, "mine": mine}
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}"[:200]}
@@ -89,7 +89,7 @@ def real_reader_call(exp, run, zdist, max_events=4, rank=0, nranks=1, det="jungf
         out["events"] = int(len(res.get("events", []) or []))
         out["n_qframes"] = int(len(res.get("qframes", []) or []))
         try:
-            out["peaks_total"] = int(sum(int(p) for p in (res.get("counts") or [])))
+            out["peaks_total"] = int(sum(len(p) for p in res["peaks"]))
         except Exception:
             out["peaks_total"] = None
     except Exception as e:

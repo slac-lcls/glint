@@ -45,7 +45,7 @@ try:
                               "--format=csv,noheader"], capture_output=True, text=True)
         worker["smi_compute_apps"] = smi.stdout.strip() or "(none)"
         worker["smi_for_my_pid"] = next(
-            (l for l in smi.stdout.splitlines() if l.strip().startswith(str(worker.get("pid")))), "none")
+            (l for l in smi.stdout.splitlines() if l.split(",")[0].strip() == str(worker.get("pid"))), "none")
 except Exception as e:
     worker = {"worker_error": f"{type(e).__name__}: {e}"[:400]}
 

@@ -19,7 +19,8 @@ in the pages it guards; this file names what changed, not how much.
 - `same_lattice` called two copies of one lattice different when its shortest vectors tie in length (face-centered
   cubic, rhombohedral with c/a above about 2.45, some body-centered orthorhombic cells), so the known-cell path
   dropped correctly indexed frames and the consensus split its votes. It now looks for an integer change of basis
-  between the two cells. It also stops matching different lattices that share only their sorted `|cos|`. The same
+  between the two cells. It also stops matching different lattices that share only their sorted `|cos|`, so a cell
+  with 84 degrees between a and b no longer matches one with 84 degrees between b and c. The same
   rule is used by the consensus, the streaming lock, the recurrence rule, the alias gate and the fused engine.
   The known-cell engines run this check on a whole batch at once, with the reference cell reduced once, and the
   fused engine tries other bases only for the frames that need them. The verdicts are those of `same_lattice`.

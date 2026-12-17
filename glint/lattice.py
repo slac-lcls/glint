@@ -292,6 +292,9 @@ SETTING_VECS = _BN[(np.abs(_BN) <= 1).all(1)]
 SETTING_VECS = SETTING_VECS[[tuple(v) > (0, 0, 0) for v in SETTING_VECS.tolist()]].astype(float)
 SETTING_TRIPLES = np.array([t for t in np.ndindex(13, 13, 13)
                             if abs(round(np.linalg.det(SETTING_VECS[list(t)]))) == 1])
+# same_angles: past the plain tolerances, how far each |cos| may be from the one it is paired with, in units of ctol.
+# 1.0 loses matches between noisy copies of one cell (1.5 % errors); 1.5 lets three times as many different cells through.
+PAIRED_COS = 1.25
 SETTING_FLIPS = np.array([[1., 1., 1.], [1., -1., -1.], [-1., 1., -1.], [-1., -1., 1.]])
 
 
@@ -309,11 +312,12 @@ def _settings(l, c):
     return s[:, SETTING_TRIPLES], np.stack([G[:, i, j], G[:, i, k], G[:, j, k]], 2)
 
 
-def setting_gap(l1, c1, l2, c2, rtol=0.05, ctol=0.06):
+def setting_gap(l1, c1, l2, c2, rtol=0.05, ctol=0.06, atol=None):
     """Largest signed-cosine difference between one reduced cell and each row of a table, in the best common setting.
 
     l1, c1: the (3,) arrays of reduced_cell. l2, c2: (3,) or (K, 3). Returns a float or a (K,) array; inf where no
-    setting has its three lengths within rtol. same_angles turns it into a verdict.
+    setting has its three lengths within rtol. same_angles turns it into a verdict. With atol, a setting counts only
+    if each |cos| also agrees with the one it is paired with, within atol.
 
     A reduced basis is not unique when lattice vectors tie in length. The six shortest vector pairs of a
     face-centered cubic lattice are equal, so noise decides between |cos| (0.5, 0.5, 0.5) and (0, 0.5, 0.5), and
@@ -325,6 +329,8 @@ def setting_gap(l1, c1, l2, c2, rtol=0.05, ctol=0.06):
     one = np.ndim(l2) == 1
     l2, c2 = np.reshape(l2, (-1, 3)), np.reshape(c2, (-1, 3))
     gap = np.abs(SETTING_FLIPS * c1 - c2[:, None]).max(2).min(1)
+    if atol is not None:
+        gap[~(np.abs(np.abs(c1) - np.abs(c2)) <= atol).all(1)] = np.inf
     todo = np.flatnonzero(~(gap <= ctol))
     if len(todo):
         with np.errstate(all="ignore"):
@@ -337,7 +343,10 @@ def setting_gap(l1, c1, l2, c2, rtol=0.05, ctol=0.06):
                     r, n = np.nonzero((np.abs(L - l) <= rtol * 0.5 * (L + l)).all(2))
                     if len(r):
                         C = C[r if len(C) > 1 else 0, n]
-                        d = np.abs(SETTING_FLIPS * C[:, None] - (c[r] if np.ndim(c) == 3 else c)).max(2).min(1)
+                        c = c[r] if np.ndim(c) == 3 else c
+                        d = np.abs(SETTING_FLIPS * C[:, None] - c).max(2).min(1)
+                        if atol is not None:
+                            d[~(np.abs(np.abs(C) - np.abs(np.reshape(c, (-1, 3)))) <= atol).all(1)] = np.inf
                         np.minimum.at(best, r, np.where(np.isnan(d), np.inf, d))
                 gap[t] = best
     return float(gap[0]) if one else gap
@@ -348,9 +357,10 @@ def same_angles(l1, c1, l2, c2, rtol=0.05, ctol=0.06):
     The callers have already matched the volume and the ascending lengths.
 
     True when some integer change of basis brings all lengths within rtol and all signed cosines within ctol.
-    A pair whose sorted |cos| agree within ctol (the whole test before) also stays True if such a change exists at
-    twice both tolerances: noise on an orthogonal cell gives 92 degrees in one copy and 88 in the other, and swaps
-    two near-equal axes. Without a change of basis even there, the sorted |cos| agreed by accident."""
+    Noise on an orthogonal cell gives 92 degrees in one copy and 88 in the other, and swaps two near-equal axes. So a
+    pair whose sorted |cos| agree within ctol is also True if a change of basis exists at twice both tolerances whose
+    |cos| agree within PAIRED_COS * ctol pair by pair: the extra room is for the sign of a cosine near 0, not for its size. An
+    84 degree angle between a and b is not one between b and c."""
     gap = np.atleast_1d(setting_gap(l1, c1, l2, c2, rtol, ctol))
     ok = gap <= ctol
     L2, C2 = np.reshape(l2, (-1, 3)), np.reshape(c2, (-1, 3))
@@ -358,7 +368,7 @@ def same_angles(l1, c1, l2, c2, rtol=0.05, ctol=0.06):
     if len(t):
         t = t[(np.abs(np.sort(np.abs(c1)) - np.sort(np.abs(C2[t]), axis=1)) <= ctol).all(1)]
         if len(t):
-            ok[t] = setting_gap(l1, c1, L2[t], C2[t], 2 * rtol, 2 * ctol) <= 2 * ctol
+            ok[t] = setting_gap(l1, c1, L2[t], C2[t], 2 * rtol, 2 * ctol, atol=PAIRED_COS * ctol) <= 2 * ctol
     return bool(ok[0]) if np.ndim(l2) == 1 else ok
 
 

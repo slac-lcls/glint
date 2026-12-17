@@ -257,6 +257,16 @@ for label, A, B, want in (
     fused = [bool(np.any(m)) for m in fk._cpu_stage_gpu(torch.zeros_like(pol), pol, n1, n1, A)]
     host = [same_lattice(x, A) for x in X]
     check(label, fused == host == [want] * 40, f"fused {sum(fused)}/40, host {sum(host)}/40")
+nyes = nno = nbad = 0
+for cell in ((50, 60, 70, 90, 90, 90), (79, 79, 38, 90, 90, 90), (50, 60, 70, 80, 85, 95), (50, 65, 60, 90, 93, 90)):
+    A = cell_to_Ar(*cell)                                            # 2-3 % noise and odd angles: both verdicts occur
+    X = [random_rotation(rs) @ A @ (np.eye(3) + rs.normal(0, s, (3, 3))) for s in (0.02, 0.03) for _ in range(60)]
+    X += [cell_to_Ar(*cell[:3], *(np.array(cell[3:]) + d)) for d in ((4, 0, 0), (0, 4.5, 0), (0, 0, 5), (-4, 4, 0), (0, -5, 5))]
+    pol = torch.as_tensor(np.array(X), dtype=rgb.FP, device=rgb.DEV); n1 = torch.ones(len(X), device=rgb.DEV)
+    fused = [bool(np.any(m)) for m in fk._cpu_stage_gpu(torch.zeros_like(pol), pol, n1, n1, A)]
+    host = [bool(same_lattice(x, A)) for x in X]
+    nyes += sum(host); nno += len(X) - sum(host); nbad += sum(a != b for a, b in zip(fused, host))
+check("near the tolerance too", nbad == 0 and nyes > 50 and nno > 50, f"{nbad} differ of {nyes} yes, {nno} no")
 
 print("\nrefinement noise alone starts no setting search, and changes no frame")
 _rng, _n, _full = np.random.default_rng(2), [0], rg._closest_settings
@@ -269,6 +279,28 @@ for c in ((60, 60, 100, 90, 90, 120), (50, 62, 71, 90, 104, 90), (30, 35, 40, 75
     check(f"{c}: 60 frames at 0.3% noise, 0 searched, 0 moved",
           _n[0] == 0 and all(np.array_equal(a, b) for a, b in zip(out, Ms)), _n[0])
 rg._closest_settings = _full
+
+print("\nthe frames that start no search are those a search could not change (slac-lcls/glint#293)")
+S = _sf((50., 65., 60., 90., np.degrees(np.arccos(-1244 / 3000)), 90.))       # |a+c| is within 1 % of a
+Mr = cell_to_Ar(50, 65, 60, 90, np.degrees(np.arccos(-1244 / 3000)), 90) @ np.diag([1.001, 1, 1])
+alt = np.column_stack([Mr[:, 0], -Mr[:, 0] - Mr[:, 2], -Mr[:, 1]])
+G0 = S.T @ S; nrm = np.sqrt(np.outer(np.diag(G0), np.diag(G0)))
+dev = lambda G: float(np.abs((G - G0) / nrm).max())                            # noqa: E731
+out = rg._ref_setting(alt, S)
+check("a setting 0.5 % off is repaired", dev(out.T @ out) < 0.5 * dev(alt.T @ alt), (dev(alt.T @ alt), dev(out.T @ out)))
+nin = nbad = 0
+for t in range(60):
+    S = _sf((*_rng.uniform(40, 120, 3), *((90., _rng.uniform(91, 118), 90.) if t % 2 else _rng.uniform(75, 105, 3))))
+    G0 = S.T @ S; nrm = np.sqrt(np.outer(np.diag(G0), np.diag(G0)))
+    rad = rg._setting_radius(G0.tobytes())
+    for s in np.geomspace(1e-3, 0.1, 20):
+        E = _rng.uniform(-1, 1, (3, 3)); E = np.sign(E + E.T) * s                # the worst errors: every entry at s
+        G = G0 + E * nrm
+        if s < rad:
+            nin += 1
+            full = np.abs((np.einsum('kji,jl,klm->kim', rg._UNIMOD, G, rg._UNIMOD) - G0) / nrm).max((1, 2))
+            nbad += bool(full.min() < 0.5 * dev(G))
+check("no change of basis halves the deviation below the cutoff", nbad == 0 and nin > 300, f"{nbad} of {nin}")
 
 print("\nthe CUDA-graph cache is keyed on the handedness branch, not on the cell alone")
 P0 = rgb._cell_params(cell_to_Ar(*NEAR[0][1])); P1 = rgb._cell_params(cell_to_Ar(*NEAR[0][1]), laue="-1")

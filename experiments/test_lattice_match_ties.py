@@ -81,6 +81,7 @@ for name, M in TIED:
 
 print("\ndifferent lattices with the same lengths and the same sorted |cos| do not match")
 for name, a, b in (("the 80 degree angle between other axes", (50, 60, 70, 80, 90, 90), (50, 60, 70, 90, 90, 80)),
+                   ("an 84 degree angle between other axes", (50, 60, 70, 84, 90, 90), (50, 60, 70, 90, 90, 84)),
                    ("three acute angles against three obtuse", (50, 60, 70, 78, 78, 78), (50, 60, 70, 102, 102, 102))):
     A, B = cell_to_Ar(*a), cell_to_Ar(*b)
     check(f"same_lattice: {name}", not same_lattice(A, B) and not same_lattice(B, A))
@@ -97,6 +98,14 @@ check("cF against the cP, cI cells of the same volume",
       not any(same_lattice(80 * F, X) for X in (80 * 4 ** (-1 / 3) * np.eye(3), 80 * 2 ** (-1 / 3) * I)))
 check("one orthogonal cell refined to 92 and to 88 degrees still matches",
       same_lattice(cell_to_Ar(50, 60, 70, 92, 92, 92), cell_to_Ar(50, 60, 70, 88, 88, 88)))
+
+print("\nthe alias gate's family check is the rule of same_lattice: lengths against the mean, and the volume")
+W = cell_to_Ar(100, 120, 140, 90, 90, 90)
+for name, cell, want in (("one axis 5.1 % longer", (105.1, 120, 140), True), ("one axis 6 % longer", (106, 120, 140), False),
+                         ("all axes 4.5 % longer, 14 % in volume", (104.5, 125.4, 146.3), False)):
+    M = cell_to_Ar(*cell, 90, 90, 90)
+    got = [alias_gate._family_index([reduced(x)], y) == 0 for x, y in ((M, W), (W, M))]
+    check(name, got == [want, want] and bool(same_lattice(M, W)) == want, got)
 
 print("\nsame_lattice_many, the batched engine's check, gives same_lattice's verdict on every basis")
 for name, M in TIED + PLAIN:

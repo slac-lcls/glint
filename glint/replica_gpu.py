@@ -343,8 +343,7 @@ def _ref_setting(M, Mc):
     M.T M closest to the reference's shortest-first metric. Each entry's deviation is divided by the product of
     the two reference lengths it belongs to: dividing by the largest entry, as this did at first, let a long
     third axis hide an error in the other two (40/90/60 beta 110). Left alone unless M's own metric is more than
-    SETTING_TOL off, and more than a quarter of the way to the reference's nearest other setting (_setting_radius),
-    AND U at least halves the deviation, so frames already in the reference setting and
+    SETTING_TOL off AND U at least halves the deviation, so frames already in the reference setting and
     pseudo-symmetric ties (|a+c| ~ |a|, where geometry cannot decide) are returned unchanged.
 
     Then the 2-fold sign flips (#225 review). A near-orthogonal triclinic or monoclinic frame can come back as
@@ -407,12 +406,17 @@ def _settings_below(G, G0, nrm, cut):
 
 @functools.lru_cache(maxsize=8)
 def _setting_radius(G0_bytes):
-    """Scale-free deviation from the reference metric to its nearest setting that is not the same cell within
-    SETTING_TOL. A frame much closer than this is already in the reference setting, and its noise needs no search."""
+    """A deviation from the reference metric below which no change of basis U can halve it, so no search is needed.
+
+    The frame's metric is G = G0 + E with |E| <= dev0 (each entry on the scale nrm). Then dev(U^T G U) is at least
+    r - a * dev0, where r is U's own deviation on the reference and a = max(|U|^T nrm |U| / nrm) bounds how much U
+    magnifies E. Halving dev0 therefore needs dev0 > r / (a + 0.5); the smallest such bound over all U is returned.
+    A U with r = 0 is a symmetry of the reference metric: it leads to the same cell, so it is left out."""
     G0 = np.frombuffer(G0_bytes).reshape(3, 3)
     nrm = np.sqrt(np.outer(np.diag(G0), np.diag(G0)))
-    dev = (np.abs(np.einsum('kji,jl,klm->kim', _UNIMOD, G0, _UNIMOD) - G0) / nrm).max((1, 2))
-    far = dev[dev > SETTING_TOL]
+    r = (np.abs(np.einsum('kji,jl,klm->kim', _UNIMOD, G0, _UNIMOD) - G0) / nrm).max((1, 2))
+    a = (np.einsum('kji,jl,klm->kim', np.abs(_UNIMOD), nrm, np.abs(_UNIMOD)) / nrm).max((1, 2))
+    far = (r / (a + 0.5))[r > 1e-9]
     return float(far.min()) if far.size else float("inf")
 
 
@@ -438,7 +442,7 @@ def _ref_settings(Ms, Mc):
     Fk = [F[j] for j in keep]; Mk = [Ms[idx[j]] for j in keep]
     G = np.stack([f.T @ f for f in Fk])
     dev0 = (np.abs(G - G0) / nrm).max((1, 2))
-    tol = max(SETTING_TOL, 0.25 * _setting_radius(G0.tobytes()))     # refinement noise alone starts no search
+    tol = max(SETTING_TOL, _setting_radius(G0.tobytes()))     # below it a search could not change the frame
     off = np.flatnonzero(dev0 > tol)                          # the step of review r2 s4-01
     if len(off):
         k, _ = _closest_settings(G[off], G0, nrm, 0.5 * dev0[off])

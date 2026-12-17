@@ -19,7 +19,7 @@ import numpy as np, torch
 from glint.replica_gpu import (DIRS, TRIML, TRIMH, DELTA, NC, NANG, AXIS0_DEDUP_COS, _axes_from_cell,
                                _third_axis, _fib_halfsphere, _azimuth_grid, _depth, _canonical_laue,
                                _both_hands, _ref_setting, _ref_settings, _setting_step)
-from glint.multishot import same_lattice
+from glint.multishot import same_lattice_many
 from glint.geom import clean_frames
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -307,15 +307,13 @@ def _gpu_stage(frames, Mc, topa=8, nc=None, full_grid=False, laue=None, qf=None)
 
 
 def _cpu_stage(best, pol, mp, mainb, Mc):
-    """Host tail: D2H copy + the per-frame same_lattice(Buerger) guard choosing polished vs
-    pre-polish cell. Pure host work (~25% of wall) that blocks nothing on the GPU."""
-    bn = best.cpu().numpy(); pn = pol.cpu().numpy(); mpv = mp.cpu().numpy(); mbv = mainb.cpu().numpy()
-    Mcn = np.asarray(Mc, float); out = []
-    for i in range(len(bn)):
-        if mpv[i] >= mbv[i] and same_lattice(pn[i], Mcn):
-            out.append(pn[i])
-        else:
-            out.append(bn[i])
+    """Host tail: D2H copy + the same_lattice (Buerger) guard choosing polished vs pre-polish cell per frame, on the
+    whole batch at once. Pure host work that blocks nothing on the GPU."""
+    bn = best.cpu().numpy(); pn = pol.cpu().numpy()
+    use = np.flatnonzero(mp.cpu().numpy() >= mainb.cpu().numpy())
+    out = list(bn)
+    for i in use[same_lattice_many(pn[use], np.asarray(Mc, float))]:
+        out[i] = pn[i]
     return out
 
 

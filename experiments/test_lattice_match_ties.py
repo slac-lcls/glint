@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from glint import alias_gate, lattice                                   # noqa: E402
 from glint.lattice import cell_to_Ar, random_rotation                   # noqa: E402
-from glint.multishot import consensus_cell, same_lattice                # noqa: E402
+from glint.multishot import consensus_cell, same_lattice, same_lattice_many   # noqa: E402
 from glint.recurrence import fingerprint, matches                       # noqa: E402
 from glint.running_consensus import RunningConsensus                    # noqa: E402
 
@@ -97,6 +97,22 @@ check("cF against the cP, cI cells of the same volume",
       not any(same_lattice(80 * F, X) for X in (80 * 4 ** (-1 / 3) * np.eye(3), 80 * 2 ** (-1 / 3) * I)))
 check("one orthogonal cell refined to 92 and to 88 degrees still matches",
       same_lattice(cell_to_Ar(50, 60, 70, 92, 92, 92), cell_to_Ar(50, 60, 70, 88, 88, 88)))
+
+print("\nsame_lattice_many, the batched engine's check, gives same_lattice's verdict on every basis")
+for name, M in TIED + PLAIN:
+    X = (copies(M, 30) + copies(M, 30, 0.02) + copies(M, 30, 0.05)
+         + copies(M @ np.diag([1.04, 1, 0.97]), 10) + [2 * M, M @ np.diag([1, 1, 2]), np.zeros((3, 3)),
+                                                       np.full((3, 3), np.nan), M[:, [0, 1, 1]], M @ np.diag([1, 1, 1e-4])])
+    with np.errstate(all="ignore"):
+        one = [bool(same_lattice(x, M)) for x in X]
+        many = same_lattice_many(np.array(X), M).tolist()
+    check(name, one == many and 30 <= sum(one) < len(X), f"{sum(one)}/{len(X)} match, {sum(a != b for a, b in zip(one, many))} differ")
+flat = np.array([[60., 0, 0], [0, 70, 0], [0, 0, 1.]]).T
+for x, name in ((flat, "a very flat cell"), (80 * F, "cF")):
+    l, c = lattice.reduced_cells(np.array([x, x]))
+    L, C = lattice.reduced_cell(x)
+    check(f"reduced_cells agrees with reduced_cell on {name}", np.allclose(l, L) and np.allclose(c, C, atol=1e-12))
+check("an empty batch gives an empty mask", same_lattice_many(np.zeros((0, 3, 3)), 80 * F).shape == (0,))
 
 print(f"\n{'FAILURES: ' + ', '.join(FAILS) if FAILS else 'ALL PASS'}")
 if FAILS:

@@ -301,9 +301,14 @@ def _settings_t(l, c):
     return s[:, _ST], torch.stack([G[:, i, j], G[:, i, k], G[:, j, k]], 2)
 
 
+def _own_gap_t(c1, c2):
+    """Largest signed-cosine difference (F,) between the cells and the reference as they stand, up to axis signs."""
+    return (_SF.to(c1.dtype) * c1[:, None] - c2).abs().amax(2).amin(1)
+
+
 def _same_angles_t(l1, c1, l2, c2, rtol, ctol):
-    """lattice.same_angles in torch: cells (F, 3) against ONE reference (3,) -> bool (F,). No data-dependent branch."""
-    F_ = _SF.to(l1.dtype); own = (F_ * c1[:, None] - c2).abs().amax(2).amin(1)
+    """lattice.same_angles in torch: cells (F, 3) against ONE reference (3,) -> bool (F,)."""
+    F_ = _SF.to(l1.dtype); own = _own_gap_t(c1, c2)
     pairs = []
     for (L, C), l, c in ((_settings_t(l1, c1), l2, c2), (_settings_t(l2[None], c2[None]), l1[:, None], c1[:, None])):
         pairs.append(((L - l).abs() / (0.5 * (L + l)),
@@ -328,9 +333,12 @@ def _cpu_stage_gpu(best, pol, mp, mainb, Mc, rtol=0.05, ctol=0.06, vtol=0.10):
     detp = rgb.det3(pol).abs()
     vol_ok = (detp - dett).abs() <= vtol * (0.5 * (detp + dett))
     len_ok = ((l1 - l2).abs() <= rtol * (0.5 * (l1 + l2))).all(1)
-    ang_ok = _same_angles_t(l1, c1, l2, c2, rtol, ctol)
-    lattice_ok = ok & vol_ok & len_ok & ang_ok
-    use_pol = (mp >= mainb) & lattice_ok
+    use_pol = (mp >= mainb) & ok & vol_ok & len_ok
+    ang_ok = _own_gap_t(c1, c2) <= ctol                        # settles nearly every frame of most lattices
+    left = torch.nonzero(use_pol & ~ang_ok)[:, 0]              # one sync a batch; the D2H below waits for the same work
+    if len(left):                                              # the other bases, for the frames that need them
+        ang_ok[left] = _same_angles_t(l1[left], c1[left], l2, c2, rtol, ctol)
+    use_pol = use_pol & ang_ok
     out = torch.where(use_pol[:, None, None], pol, best)
     return [m for m in out.cpu().numpy()]
 

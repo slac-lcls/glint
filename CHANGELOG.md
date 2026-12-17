@@ -21,6 +21,8 @@ in the pages it guards; this file names what changed, not how much.
   dropped correctly indexed frames and the consensus split its votes. It now looks for an integer change of basis
   between the two cells. It also stops matching different lattices that share only their sorted `|cos|`. The same
   rule is used by the consensus, the streaming lock, the recurrence rule, the alias gate and the fused engine.
+  The known-cell engines run this check on a whole batch at once, with the reference cell reduced once, and the
+  fused engine tries other bases only for the frames that need them. The verdicts are those of `same_lattice`.
 - The known-cell engines' setting repair missed frames of a monoclinic cell whose unique axis is the longest, and
   did not run on such a cell when no Laue class was given. The metric deviation is now relative to each pair of
   axes, and `KC_SETTING_TOL` (default now 0.005) is on that scale.

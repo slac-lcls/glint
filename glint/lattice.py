@@ -262,6 +262,30 @@ def reduced_cell(M):
                             R[:, 1] @ R[:, 2] / (l[1] * l[2])])
 
 
+def reduced_cells(Ms, K=12):
+    """reduced_cell of every basis in Ms (F, 3, 3) at once -> (F, 3) lengths, (F, 3) cosines.
+
+    The same sort and the same two picks as buerger_reduce, looked for among the K shortest vectors of each lattice;
+    a basis that has no pick there (a very flat or degenerate one) goes through reduced_cell itself."""
+    Ms = np.asarray(Ms, float); ar = np.arange(len(Ms))[:, None]
+    with np.errstate(all="ignore"):
+        V = np.swapaxes(Ms @ _BN.T, 1, 2)
+        L = np.linalg.norm(V, axis=2)
+        o = np.argsort(L, axis=1)[:, :K]; V, L = V[ar, o], L[ar, o]
+        v1 = V[:, 0]
+        new = np.linalg.norm(np.cross(V, v1[:, None]), axis=2) > 1e-3 * L * L[:, :1]
+        new[:, 0] = False; v2 = V[ar[:, 0], new.argmax(1)]
+        nrm = np.cross(v1, v2)
+        out = np.abs((V * nrm[:, None]).sum(2)) > 1e-3 * L * np.linalg.norm(nrm, axis=1)[:, None]
+        out[:, 0] = False; v3 = V[ar[:, 0], out.argmax(1)]
+        R = np.stack([v1, v2, v3], 1)                          # rows here, in length order
+        l = np.sqrt((R * R).sum(2))
+        c = np.stack([(R[:, i] * R[:, j]).sum(1) / (l[:, i] * l[:, j]) for i, j in ((0, 1), (0, 2), (1, 2))], 1)
+    for f in np.flatnonzero(~(new.any(1) & out.any(1))):
+        l[f], c[f] = reduced_cell(Ms[f])
+    return l, c
+
+
 # Every basis of a lattice built from {-1, 0, 1} combinations of a reduced basis: the 13 such vectors up to sign,
 # and the ordered triples of them with |det| 1. The signs of a triple only act on its cosines (SETTING_FLIPS).
 SETTING_VECS = _BN[(np.abs(_BN) <= 1).all(1)]

@@ -19,7 +19,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from .index import IndexResult, _triplets, detect_batch, refine, search_basis
-from .lattice import reduced_cell, reduced_params, same_angles
+from .lattice import reduced_cell, reduced_cells, reduced_params, same_angles
 from .running_consensus import consensus_accept, consensus_failed_tests
 from .peakfind import find_peaks_classical
 from .transform import fft_volume
@@ -282,6 +282,19 @@ def same_lattice(M1, M2, rtol=0.05, ctol=0.06, vtol=0.10):
     (l1, c1), (l2, c2) = reduced_cell(M1), reduced_cell(M2)
     return bool(np.all(np.abs(l1 - l2) <= rtol * (0.5 * (l1 + l2)))
                 and same_angles(l1, c1, l2, c2, rtol, ctol))
+
+
+def same_lattice_many(Ms, Mref, rtol=0.05, ctol=0.06, vtol=0.10):
+    """same_lattice(M, Mref) for every basis in Ms (F, 3, 3) -> bool (F,), with the reference reduced once."""
+    Ms = np.asarray(Ms, float); ok = np.zeros(len(Ms), bool)
+    d1, d2 = np.abs(np.linalg.det(Ms)), abs(np.linalg.det(Mref))
+    t = np.flatnonzero(~(np.abs(d1 - d2) > vtol * (0.5 * (d1 + d2))))
+    if len(t):
+        (l1, c1), (l2, c2) = reduced_cells(Ms[t]), reduced_cell(Mref)
+        k = (np.abs(l1 - l2) <= rtol * (0.5 * (l1 + l2))).all(1)
+        if k.any():
+            ok[t[k]] = same_angles(l2, c2, l1[k], c1[k], rtol, ctol)
+    return ok
 
 
 def _select_known(vecs, g, tol_abs, Lref, sig_ref, topk=12, len_tol=0.08,

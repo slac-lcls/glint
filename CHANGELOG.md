@@ -27,6 +27,8 @@ in the pages it guards; this file names what changed, not how much.
   rank's hypotheses (`hybrid_index(vote=...)`), and rank 0 logs the cell or the refusal. With `--cell` the output
   is unchanged.
 - A `glint_xtc_mpi.py` rank that raises now aborts the job. Before, the other ranks waited for it.
+- An envbridge worker (the psana 2 reader) now stops when its caller dies during a call. Before, it kept reading, and
+  held its GPU, until the call returned.
 
 ## v0.1.1 (2026-10-21)
 

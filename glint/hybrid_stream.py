@@ -199,11 +199,13 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
     experiments/select_matched/ for the preregistered check. It costs one known-cell search per frame.
 
     `vote` replaces the consensus of step (2) for a caller that holds only part of the run's frames
-    (experiments/xtc_bridge/glint_xtc_mpi.py: one shard per MPI rank). It is called once, with this call's pooled
-    hypotheses as [(event, cell), ...], and returns (Mc or None, support, n_pool, consensus_detail) for the whole
-    run. Distributed callers must supply `images` with globally unique `event` values whose sort order is the
+    (experiments/xtc_bridge/glint_xtc_mpi.py: one shard per MPI rank). It is called once, as
+    vote([(event, cell), ...], n_frames) with this call's pooled hypotheses and its number of frames, and returns
+    (Mc or None, support, n_pool, n_voters, consensus_detail) for the whole run; n_voters is the frames that
+    voted. Distributed callers must supply `images` with globally unique `event` values whose sort order is the
     run's frame order; the default event numbers are shard-local. It is not called when Mc_known is given.
-    The triage and alias options look at this call's frames only, so they cannot be combined with it."""
+    The triage, alias and escalation options depend on this call's own frames or frame numbers, so they cannot be
+    combined with it."""
     if select not in SELECTS:
         raise ValueError(f"hybrid_index(select=...): one of {SELECTS}, got {select!r}")
     if alias_fold and alias_gate is None:
@@ -228,13 +230,14 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
     top1 = [nb[0][0] if nb else None for nb in NB]
     n_blind = sum(1 for nb in NB if nb)
 
-    n_pool = n_refine = 0
+    n_pool = n_refine = n_voters = 0
     consensus_detail = {}              # filled by the vote; the known-cell path leaves it empty
     vote_idx = list(range(n))          # bound on BOTH branches; the known-cell path never votes
     if Mc_known is not None:
         Mc, support = np.asarray(Mc_known, float), -1
     elif vote is not None:                                       # the caller votes over every shard's hypotheses
-        Mc, support, n_pool, consensus_detail = vote([(images[i]["event"], c) for i in vote_idx for c, _ in NB[i]])
+        Mc, support, n_pool, n_voters, consensus_detail = vote(
+            [(images[i]["event"], c) for i in vote_idx for c, _ in NB[i]], n)
     else:                                                        # consensus over the POOLED hypotheses
         # TRIAGE (opt-in). The streaming path votes over the top-`warm_topk` frames by peak count
         # (warmup_batch); this path has always pooled EVERY frame, which is the worse position to be
@@ -262,7 +265,7 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
         # runner-up as well. Both are no-ops on the small-N regime the benchmarks use.
         Mc, support = consensus_cell(pool, min_frac=CONSENSUS_MIN_FRAC, min_lead=CONSENSUS_MIN_LEAD,
                                      detail=consensus_detail)
-        n_pool = len(pool)
+        n_pool, n_voters = len(pool), len(vote_idx)
         # OPT-IN (alias_fold=True): a refusal whose ONLY failed test is the runner-up ratio may be a
         # lattice tied with its own index-2 relative on the same frames -- one population split in two
         # groups because the vote groups by volume. glint.alias_fold asks the alias gate which of the
@@ -427,7 +430,7 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
              "n_resc": n_resc, "n_casc": n_casc, "n_idx": n_idx, "Mc": Mc,
              "select": select, "n_kc_searches": n_kc, "n_select_swaps": n_swap,
              "n_pool": n_pool, "support_frac": (support / n_pool) if n_pool else None,
-             "n_voters": len(vote_idx) if Mc_known is None else 0, "triage_topk": triage_topk,
+             "n_voters": n_voters, "triage_topk": triage_topk,
              "n_refine": n_refine,
              "consensus_refused": bool(Mc is None and n_pool), "consensus_detail": consensus_detail}
     if esc_stats is not None:

@@ -236,22 +236,22 @@ def concat_streams(part_paths, out_path):
 
 def run_vote(comm):
     """The vote= callable for one blind run (see glint.hybrid_stream.hybrid_index): one consensus over the
-    hypotheses of every rank. Collective: every rank must call it once, a rank with no frames with [].
+    hypotheses of every rank. Collective: every rank must call it once, a rank with no frames with ([], 0).
 
     Rank 0 votes and broadcasts, so the ranks cannot differ. It sorts by event first (the sort is stable, so
     each frame keeps its own N-best order): that is the order a single rank pools in, and the vote can
     depend on the order when two groups tie."""
-    def vote(hypotheses):
-        shards = comm.gather(hypotheses, root=0)
+    def vote(hypotheses, n_frames):
+        shards = comm.gather((hypotheses, n_frames), root=0)
         decision = None
         if comm.Get_rank() == 0:
             from glint.multishot import CONSENSUS_MIN_FRAC, CONSENSUS_MIN_LEAD, consensus_cell
-            pool = [c for _, c in sorted((h for shard in shards for h in shard), key=lambda h: h[0])]
+            pool = [c for _, c in sorted((h for shard, _ in shards for h in shard), key=lambda h: h[0])]
             detail = {}
             Mc, support = consensus_cell(pool, min_frac=CONSENSUS_MIN_FRAC, min_lead=CONSENSUS_MIN_LEAD,
                                          detail=detail)
-            decision = (Mc, support, len(pool), detail)
-            print(vote_line(*decision, len(shards)), flush=True)
+            decision = (Mc, support, len(pool), sum(k for _, k in shards), detail)
+            print(vote_line(Mc, support, len(pool), detail, len(shards)), flush=True)
         return comm.bcast(decision, root=0)
     return vote
 

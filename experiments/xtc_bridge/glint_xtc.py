@@ -278,7 +278,7 @@ def index_and_write(out, args, out_path, report=True, vote=None):
     mergeable part. Returns (results, stats, n_indexed).
 
     `vote` is hybrid_index's: the MPI wrapper passes it so that a blind run takes one vote over all ranks. It is
-    a collective call there, so a blind shard with no frames calls it too, with no hypotheses."""
+    a collective call there, so a blind shard with no frames calls it too, with no hypotheses and 0 frames."""
     from glint.stream import write_stream
     # The .geom is optional on this route (psana's own pixel coords are the fallback), but when one
     # was given it must reach the writer -- without a geometry block CrystFEL cannot open the file.
@@ -286,7 +286,7 @@ def index_and_write(out, args, out_path, report=True, vote=None):
     frames = [np.asarray(q, float) for q in out["qframes"]]
     if not frames:
         if vote is not None and not args.cell:
-            vote([])
+            vote([], 0)
         if not getattr(args, "integrate", False):
             geom_text = stream_geometry(geom_text, args.zdist)
         n_idx = write_stream([], out_path, geom_text=geom_text)   # header-only, valid empty stream

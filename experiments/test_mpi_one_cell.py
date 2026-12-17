@@ -38,6 +38,7 @@ rg.index_known_gpu_cell = lambda q, Mc, **kw: WORLD.known(q, Mc)
 sys.modules.update({"glint.glint_fast": gf, "glint.replica_gpu": rg})
 
 import glint.multishot as multishot                                      # noqa: E402
+import glint.hybrid_stream as hs                                         # noqa: E402
 from glint.lattice import cell_to_Ar                                     # noqa: E402
 import glint_xtc                                                         # noqa: E402
 import glint_xtc_mpi as W                                                # noqa: E402
@@ -247,6 +248,36 @@ run(World(MIXED), 1), run(World(MIXED), 8)
 multishot.consensus_cell = real_vote
 check("one vote per run, on the same hypotheses in the same order",
       len(pools) == 2 and np.array_equal(pools[0], pools[1]), [p.shape for p in pools])
+
+# ---- 3b. the stats describe the run's vote, not the shard -------------------------------------------
+seen, real_hybrid = [], hs.hybrid_index
+
+
+def keep_stats(*a, **k):
+    res = real_hybrid(*a, **k)
+    seen.append(res[1])
+    return res
+
+
+hs.hybrid_index = keep_stats
+run(World(MIXED), 8)
+run(World(["A"] * 5), 8)                                                  # ranks 5-7 have no frames
+hs.hybrid_index = real_hybrid
+check("every rank's stats count the whole run's voters and pool",
+      [(s["n_voters"], s["n_pool"]) for s in seen] == [(24, 72)] * 8 + [(5, 15)] * 5,
+      [(s["n_voters"], s["n_pool"]) for s in seen])
+
+# ---- 3c. options that depend on one shard's frames are refused with a vote --------------------------
+for opt in (dict(triage_topk=2), dict(alias_gate=object()), dict(escalate=True)):
+    WORLD, calls = World(["A"] * 4), []
+    WORLD.fail = lambda where, i: calls.append(where)
+    try:
+        hs.hybrid_index(WORLD.frames, vote=lambda *a: calls.append("vote"), **opt)
+        got = "no error"
+    except ValueError as e:
+        got = str(e)
+    check(f"vote with {next(iter(opt))}: ValueError before any search or vote",
+          "vote=" in got and next(iter(opt)) in got and not calls, (got, calls))
 
 # ---- 4. ranks with no frames, and a run with none --------------------------------------------------
 same_run("5 events", ["A"] * 5, 8, (5, 0))

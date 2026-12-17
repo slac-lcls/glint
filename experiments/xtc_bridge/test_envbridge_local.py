@@ -438,5 +438,46 @@ check("an interrupted call raises the interruption", isinstance(_first, _Interru
 check("...and the next call on that Worker gets no stale reply",
       isinstance(_second, RuntimeError) and "not started" in str(_second))
 
+# the CALLER killed mid-call (an MPI abort kills the ranks): the worker saw the closed socket only after its
+# call, so a reader could hold its GPU for the rest of the run. A separate process plays the caller.
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+_kd = tempfile.mkdtemp(prefix="envbridge-orphan-")
+_pf = os.path.join(_kd, "pids")
+_p = _subprocess.Popen(
+    [_sys.executable, "-c", "import sys; from envbridge import Env, Worker\n"
+                            "with Worker(Env.shell('true'), call_timeout=None) as w:\n"
+                            "    w.call('envbridge._selftest:sleep_with_child', 60, sys.argv[1])", _pf],
+    cwd=os.path.dirname(os.path.abspath(__file__)), start_new_session=True)
+_t0 = _time.time()
+while not os.path.exists(_pf) and _time.time() - _t0 < 30:
+    _time.sleep(0.1)
+_pids = [int(v) for v in open(_pf).read().split()] if os.path.exists(_pf) else []
+check("caller killed mid-call: the worker and its child were running", len(_pids) == 2 and all(map(_alive, _pids)))
+_p.kill()
+_p.wait()
+_t0 = _time.time()
+while any(map(_alive, _pids)) and _time.time() - _t0 < 15:
+    _time.sleep(0.1)
+_left = [p for p in _pids if _alive(p)]
+check("...and both are gone soon after it", len(_pids) == 2 and not _left)
+for _pid in _left:
+    _try(lambda: os.kill(_pid, 9))
+shutil.rmtree(_kd, ignore_errors=True)
+
+# a normal close must still let the worker end on its own, not kill it
+_codes = []
+for _ in range(20):
+    with Worker(SAME) as w:
+        w.call("envbridge._selftest:add", 1, 1)
+    _codes.append(w._proc.returncode)
+check("a worker closed after its call exits with 0", _codes == [0] * 20)
+
 print("ALL PASS" if ok else "FAILURES ABOVE")
 raise SystemExit(0 if ok else 1)

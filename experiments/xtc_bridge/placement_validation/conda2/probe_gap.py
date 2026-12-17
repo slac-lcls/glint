@@ -51,7 +51,7 @@ def smi_for(pid):
                            capture_output=True, text=True, timeout=60)
         return {"all": r.stdout.strip() or "(none)",
                 "mine": next((ln for ln in r.stdout.splitlines()
-                              if ln.strip().startswith(str(pid))), "none")}
+                              if ln.split(",")[0].strip() == str(pid)), "none")}
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}"[:200]}
 
@@ -75,14 +75,22 @@ except Exception as e:
     worker["worker_error"] = f"{type(e).__name__}: {e}"[:400]
 
 wk = worker.get("whoami", {})
-alloc_pci = (worker.get("alloc") or worker.get("real") or {}).get("pci")
 info = {"rank": rank, "step": STEP, "host": socket.gethostname(),
         "parent_cvd": cvd_parent, "parent_key": mine["key"],
         "parent_status": mine["status"], "parent_detail": mine["detail"],
         "glint_left_mask_unchanged": env_unchanged,
         "worker": worker,
-        "worker_resolves_to_parent": bool(wk.get("pci")) and wk.get("pci") == mine["key"],
-        "worker_allocates_on_parent": bool(alloc_pci) and alloc_pci == mine["key"]}
+        "worker_resolves_to_parent": bool(wk.get("pci")) and wk.get("pci") == mine["key"]}
+# Allocation is only established by STEP=alloc, where the worker still holds the
+# buffer while the driver is queried by PID. STEP=real reports the device the
+# reader resolved to, which is a context-free query and says nothing about
+# allocation, so no allocation field is emitted for it. Read smi_from_parent
+# instead: that is the driver's own answer for that PID. Logs from 14 Dec 2026
+# predate this gate and carry the field on every step.
+if STEP == "alloc":
+    alloc_pci = (worker.get("alloc") or {}).get("pci")
+    info["worker_allocates_on_parent"] = (bool(alloc_pci)
+                                          and alloc_pci == mine["key"])
 allinfo = comm.gather(info, root=0)
 if rank == 0:
     print("ARGV", sys.argv[1:], "| STEP", STEP,

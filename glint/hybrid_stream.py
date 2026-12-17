@@ -201,8 +201,9 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
     `vote` replaces the consensus of step (2) for a caller that holds only part of the run's frames
     (experiments/xtc_bridge/glint_xtc_mpi.py: one shard per MPI rank). It is called once, with this call's pooled
     hypotheses as [(event, cell), ...], and returns (Mc or None, support, n_pool, consensus_detail) for the whole
-    run. It is not called when Mc_known is given. The triage and alias options look at this call's frames only,
-    so they cannot be combined with it."""
+    run. Distributed callers must supply `images` with globally unique `event` values whose sort order is the
+    run's frame order; the default event numbers are shard-local. It is not called when Mc_known is given.
+    The triage and alias options look at this call's frames only, so they cannot be combined with it."""
     if select not in SELECTS:
         raise ValueError(f"hybrid_index(select=...): one of {SELECTS}, got {select!r}")
     if alias_fold and alias_gate is None:

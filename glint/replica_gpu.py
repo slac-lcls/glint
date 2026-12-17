@@ -346,7 +346,8 @@ def _ref_setting(M, Mc):
     the two reference lengths it belongs to: dividing by the largest entry, as this did at first, let a long
     third axis hide an error in the other two (40/90/60 beta 110). Left alone unless M's own metric is more than
     SETTING_TOL off AND U at least halves the deviation, so frames already in the reference setting and
-    pseudo-symmetric ties (|a+c| ~ |a|, where geometry cannot decide) are returned unchanged.
+    pseudo-symmetric ties (|a+c| ~ |a|, where geometry cannot decide) are returned unchanged. A U that moves the
+    reference's own metric by less than FLIP_MIN is such a tie (_settles).
 
     Then the 2-fold sign flips (#225 review). A near-orthogonal triclinic or monoclinic frame can come back as
     (+-a, +-b, +-c): the same lengths, and cosines that differ from the reference's only in sign -- 2|cos| of
@@ -407,19 +408,31 @@ def _settings_below(G, G0, nrm, cut):
 
 
 @functools.lru_cache(maxsize=8)
+def _settles(G0_bytes):
+    """(mask, r): the changes of basis the search may apply, and how far each one moves the reference's own metric.
+
+    Where r is under FLIP_MIN the reference has the same metric in both settings, for example two axes tied in length
+    and angles within KC_FLIP_MIN_DEG of 90: the frame's noise would choose, so the frame stays as it is. A U that
+    only changes signs is left to the sign-flip step."""
+    G0 = np.frombuffer(G0_bytes).reshape(3, 3)
+    nrm = np.sqrt(np.outer(np.diag(G0), np.diag(G0)))
+    r = (np.abs(np.einsum('kji,jl,klm->kim', _UNIMOD, G0, _UNIMOD) - G0) / nrm).max((1, 2))
+    return (r >= FLIP_MIN) & ~_SIGN_ONLY, r
+
+
+@functools.lru_cache(maxsize=8)
 def _setting_radius(G0_bytes):
     """A deviation from the reference metric below which no change of basis U can halve it, so no search is needed.
 
     The frame's metric is G = G0 + E with |E| <= dev0 (each entry on the scale nrm). Then dev(U^T G U) is at least
     r - a * dev0, where r is U's own deviation on the reference and a = max(|U|^T nrm |U| / nrm) bounds how much U
     magnifies E. Halving dev0 therefore needs dev0 > r / (a + 0.5); the smallest such bound over all U is returned.
-    A U with r = 0 is a symmetry of the reference metric: it leads to the same cell, so it is left out. So is a U
-    that only changes signs, because the search does not apply it."""
+    Only the U that _settles allows count, because the search applies no other."""
     G0 = np.frombuffer(G0_bytes).reshape(3, 3)
     nrm = np.sqrt(np.outer(np.diag(G0), np.diag(G0)))
-    r = (np.abs(np.einsum('kji,jl,klm->kim', _UNIMOD, G0, _UNIMOD) - G0) / nrm).max((1, 2))
+    ok, r = _settles(G0_bytes)
     a = (np.einsum('kji,jl,klm->kim', np.abs(_UNIMOD), nrm, np.abs(_UNIMOD)) / nrm).max((1, 2))
-    far = (r / (a + 0.5))[(r > 1e-9) & ~_SIGN_ONLY]
+    far = (r / (a + 0.5))[ok]
     return float(far.min()) if far.size else float("inf")
 
 
@@ -450,7 +463,7 @@ def _ref_settings(Ms, Mc):
     if len(off):
         k, _ = _closest_settings(G[off], G0, nrm, 0.5 * dev0[off])
         move = k >= 0
-        move[move] = ~_SIGN_ONLY[k[move]]                      # the closest is this basis with other signs: decided below
+        move[move] = _settles(G0.tobytes())[0][k[move]]        # the closest is this basis, or one noise would choose
         for t, kt in zip(off[move], k[move]):
             Fk[t] = Fk[t] @ _UNIMOD[kt]; Mk[t] = Fk[t]; G[t] = Fk[t].T @ Fk[t]
     cS = _cosines(S)

@@ -82,6 +82,8 @@ for name, M in TIED:
 print("\ndifferent lattices with the same lengths and the same sorted |cos| do not match")
 for name, a, b in (("the 80 degree angle between other axes", (50, 60, 70, 80, 90, 90), (50, 60, 70, 90, 90, 80)),
                    ("an 84 degree angle between other axes", (50, 60, 70, 84, 90, 90), (50, 60, 70, 90, 90, 84)),
+                   ("an 86 degree angle between other axes", (50, 60, 70, 86, 90, 90), (50, 60, 70, 90, 90, 86)),
+                   ("an 84 degree angle, axes 7 % apart swapped", (50, 65, 70, 90, 90, 84), (50, 65, 70, 90, 84, 90)),
                    ("three acute angles against three obtuse", (50, 60, 70, 78, 78, 78), (50, 60, 70, 102, 102, 102))):
     A, B = cell_to_Ar(*a), cell_to_Ar(*b)
     check(f"same_lattice: {name}", not same_lattice(A, B) and not same_lattice(B, A))

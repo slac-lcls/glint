@@ -9,7 +9,7 @@ peaks in shared memory, per-candidate state in registers.  Launch on torch's CUR
 stream (cupy ExternalStream) -> correct ordering, no host sync.  Precision follows KC_FP (rgb.FP)."""
 import numpy as np, torch, cupy as cp
 import glint.replica_gpu_batch as rgb
-from glint.lattice import PAIRED_COS, SETTING_FLIPS, SETTING_TRIPLES, SETTING_VECS
+from glint.lattice import SETTING_FLIPS, SETTING_TRIPLES, SETTING_VECS
 from glint.replica_gpu import TRIML, TRIMH, DELTA
 
 IS32 = rgb.FP == torch.float32
@@ -313,13 +313,13 @@ def _same_angles_t(l1, c1, l2, c2, rtol, ctol):
     for (L, C), l, c in ((_settings_t(l1, c1), l2, c2), (_settings_t(l2[None], c2[None]), l1[:, None], c1[:, None])):
         pairs.append(((L - l).abs() / (0.5 * (L + l)),
                       (F_ * C[:, :, None] - c[..., None, :]).abs().amax(3).amin(2),
-                      ((C.abs() - c.abs()).abs() <= PAIRED_COS * ctol).all(2)))
-    own_abs = ((c1.abs() - c2.abs()).abs() <= PAIRED_COS * ctol).all(1)
+                      ((C.abs() - c.abs()).abs() <= ctol).all(2)))
+    own_abs = ((c1.abs() - c2.abs()).abs() <= ctol).all(1)
 
     def gap_ok(f):                                             # past the plain tolerances each |cos| still has to fit its own
         ok = (own <= f * ctol) & (own_abs | (f == 1))
         for dl, d, a in pairs:
-            ok = ok | ((dl <= f * rtol).all(2) & (d <= f * ctol) & (a | (f == 1))).any(1)
+            ok = ok | ((dl <= rtol).all(2) & (d <= f * ctol) & (a | (f == 1))).any(1)
         return ok
     sorted_ok = ((c1.abs().sort(1).values - c2.abs().sort().values).abs() <= ctol).all(1)
     return gap_ok(1) | (sorted_ok & gap_ok(2))

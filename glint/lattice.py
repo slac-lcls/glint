@@ -292,9 +292,6 @@ SETTING_VECS = _BN[(np.abs(_BN) <= 1).all(1)]
 SETTING_VECS = SETTING_VECS[[tuple(v) > (0, 0, 0) for v in SETTING_VECS.tolist()]].astype(float)
 SETTING_TRIPLES = np.array([t for t in np.ndindex(13, 13, 13)
                             if abs(round(np.linalg.det(SETTING_VECS[list(t)]))) == 1])
-# same_angles: past the plain tolerances, how far each |cos| may be from the one it is paired with, in units of ctol.
-# 1.0 loses matches between noisy copies of one cell (1.5 % errors); 1.5 lets three times as many different cells through.
-PAIRED_COS = 1.25
 SETTING_FLIPS = np.array([[1., 1., 1.], [1., -1., -1.], [-1., 1., -1.], [-1., -1., 1.]])
 
 
@@ -357,10 +354,9 @@ def same_angles(l1, c1, l2, c2, rtol=0.05, ctol=0.06):
     The callers have already matched the volume and the ascending lengths.
 
     True when some integer change of basis brings all lengths within rtol and all signed cosines within ctol.
-    Noise on an orthogonal cell gives 92 degrees in one copy and 88 in the other, and swaps two near-equal axes. So a
-    pair whose sorted |cos| agree within ctol is also True if a change of basis exists at twice both tolerances whose
-    |cos| agree within PAIRED_COS * ctol pair by pair: the extra room is for the sign of a cosine near 0, not for its size. An
-    84 degree angle between a and b is not one between b and c."""
+    Noise on an orthogonal cell gives 92 degrees in one copy and 88 in the other. So the signed cosines may differ by
+    up to 2 ctol when every |cos| agrees within ctol with the one it is paired with: the extra room is for the sign of
+    a cosine near 0, not for its size. An 84 degree angle between a and b is not one between b and c."""
     gap = np.atleast_1d(setting_gap(l1, c1, l2, c2, rtol, ctol))
     ok = gap <= ctol
     L2, C2 = np.reshape(l2, (-1, 3)), np.reshape(c2, (-1, 3))
@@ -368,7 +364,7 @@ def same_angles(l1, c1, l2, c2, rtol=0.05, ctol=0.06):
     if len(t):
         t = t[(np.abs(np.sort(np.abs(c1)) - np.sort(np.abs(C2[t]), axis=1)) <= ctol).all(1)]
         if len(t):
-            ok[t] = setting_gap(l1, c1, L2[t], C2[t], 2 * rtol, 2 * ctol, atol=PAIRED_COS * ctol) <= 2 * ctol
+            ok[t] = setting_gap(l1, c1, L2[t], C2[t], rtol, 2 * ctol, atol=ctol) <= 2 * ctol
     return bool(ok[0]) if np.ndim(l2) == 1 else ok
 
 

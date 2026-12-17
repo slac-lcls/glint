@@ -52,4 +52,8 @@ behave as before; `glint_xtc.py --bridge-timeout` sets it (default: no limit).
   when none does. Upstream took `$CONDA_PREFIX_1` or else `$CONDA_PREFIX`, which with one env
   activated directly is the env itself, so the worker sourced a `conda.sh` that does not exist.
 
+**A worker dies with its caller.** Upstream notices a closed socket only between calls, so a caller killed
+during a call (an MPI abort, for example) left the worker running until the call returned. A thread in the
+worker now watches the socket and kills the worker's process group when the caller goes away mid-call.
+
 API and design notes: the upstream README. Tests: `../test_envbridge_local.py`.

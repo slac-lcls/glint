@@ -222,6 +222,9 @@ class FakeComm:
     def Barrier(self):
         pass
 
+    def Abort(self, errorcode=0):
+        pass   # the real one does not return; here the reader's exception goes on to run_main
+
 
 class ReachedReader(Exception):
     pass

@@ -43,6 +43,13 @@ in the pages it guards; this file names what changed, not how much.
   the accumulator-precision mean. The opt-in shifted fp32 kernel (`PFV4_FP32=1`) was not affected.
 - Both finders write `sub = 0` at pixels that are not valid, so an infinite pixel no longer leaves an infinite
   `sub`. No peak list changes: `sub` was only summed over valid pixels.
+- `glint_xtc_mpi.py` without `--cell`: each rank voted on its own shard, so ranks could lock different cells or
+  refuse, and the merged stream and the log did not say so. The run now takes one consensus vote over every
+  rank's hypotheses (`hybrid_index(vote=...)`), and rank 0 logs the cell or the refusal. With `--cell` the output
+  is unchanged.
+- A `glint_xtc_mpi.py` rank that raises now aborts the job. Before, the other ranks waited for it.
+- An envbridge worker (the psana 2 reader) now stops when its caller dies during a call. Before, it kept reading, and
+  held its GPU, until the call returned.
 
 ## v0.1.1 (2026-10-21)
 

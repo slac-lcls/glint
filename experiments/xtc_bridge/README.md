@@ -38,7 +38,12 @@ Add `--cell "a b c al be ga"` for known-cell; `--reader-env` picks the conda2 en
 
 `glint_xtc_mpi.py` is the same body sharded across ranks: each rank owns event `i` where `i % nranks
 == rank` (round-robin, so indexable frames that cluster in time still spread evenly), reads + indexes
-its shard into a partial `.stream`, and rank 0 concatenates. Same flags as `glint_xtc.py`, both eras:
+its shard into a partial `.stream`, and rank 0 concatenates. Same flags as `glint_xtc.py`, both eras.
+Without `--cell` the ranks take one consensus vote: rank 0 pools the blind hypotheses of every rank, votes
+once, logs the cell (or the refusal) and broadcasts it, so the cell does not depend on the number of ranks.
+The vote runs on rank 0 alone and the other ranks wait for it. Its cost grows faster than the number of
+frames, as in a 1-rank run, so pass `--cell` when the cell is known.
+If one rank raises, the wrapper aborts the whole job so the others do not wait for it:
 
 ```bash
 # -n = ranks = event shards. Give each rank ONE GPU so its peak-find + index (and, for xtc2, the
@@ -103,6 +108,9 @@ device-resident streaming driver at network scale.
 - **Sharding + merge** `test_shard.py`: round-robin ownership is a disjoint + complete + balanced
   partition (nranks 1–64); the stream merge keeps one header + every chunk, tolerates empty shards, and
   preserves global event ids — all psana/MPI/GPU-free.
+- **One cell per run** `../test_mpi_one_cell.py`: a blind run on 8 ranks writes the same chunks as 1 rank, and a
+  rank that raises aborts the job. The ranks are threads with a stand-in communicator. Under real MPI (S3DF,
+  17 Dec 2026, 480 synthetic frames) 8 ranks gave the cell, the support and the indexed count of 1 rank.
 - **envbridge** `test_envbridge_local.py`: codec, transport, worker, error propagation, the PYTHONPATH
   regression and the call timeout, in one env. Cross-env (checked in drp-benchmarks): conda1 numpy
   1.26 ↔ conda2 numpy 2.3, float64 bit-exact.

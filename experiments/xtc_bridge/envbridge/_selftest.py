@@ -48,6 +48,18 @@ def sleep(seconds):
     return seconds
 
 
+def sleep_with_child(seconds, pidfile):
+    """Start a child process, write both pids to `pidfile`, then hold the call open."""
+    import os
+    import subprocess
+    import time
+    child = subprocess.Popen(["sleep", str(seconds)])
+    with open(pidfile + ".tmp", "w") as fh:
+        fh.write(f"{os.getpid()} {child.pid}")
+    os.replace(pidfile + ".tmp", pidfile)
+    time.sleep(seconds)
+
+
 def die():
     """Exit the worker mid-call without replying (a crashed reader)."""
     import os

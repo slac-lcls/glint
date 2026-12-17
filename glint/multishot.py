@@ -427,7 +427,7 @@ def _grp_reduced(reps, RP, rtol, ctol, vtol, runner_out=None, groups_out=None):
     if os.environ.get("GLINT_CONSENSUS_STABLE", "1") == "1":
         def _key(i):
             (l, c), d = RP[i]
-            return (tuple(l), tuple(np.sort(np.abs(c))), d)
+            return (tuple(l), tuple(np.sort(np.abs(c))), d, tuple(c))
 
         _ck = {}
 

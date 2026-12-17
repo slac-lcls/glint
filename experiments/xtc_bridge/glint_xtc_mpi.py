@@ -300,9 +300,11 @@ def main(argv=None):
     except BaseException as e:   # SystemExit too: --integrate refuses with sys.exit, possibly on one rank only
         if size > 1 and not (parsing and isinstance(e, SystemExit)):   # --help or a bad flag exits every rank alike
             import traceback
-            sys.stderr.write(f"[glint_xtc_mpi] rank {rank} failed; aborting all {size} ranks\n{traceback.format_exc()}")
-            sys.stderr.flush()
-            comm.Abort(1)
+            try:
+                sys.stderr.write(f"[glint_xtc_mpi] rank {rank} failed; aborting all {size} ranks\n{traceback.format_exc()}")
+                sys.stderr.flush()
+            finally:
+                comm.Abort(1)
         raise
 
 

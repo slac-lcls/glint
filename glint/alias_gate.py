@@ -244,7 +244,7 @@ def _family_index(fam_params, W, rtol=0.05, ctol=0.06):
         dl = np.abs(lj - lw) / np.maximum(lw, 1e-9)
         if not np.all(dl <= rtol) or not same_angles(lw, cw, lj, cj, rtol, ctol):   # as same_lattice: over tied bases
             continue
-        d = float(dl.max() + setting_gap(lw, cw, lj, cj, 2 * rtol, ctol))
+        d = float(dl.max() + setting_gap(lw, cw, lj, cj, 2 * rtol, 0.0))
         if d < bd:
             bd, best = d, j
     return best

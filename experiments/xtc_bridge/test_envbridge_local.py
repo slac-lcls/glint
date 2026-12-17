@@ -441,12 +441,19 @@ check("...and the next call on that Worker gets no stale reply",
 # the CALLER killed mid-call (an MPI abort kills the ranks): the worker saw the closed socket only after its
 # call, so a reader could hold its GPU for the rest of the run. A separate process plays the caller.
 def _alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
+    """Still running. An exited process that nobody has reaped yet (state Z) is not, though kill(pid, 0) finds it."""
+    state = _subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdout=_subprocess.PIPE, text=True).stdout.strip()
+    return bool(state) and not state.startswith("Z")
 
+
+_z = _subprocess.Popen(["true"])                         # it exits, and is not waited for until after the check
+_t0 = _time.time()
+while _alive(_z.pid) and _time.time() - _t0 < 10:
+    _time.sleep(0.05)
+_listed = isinstance(_try(lambda: os.kill(_z.pid, 0)), type(None))
+check("an exited process that is not reaped yet does not count as running", _listed and not _alive(_z.pid))
+_z.wait()
+check("...and this process does", _alive(os.getpid()))
 
 _kd = tempfile.mkdtemp(prefix="envbridge-orphan-")
 _pf = os.path.join(_kd, "pids")

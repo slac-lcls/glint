@@ -412,7 +412,8 @@ def _setting_radius(G0_bytes):
     G0 = np.frombuffer(G0_bytes).reshape(3, 3)
     nrm = np.sqrt(np.outer(np.diag(G0), np.diag(G0)))
     dev = (np.abs(np.einsum('kji,jl,klm->kim', _UNIMOD, G0, _UNIMOD) - G0) / nrm).max((1, 2))
-    return float(dev[dev > SETTING_TOL].min())
+    far = dev[dev > SETTING_TOL]
+    return float(far.min()) if far.size else float("inf")
 
 
 def _ref_settings(Ms, Mc):

@@ -227,8 +227,9 @@ def main():
                     help="--integrator profile: strong neighbours pooled per profile (default 5)")
     ap.add_argument("--profile-maxiter", type=int, default=2,
                     help="--integrator profile: fit iterations (default 2)")
-    ap.add_argument("--profile-batch", type=int, default=8,
-                    help="--integrator profile: frames per device batch (default 8)")
+    ap.add_argument("--profile-batch", type=int, default=1,
+                    help="--integrator profile: frames per device batch (default 1; ~8 is faster on a "
+                         "large GPU, at ~0.27 GB a frame)")
     ap.add_argument("--tofile", metavar="SOL",
                     help="WRITE a CrystFEL --indexing=file solution file (the refined-merge handoff): "
                          "run 'indexamajig --indexing=file --fromfile-input-file=SOL --tolerance=10,10,10,3' "

@@ -279,7 +279,7 @@ class _Batch:
 
 def profile_integrate_frames(frames, preds, panels=None, masks=None, *, radius=None, k=5,
                              isigi_cutoff=3.0, maxiter=2, tol=1e-3, epsilon=1e-6, drop_masked=True,
-                             batch=8, device=None, dtype=None):
+                             batch=1, device=None, dtype=None):
     """Profile-fit integrate many frames at once. Returns one ``(I, sigma, peak, bg)`` per frame,
     aligned with its ``pred``, the same contract as ``predict.integrate_spots``.
 
@@ -291,8 +291,9 @@ def profile_integrate_frames(frames, preds, panels=None, masks=None, *, radius=N
     radius  window radius (px); None estimates it per frame as laue-dials does.
     k, isigi_cutoff, maxiter, tol, epsilon   laue-dials' parameters, same defaults.
     drop_masked  apply laue.integrate's mask-dilation and minimum-pixel drops.
-    batch   frames per device batch. 8 is past the knee on an A6000 (~600 predictions a frame):
-            larger batches are no faster and peak memory grows linearly, ~0.27 GB a frame in float64.
+    batch   frames per device batch, default 1. Batching is faster on a GPU: 8 is past the knee on
+            an A6000 (~600 predictions a frame), and peak memory grows linearly, ~0.27 GB a frame in
+            float64. The answer does not depend on it.
     dtype   torch dtype for the fit. Default float64, which is what the agreement test checks against
             laue-dials.
 

@@ -192,7 +192,8 @@ def main():
         kw = dict(radius=c["radius"], k=5, isigi_cutoff=3.0, maxiter=c["maxiter"])
         refs = [reference(ld, *d, c["radius"], 5, 3.0, c["maxiter"]) for d in data] if ld else None
         for dev in devs:
-            got = profile_integrate_frames(list(imgs), list(preds), PANELS, list(masks), device=dev, **kw)
+            got = profile_integrate_frames(list(imgs), list(preds), PANELS, list(masks), device=dev,
+                                           batch=len(data), **kw)
             if refs is not None:
                 worst = max(max(rel(g[0], r[0]), rel(g[1], r[1])) for g, r in zip(got, refs))
                 same_set = all(np.array_equal(g[1] > 0, r[1] > 0) for g, r in zip(got, refs))
@@ -207,9 +208,10 @@ def main():
             worst = max(max(rel(g[0], s[0]), rel(g[1], s[1])) for g, s in zip(got, solo))
             check(worst < 1e-9, f"{dev} batch of {len(data)} vs each frame alone: max rel |d| = {worst:.1e}")
         if "cuda" in devs:
-            g64 = profile_integrate_frames(list(imgs), list(preds), PANELS, list(masks), device="cuda", **kw)
+            g64 = profile_integrate_frames(list(imgs), list(preds), PANELS, list(masks), device="cuda",
+                                           batch=len(data), **kw)
             g32 = profile_integrate_frames(list(imgs), list(preds), PANELS, list(masks), device="cuda",
-                                           dtype=torch.float32, **kw)
+                                           batch=len(data), dtype=torch.float32, **kw)
             same = all(np.array_equal(a[1] > 0, b[1] > 0) for a, b in zip(g64, g32))
             dI = max(float(np.max(np.abs(a[0] - b[0]) / np.maximum(a[1], 1e-9), initial=0))
                      for a, b in zip(g64, g32))
@@ -236,7 +238,7 @@ def main():
                     check(d < 1e-9, f"{dev} {tag}: same as never giving the dropped predictions, "
                                     f"max rel |d| = {d:.1e}")
                 pair = profile_integrate_frames([dense[0], img], [dense[1], pred], PANELS,
-                                                [dense[2], mask], device=dev, **kw)[1]
+                                                [dense[2], mask], device=dev, batch=2, **kw)[1]
                 d = max(rel(pair[0], got[0]), rel(pair[1], got[1]))
                 check(d < 1e-9, f"{dev} {tag}: same batched beside a dense frame, max rel |d| = {d:.1e}")
                 if ld is not None:

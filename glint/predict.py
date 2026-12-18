@@ -1092,7 +1092,7 @@ class _ProfileQueue:
 
     def __init__(self, panels, profile_kw=None):
         self.panels, self.kw = panels, dict(profile_kw or {})
-        self.batch = int(self.kw.get("batch", 8))
+        self.batch = int(self.kw.get("batch", 1))
         self.items = []
 
     def add(self, r, frame, pred):

@@ -54,7 +54,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .alias_gate import hnf_matrices
-from .lattice import buerger_reduce, reduced_params
+from .lattice import buerger_reduce, reduced_cell, same_angles
 
 
 def binom_sf(s: int, n: int, p: float) -> float:
@@ -79,21 +79,24 @@ def recurrence_p(s: int, c0: int, n_null: int = 1) -> float:
 
 
 def fingerprint(M):
-    """(volume, sorted reduced lengths, sorted reduced |cos|): what same_lattice compares, computed once."""
+    """(volume, reduced lengths ascending, signed cosines of those axes): what same_lattice compares, computed once."""
     M = np.asarray(M, float)
-    lens, cs = reduced_params(M)
+    lens, cs = reduced_cell(M)
     return np.r_[abs(np.linalg.det(M)), lens, cs]
 
 
 def matches(fp, table, rtol=0.05, ctol=0.06, vtol=0.10):
     """Boolean mask over the rows of `table` (k x 7 fingerprints): row matches fp under exactly the
-    same_lattice rule (volume within vtol of the mean, lengths within rtol of the mean, |cos| within ctol)."""
+    same_lattice rule (volume within vtol of the mean, lengths within rtol of the mean, signed cosines within ctol in
+    some common setting, see lattice.same_angles)."""
     if len(table) == 0:
         return np.zeros(0, bool)
     v, L, C = table[:, 0], table[:, 1:4], table[:, 4:7]
     ok = np.abs(v - fp[0]) <= vtol * 0.5 * (v + fp[0])
     ok &= np.all(np.abs(L - fp[1:4]) <= rtol * 0.5 * (L + fp[1:4]), axis=1)
-    ok &= np.all(np.abs(C - fp[4:7]) <= ctol, axis=1)
+    t = np.flatnonzero(ok)
+    if len(t):
+        ok[t] = same_angles(fp[1:4], fp[4:7], L[t], C[t], rtol, ctol)
     return ok
 
 
@@ -102,7 +105,8 @@ def _centre_distance(fp, rows):
     if len(rows) == 0:
         return np.inf
     c = np.median(rows, axis=0)
-    return float(np.sqrt(np.sum(((fp[1:4] - c[1:4]) / c[1:4]) ** 2) + np.sum((fp[4:7] - c[4:7]) ** 2)))
+    cs, cc = np.sort(np.abs(fp[4:7])), np.median(np.sort(np.abs(rows[:, 4:7]), axis=1), axis=0)
+    return float(np.sqrt(np.sum(((fp[1:4] - c[1:4]) / c[1:4]) ** 2) + np.sum((cs - cc) ** 2)))
 
 
 def finer_lattices(M, max_index=4):

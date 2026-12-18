@@ -37,6 +37,18 @@ in the pages it guards; this file names what changed, not how much.
   each lattice seen on two or more frames, at most 4096 in all, least-supported lattice dropped first.
 
 ### Fixed
+- `same_lattice` called two copies of one lattice different when its shortest vectors tie in length (face-centered
+  cubic, rhombohedral with c/a above about 2.45, some body-centered orthorhombic cells), so the known-cell path
+  dropped correctly indexed frames and the consensus split its votes. It now looks for an integer change of basis
+  between the two cells. It also stops matching different lattices that share only their sorted `|cos|`, so a cell
+  with 84 degrees between a and b no longer matches one with 84 degrees between b and c. The same
+  rule is used by the consensus, the streaming lock, the recurrence rule, the alias gate and the fused engine.
+  The known-cell engines run this check on a whole batch at once, with the reference cell reduced once, and the
+  fused engine tries other bases only for the frames that need them. The verdicts are those of `same_lattice`.
+  The consensus vote compares each group with all remaining cells in one step, with the same groups as before.
+- The known-cell engines' setting repair missed frames of a monoclinic cell whose unique axis is the longest, and
+  did not run on such a cell when no Laue class was given. The metric deviation is now relative to each pair of
+  axes, and `KC_SETTING_TOL` (default now 0.005) is on that scale.
 - Peak finding (`peakfinder_v4` default fp64 kernel, `peakfinder9` kernel): the local background variance
   squared the ring mean after rounding it to float, so on a high background with low noise the variance, the
   SNR and the peak flags changed with a constant pedestal, and some rings clamped to zero variance. It now uses

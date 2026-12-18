@@ -19,7 +19,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from .index import IndexResult, _triplets, detect_batch, refine, search_basis
-from .lattice import reduced_params
+from .lattice import reduced_cell, reduced_cells, reduced_params, same_angles
 from .running_consensus import consensus_accept, consensus_failed_tests
 from .peakfind import find_peaks_classical
 from .transform import fft_volume
@@ -234,7 +234,9 @@ def cell_signature(M, k=6, dedup=0.5):
 def same_lattice(M1, M2, rtol=0.05, ctol=0.06, vtol=0.10):
     """True iff M1, M2 describe the SAME lattice (rotation/basis invariant).
 
-    Compares Buerger-reduced cell lengths + angles AND volume. The earlier
+    Compares Buerger-reduced cell lengths AND volume, then the signed angles over every integer change of
+    basis that keeps the lengths (lattice.same_angles), because a reduced basis is not unique when lattice
+    vectors tie in length: a centered lattice such as cF used to fail against itself. The earlier
     length-spectrum signature dedup'd near-equal lengths within 0.5A, so for a
     near-degenerate cell (e.g. tetragonal lyso a=b) any refine drift that split a,b
     inserted an extra signature entry and shifted the positional comparison ->
@@ -277,9 +279,22 @@ def same_lattice(M1, M2, rtol=0.05, ctol=0.06, vtol=0.10):
     d1, d2 = abs(np.linalg.det(M1)), abs(np.linalg.det(M2))
     if abs(d1 - d2) > vtol * (0.5 * (d1 + d2)):
         return False
-    (l1, c1), (l2, c2) = reduced_params(M1), reduced_params(M2)
+    (l1, c1), (l2, c2) = reduced_cell(M1), reduced_cell(M2)
     return bool(np.all(np.abs(l1 - l2) <= rtol * (0.5 * (l1 + l2)))
-                and np.all(np.abs(c1 - c2) <= ctol))
+                and same_angles(l1, c1, l2, c2, rtol, ctol))
+
+
+def same_lattice_many(Ms, Mref, rtol=0.05, ctol=0.06, vtol=0.10):
+    """same_lattice(M, Mref) for every basis in Ms (F, 3, 3) -> bool (F,), with the reference reduced once."""
+    Ms = np.asarray(Ms, float); ok = np.zeros(len(Ms), bool)
+    d1, d2 = np.abs(np.linalg.det(Ms)), abs(np.linalg.det(Mref))
+    t = np.flatnonzero(~(np.abs(d1 - d2) > vtol * (0.5 * (d1 + d2))))
+    if len(t):
+        (l1, c1), (l2, c2) = reduced_cells(Ms[t]), reduced_cell(Mref)
+        k = (np.abs(l1 - l2) <= rtol * (0.5 * (l1 + l2))).all(1)
+        if k.any():
+            ok[t[k]] = same_angles(l2, c2, l1[k], c1[k], rtol, ctol)
+    return ok
 
 
 def _select_known(vecs, g, tol_abs, Lref, sig_ref, topk=12, len_tol=0.08,
@@ -369,7 +384,7 @@ def index_shots_batch_known(gs, qmaxs, M_ref, n="auto", min_len=3.0, topk=12,
 
 
 def _grp_reduced(reps, RP, rtol, ctol, vtol, runner_out=None, groups_out=None):
-    """Greedy same_lattice grouping over (rep_index, weight) pairs using cached RP[idx]=((l,c),det).
+    """Greedy same_lattice grouping over (rep_index, weight) pairs using cached RP[idx]=(reduced_cell,det).
 
     Returns [rep_index, total_weight, member_indices] for the winner, plus the runner-up weight.
     `groups_out`, if a list, receives every group in rank order (the winner first) -- the refusal path
@@ -412,7 +427,7 @@ def _grp_reduced(reps, RP, rtol, ctol, vtol, runner_out=None, groups_out=None):
     if os.environ.get("GLINT_CONSENSUS_STABLE", "1") == "1":
         def _key(i):
             (l, c), d = RP[i]
-            return (tuple(l), tuple(c), d)
+            return (tuple(l), tuple(np.sort(np.abs(c))), d, tuple(c))
 
         _ck = {}
 
@@ -434,7 +449,7 @@ def _grp_reduced(reps, RP, rtol, ctol, vtol, runner_out=None, groups_out=None):
             k = None
             if (all(np.isfinite(x) and x > 0 for x in l) and all(np.isfinite(y) for y in c)):
                 k = (tuple(int(round(float(np.log(x)) / np.log1p(rtol))) for x in l)
-                     + tuple(int(round(float(y) / ctol)) for y in c))
+                     + tuple(int(round(float(y) / ctol)) for y in np.sort(np.abs(c))))
             _ck[i] = k
             return k
 
@@ -444,18 +459,31 @@ def _grp_reduced(reps, RP, rtol, ctol, vtol, runner_out=None, groups_out=None):
             if k is not None:                      # a degenerate cell seeds nothing
                 dens[k] = dens.get(k, 0) + w
         reps = sorted(reps, key=lambda t: (-dens.get(_cellof(t[0]), 0), _key(t[0])))
+    # First match wins, one group at a time: the next cell without a group starts one, and takes every cell left that
+    # matches it. Those are the pairs a cell-by-cell loop tests, so the groups are the same; here each seed meets all
+    # of them in one array operation. Cells are kept sorted by volume, so a seed only looks at the volumes in reach.
     groups = []                                               # [rep_index, total_weight, members]
-    for idx, w in reps:
-        (li, ci), di = RP[idx]
-        for grp in groups:
-            (lj, cj), dj = RP[grp[0]]
-            if (abs(di - dj) <= vtol * (0.5 * (di + dj))
-                    and bool(np.all(np.abs(li - lj) <= rtol * (0.5 * (li + lj))))
-                    and bool(np.all(np.abs(ci - cj) <= ctol))):
-                grp[1] += w; grp[2].append(idx)
-                break
-        else:
-            groups.append([idx, w, [idx]])
+    n = len(reps)
+    L = np.array([RP[i][0][0] for i, _ in reps], float).reshape(n, 3)
+    C = np.array([RP[i][0][1] for i, _ in reps], float).reshape(n, 3)
+    D = np.array([RP[i][1] for i, _ in reps], float)
+    by_vol = np.argsort(D, kind="stable"); Dv = D[by_vol]     # nan last
+    free = np.ones(n, bool)
+    reach = (1 + 0.5 * vtol) / (1 - 0.5 * vtol) * (1 + 1e-9) if vtol < 2 else np.inf     # a little wide: tested below
+    for s in range(n):
+        if not free[s]:
+            continue
+        free[s] = False
+        t = by_vol[np.searchsorted(Dv, D[s] / reach):np.searchsorted(Dv, D[s] * reach, side="right")]
+        t = t[free[t]]
+        with np.errstate(invalid="ignore"):
+            t = t[np.abs(D[t] - D[s]) <= vtol * (0.5 * (D[t] + D[s]))]
+            t = t[(np.abs(L[t] - L[s]) <= rtol * (0.5 * (L[t] + L[s]))).all(1)]
+        if len(t):
+            t = np.sort(t[same_angles(L[s], C[s], L[t], C[t], rtol, ctol)])
+            free[t] = False
+        mem = [s, *t.tolist()]
+        groups.append([reps[s][0], sum(reps[m][1] for m in mem), [reps[m][0] for m in mem]])
     ranked = sorted(groups, key=lambda g: g[1], reverse=True)
     if runner_out is not None and len(ranked) > 1:
         runner_out.append(ranked[1])                          # for the refusal log; no effect on the vote
@@ -508,7 +536,7 @@ def _fill_detail(detail, valid, rep, cnt, runner, runner_grp, min_support, min_f
 def _consensus_exact(valid, min_support, rtol, ctol, vtol, min_frac=0.0, min_lead=1.0,
                      min_gap=0, medoid=True, detail=None):
     """One Buerger reduction per hypothesis, then greedy same_lattice grouping (reference / CONSENSUS_EXACT=1)."""
-    RP = [(reduced_params(M), abs(np.linalg.det(M))) for M in valid]
+    RP = [(reduced_cell(M), abs(np.linalg.det(M))) for M in valid]
     runner_grp = []
     (ridx, cnt, mem), runner = _grp_reduced(list(enumerate([1] * len(valid))), RP, rtol, ctol, vtol, runner_grp)
     ok = _accept(cnt, runner, len(valid), min_support, min_frac, min_lead, min_gap)
@@ -521,7 +549,7 @@ def _consensus_exact(valid, min_support, rtol, ctol, vtol, min_frac=0.0, min_lea
 def _consensus_fast(valid, min_support, rtol, ctol, vtol, min_frac=0.0, min_lead=1.0,
                     min_gap=0, medoid=True, sig_tol=0.5, detail=None):
     """Bucket hypotheses by a cheap rotation/perm-invariant signature (sqrt-eig of the Gram G=M^T M, no
-    Buerger), run ONE reduced_params per bucket, then group the bucket reps weighted by bucket count.
+    Buerger), run ONE reduced_cell per bucket, then group the bucket reps weighted by bucket count.
     ~10x fewer Buerger reductions; sig_tol keeps genuinely-distinct lattices in separate buckets."""
     buckets = {}                                              # sigkey -> [rep_index, count]
     order = []
@@ -534,7 +562,7 @@ def _consensus_fast(valid, min_support, rtol, ctol, vtol, min_frac=0.0, min_lead
         else:
             b[1] += 1
     reps = [tuple(buckets[k]) for k in order]                 # [(rep_index, count), ...]
-    RP = {idx: (reduced_params(valid[idx]), abs(np.linalg.det(valid[idx]))) for idx, _ in reps}
+    RP = {idx: (reduced_cell(valid[idx]), abs(np.linalg.det(valid[idx]))) for idx, _ in reps}
     runner_grp = []
     (ridx, cnt, mem), runner = _grp_reduced(reps, RP, rtol, ctol, vtol, runner_grp)
     ok = _accept(cnt, runner, len(valid), min_support, min_frac, min_lead, min_gap)
@@ -582,7 +610,7 @@ def consensus_cell(Ms, min_support=3, rtol=0.05, ctol=0.06, vtol=0.10, min_frac=
     behaviour; see _accept for what they test and why an absolute min_support alone is not enough
     once the pooled-hypothesis count changes by an order of magnitude.
 
-    Default = per-hypothesis path (`_consensus_exact`): reduced_params cached once per hypothesis (was
+    Default = per-hypothesis path (`_consensus_exact`): reduced_cell cached once per hypothesis (was
     ~0.9s of repeated Buerger reductions in same_lattice; now ~5x less), PROVABLY bit-exact. CONSENSUS_FAST=1
     opts into the signature-bucketed path (`_consensus_fast`): buckets by the cheap Gram-eigenvalue signature
     and runs one reduction per distinct lattice (~2x more on real data, most hypotheses being distinct

@@ -239,13 +239,133 @@ def buerger_reduce(M):
 
 def reduced_params(M):
     """(sorted axis lengths, sorted |cos angle|) of the Buerger-reduced cell --
-    a rotation- and basis-invariant fingerprint that respects degeneracy and volume."""
+    a rotation-invariant summary. It is NOT basis-invariant when the reduced lengths tie (cF, hR, some oI): two
+    bases of one lattice can give different cosines. To compare lattices use multishot.same_lattice."""
     R = buerger_reduce(M); cols = [R[:, i] for i in range(3)]
     lens = np.array([np.linalg.norm(c) for c in cols])
     cs = np.array([abs(cols[0] @ cols[1]) / (lens[0] * lens[1]),
                    abs(cols[0] @ cols[2]) / (lens[0] * lens[2]),
                    abs(cols[1] @ cols[2]) / (lens[1] * lens[2])])
     return np.sort(lens), np.sort(cs)
+
+
+def reduced_cell(M):
+    """(axis lengths ascending, signed cosines (c12, c13, c23) of those same axes) of the Buerger-reduced cell.
+
+    What the lattice comparisons cache per cell. reduced_params sorts the |cos| apart from the axes, and that
+    loses which angle belongs to which pair; setting_gap needs the pairing and the signs."""
+    R = buerger_reduce(M)
+    l = np.sqrt((R * R).sum(0)); o = np.argsort(l, kind="stable")
+    R, l = R[:, o], l[o]
+    with np.errstate(all="ignore"):                            # a zero or non-finite axis gives nan: matches nothing
+        return l, np.array([R[:, 0] @ R[:, 1] / (l[0] * l[1]), R[:, 0] @ R[:, 2] / (l[0] * l[2]),
+                            R[:, 1] @ R[:, 2] / (l[1] * l[2])])
+
+
+def reduced_cells(Ms, K=12):
+    """reduced_cell of every basis in Ms (F, 3, 3) at once -> (F, 3) lengths, (F, 3) cosines.
+
+    The same sort and the same two picks as buerger_reduce, looked for among the K shortest vectors of each lattice;
+    a basis that has no pick there (a very flat or degenerate one) goes through reduced_cell itself."""
+    Ms = np.asarray(Ms, float); ar = np.arange(len(Ms))[:, None]
+    with np.errstate(all="ignore"):
+        V = np.swapaxes(Ms @ _BN.T, 1, 2)
+        L = np.linalg.norm(V, axis=2)
+        o = np.argsort(L, axis=1)[:, :K]; V, L = V[ar, o], L[ar, o]
+        v1 = V[:, 0]
+        new = np.linalg.norm(np.cross(V, v1[:, None]), axis=2) > 1e-3 * L * L[:, :1]
+        new[:, 0] = False; v2 = V[ar[:, 0], new.argmax(1)]
+        nrm = np.cross(v1, v2)
+        out = np.abs((V * nrm[:, None]).sum(2)) > 1e-3 * L * np.linalg.norm(nrm, axis=1)[:, None]
+        out[:, 0] = False; v3 = V[ar[:, 0], out.argmax(1)]
+        R = np.stack([v1, v2, v3], 1)                          # rows here, in length order
+        l = np.sqrt((R * R).sum(2))
+        c = np.stack([(R[:, i] * R[:, j]).sum(1) / (l[:, i] * l[:, j]) for i, j in ((0, 1), (0, 2), (1, 2))], 1)
+    for f in np.flatnonzero(~(new.any(1) & out.any(1))):
+        l[f], c[f] = reduced_cell(Ms[f])
+    return l, c
+
+
+# Every basis of a lattice built from {-1, 0, 1} combinations of a reduced basis: the 13 such vectors up to sign,
+# and the ordered triples of them with |det| 1. The signs of a triple only act on its cosines (SETTING_FLIPS).
+SETTING_VECS = _BN[(np.abs(_BN) <= 1).all(1)]
+SETTING_VECS = SETTING_VECS[[tuple(v) > (0, 0, 0) for v in SETTING_VECS.tolist()]].astype(float)
+SETTING_TRIPLES = np.array([t for t in np.ndindex(13, 13, 13)
+                            if abs(round(np.linalg.det(SETTING_VECS[list(t)]))) == 1])
+SETTING_FLIPS = np.array([[1., 1., 1.], [1., -1., -1.], [-1., 1., -1.], [-1., -1., 1.]])
+
+
+def _settings(l, c):
+    """Lengths and cosines of every SETTING_TRIPLES basis of the cells (l, c), both (K, 3) -> two (K, n, 3)."""
+    G = np.empty(l.shape[:1] + (3, 3))
+    for i in range(3):
+        G[:, i, i] = l[:, i] ** 2
+    for k, (i, j) in enumerate(((0, 1), (0, 2), (1, 2))):
+        G[:, i, j] = G[:, j, i] = c[:, k] * l[:, i] * l[:, j]
+    G = SETTING_VECS @ G @ SETTING_VECS.T
+    s = np.sqrt(np.maximum(np.diagonal(G, axis1=1, axis2=2), 0.0))
+    G = G / (s[:, :, None] * s[:, None, :])
+    i, j, k = SETTING_TRIPLES.T
+    return s[:, SETTING_TRIPLES], np.stack([G[:, i, j], G[:, i, k], G[:, j, k]], 2)
+
+
+def setting_gap(l1, c1, l2, c2, rtol=0.05, ctol=0.06, atol=None):
+    """Largest signed-cosine difference between one reduced cell and each row of a table, in the best common setting.
+
+    l1, c1: the (3,) arrays of reduced_cell. l2, c2: (3,) or (K, 3). Returns a float or a (K,) array; inf where no
+    setting has its three lengths within rtol. same_angles turns it into a verdict. With atol, a setting counts only
+    if each |cos| also agrees with the one it is paired with, within atol.
+
+    A reduced basis is not unique when lattice vectors tie in length. The six shortest vector pairs of a
+    face-centered cubic lattice are equal, so noise decides between |cos| (0.5, 0.5, 0.5) and (0, 0.5, 0.5), and
+    the same happens for rhombohedral cells with c/a above about 2.45 and for some body-centered orthorhombic
+    ones. Comparing one fingerprint each called two copies of such a lattice different. Here the other bases of
+    the lattice (integer change of basis, |det| 1) are tried too, so the answer no longer depends on which of the
+    tied bases buerger_reduce returned, except for a noisy pair close to the tolerance. Signs and pairing count: two lattices whose |cos| agree only after sorting
+    are different. The sign-only settings are tried first, and they settle nearly every real match."""
+    one = np.ndim(l2) == 1
+    l2, c2 = np.reshape(l2, (-1, 3)), np.reshape(c2, (-1, 3))
+    gap = np.abs(SETTING_FLIPS * c1 - c2[:, None]).max(2).min(1)
+    if atol is not None:
+        gap[~(np.abs(np.abs(c1) - np.abs(c2)) <= atol).all(1)] = np.inf
+    todo = np.flatnonzero(~(gap <= ctol))
+    if len(todo):
+        with np.errstate(all="ignore"):
+            # both directions, so that the relation is symmetric: cell 1 moved onto the row, the row onto cell 1
+            first = _settings(np.reshape(l1, (1, 3)), np.reshape(c1, (1, 3)))
+            for a in range(0, len(todo), 128):
+                t = todo[a:a + 128]
+                best = np.full(len(t), np.inf)
+                for (L, C), l, c in ((first, l2[t, None], c2[t, None]), (_settings(l2[t], c2[t]), l1, c1)):
+                    r, n = np.nonzero((np.abs(L - l) <= rtol * 0.5 * (L + l)).all(2))
+                    if len(r):
+                        C = C[r if len(C) > 1 else 0, n]
+                        c = c[r] if np.ndim(c) == 3 else c
+                        d = np.abs(SETTING_FLIPS * C[:, None] - c).max(2).min(1)
+                        if atol is not None:
+                            d[~(np.abs(np.abs(C) - np.abs(np.reshape(c, (-1, 3)))) <= atol).all(1)] = np.inf
+                        np.minimum.at(best, r, np.where(np.isnan(d), np.inf, d))
+                gap[t] = best
+    return float(gap[0]) if one else gap
+
+
+def same_angles(l1, c1, l2, c2, rtol=0.05, ctol=0.06):
+    """The angle half of the same_lattice rule: one reduced cell against a (3,) cell (bool) or (K, 3) table (mask).
+    The callers have already matched the volume and the ascending lengths.
+
+    True when some integer change of basis brings all lengths within rtol and all signed cosines within ctol.
+    Noise on an orthogonal cell gives 92 degrees in one copy and 88 in the other. So the signed cosines may differ by
+    up to 2 ctol when every |cos| agrees within ctol with the one it is paired with: the extra room is for the sign of
+    a cosine near 0, not for its size. An 84 degree angle between a and b is not one between b and c."""
+    gap = np.atleast_1d(setting_gap(l1, c1, l2, c2, rtol, ctol))
+    ok = gap <= ctol
+    L2, C2 = np.reshape(l2, (-1, 3)), np.reshape(c2, (-1, 3))
+    t = np.flatnonzero(~ok)
+    if len(t):
+        t = t[(np.abs(np.sort(np.abs(c1)) - np.sort(np.abs(C2[t]), axis=1)) <= ctol).all(1)]
+        if len(t):
+            ok[t] = setting_gap(l1, c1, L2[t], C2[t], rtol, 2 * ctol, atol=ctol) <= 2 * ctol
+    return bool(ok[0]) if np.ndim(l2) == 1 else ok
 
 
 def random_rotation(rng):

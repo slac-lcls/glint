@@ -239,7 +239,7 @@ StreamDriver passes its class for its own cell, `hybrid_index` takes one), and o
 tilts more than `MIRROR_TOL_DEG` = 1° from the (v0, v1) plane's normal. The winner is negated back to the
 reference hand (−M indexes the same spots as hkl → −hkl), and `_ref_setting` moves a basis that annealed into
 another setting of the right lattice to the reference's: the {−1, 0, 1} change of basis with the closest metric
-when the metric is more than 1 % off, then the 2-fold sign flip (±a, ±b, ±c) whose cosines are closest to the
+when the metric is more than 0.5 % off (each entry relative to its own two axis lengths), then the 2-fold sign flip (±a, ±b, ±c) whose cosines are closest to the
 reference's, among the flips the reference itself can resolve (an angle at least `KC_FLIP_MIN_DEG` = 0.1° from
 90°). The second step is what places near-orthogonal triclinic and monoclinic frames, whose settings differ only
 by the sign of a cosine, in the reference setting; comparing cosines only, it cannot be pulled by a length error

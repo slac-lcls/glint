@@ -109,6 +109,7 @@ STEPS = [
     "experiments/test_seqstop_replay.py",
     "experiments/test_consensus_voter_set.py",
     "experiments/test_same_lattice_symmetry.py",
+    "experiments/test_lattice_match_ties.py",
     "experiments/test_gate_project.py",
     "experiments/test_axis_standardizer.py",
     "experiments/test_refine_bravais_setting.py",

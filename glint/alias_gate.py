@@ -64,7 +64,7 @@ default None => the gate never runs => the lock path is bit-identical to today.
 """
 import numpy as np
 
-from .lattice import buerger_reduce, reduced_params
+from .lattice import buerger_reduce, reduced_cell, reduced_params, same_angles, setting_gap
 
 
 # --------------------------------------------------------------------------- derivative lattices ----
@@ -231,21 +231,25 @@ def coverage_floor(hkl_tol=0.15, margin=1.10, max_index=2, safety=2.0):
     return float(min(safety * (f + (1.0 - f) * c0), 1.0))
 
 
-def _family_index(fam_params, W, rtol=0.05, ctol=0.06):
+def _family_index(fam_params, W, rtol=0.05, ctol=0.06, vtol=0.10):
     """Index of the leader-family member matching cell W (reduced-cell params, so basis- and
     orientation-invariant), or -1. Needed because a per-frame winner is expressed in that frame's basis:
     the index-<=N derivative SET of a lattice is basis-independent, but the enumeration ORDER is not, so
     winners are matched back by cell, never by position."""
-    lw, cw = reduced_params(W)
+    lw, cw = reduced_cell(W)
     if not (np.all(np.isfinite(lw)) and np.all(np.isfinite(cw))):
         return -1
+    def vol(l, c):
+        return np.prod(l) * np.sqrt(max(1 + 2 * np.prod(c) - np.sum(np.square(c)), 0.0))
+    vw = vol(lw, cw)
     best, bd = -1, np.inf
     for j, (lj, cj) in enumerate(fam_params):
-        dl = np.abs(lj - lw) / np.maximum(lw, 1e-9)
-        dc = np.abs(cj - cw)
-        if not (np.all(dl <= rtol) and np.all(dc <= ctol)):
+        dl = np.abs(lj - lw) / np.maximum(0.5 * (lj + lw), 1e-9)
+        vj = vol(lj, cj)
+        if not (np.all(dl <= rtol) and abs(vj - vw) <= vtol * 0.5 * (vj + vw)
+                and same_angles(lw, cw, lj, cj, rtol, ctol)):                       # the rule of same_lattice
             continue
-        d = float(dl.max() + dc.max())
+        d = float(dl.max() + setting_gap(lw, cw, lj, cj, 2 * rtol, 0.0))
         if d < bd:
             bd, best = d, j
     return best
@@ -423,7 +427,7 @@ class AliasGate:
         # reduced cell and take the plurality. No match (or no majority) means we know the leader is
         # wrong but not what to replace it with -> refuse rather than guess.
         fam = derivative_lattices(M_leader, self.max_index)
-        fam_params = [reduced_params(F) for F in fam]
+        fam_params = [reduced_cell(F) for F in fam]
         counts = np.zeros(len(fam))
         for W in winners:
             j = _family_index(fam_params, W)

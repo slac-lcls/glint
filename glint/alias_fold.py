@@ -41,7 +41,7 @@ import numpy as np
 
 from .alias_gate import AliasGate, derivative_lattices
 from .multishot import _grp_reduced, _rep_of, same_lattice
-from .lattice import reduced_params
+from .lattice import reduced_cell, reduced_params
 from .running_consensus import consensus_accept, consensus_failed_tests
 
 
@@ -92,7 +92,7 @@ def fold_alias_relatives(pool, pool_fid, frames, gate, min_support=3, min_frac=0
     if not valid:
         info["failed"] = ["min_support"]
         return None, 0, info
-    RP = [(reduced_params(M), abs(np.linalg.det(M))) for M in valid]
+    RP = [(reduced_cell(M), abs(np.linalg.det(M))) for M in valid]
     groups = []
     _grp_reduced(list(enumerate([1] * len(valid))), RP, rtol, ctol, vtol, groups_out=groups)
     g_strict = _strict_gate(gate)

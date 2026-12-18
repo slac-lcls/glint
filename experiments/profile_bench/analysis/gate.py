@@ -46,7 +46,8 @@ for k in both:
     dG.append(dist(MG,q)); dA.append(dist(MA,q)); qq.append(np.linalg.norm(q,axis=1))
     # misorientation over the 8 tetragonal-equivalent settings of the authors' basis (422)
     best=9e9
-    for sa,sb,sc,sw in [(1,1,1,0),(-1,-1,1,0),(1,-1,-1,0),(-1,1,-1,0),(1,1,1,1),(-1,-1,1,1),(1,-1,-1,1),(-1,1,-1,1)]:
+    # swapping a and b flips the hand, so the swapped settings need sign product -1 to stay proper
+    for sa,sb,sc,sw in [(1,1,1,0),(-1,-1,1,0),(1,-1,-1,0),(-1,1,-1,0),(-1,1,1,1),(1,-1,1,1),(1,1,-1,1),(-1,-1,-1,1)]:
         a,b=(MA[:,1],MA[:,0]) if sw else (MA[:,0],MA[:,1]); T=np.stack([sa*a,sb*b,sc*MA[:,2]],1)
         U1,_,V1=np.linalg.svd(MG@np.linalg.inv(T)); R=U1@V1; ang=np.degrees(np.arccos(np.clip((np.trace(R)-1)/2,-1,1)))
         best=min(best,ang)

@@ -157,8 +157,14 @@ def main():
     out["accuracy"] = acc
 
     # --- the arms against each other, on the observations both kept ----------------------------
-    key = lambda o: ((o["run"].astype(np.int64) * 1000000 + o["chunk"]) * 1000000
-                     + (o["hkl"].astype(np.int64) + 50) @ np.array([10000, 100, 1]))
+    def key(o):
+        """One int64 per observation: run (13 bits), chunk (20), h, k, l (10 each, offset 512).
+        The old base-100 key collided once |h|, |k| or |l| reached 50 (CXIDB 45 and 61 do)."""
+        run, chunk, hkl = o["run"].astype(np.int64), o["chunk"].astype(np.int64), o["hkl"].astype(np.int64)
+        if run.max(initial=0) >= 1 << 13 or chunk.max(initial=0) >= 1 << 20 or np.abs(hkl).max(initial=0) >= 512:
+            raise ValueError("observation key out of range: run < 8192, chunk < 2**20, |h|,|k|,|l| < 512")
+        h, k, l = (hkl + 512).T
+        return (((run << 20 | chunk) << 10 | h) << 10 | k) << 10 | l
     out["paired"] = {}
     for x, y in itertools.combinations(integs, 2):
         A, B = obs[x], obs[y]

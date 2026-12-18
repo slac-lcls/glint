@@ -8,7 +8,7 @@ if [ "$n" -le 1 ] || { [ -n "$CUDA_VISIBLE_DEVICES" ] && [[ "$CUDA_VISIBLE_DEVIC
 fi
 while true; do
     for i in $(seq 0 $((n - 1))); do
-        exec {fd}>"${TMPDIR:-/tmp}/glint_gpu_${SLURM_JOB_ID:-$$}.$i.lock"
+        exec {fd}>"${TMPDIR:-/tmp}/glint_gpu_${SLURM_JOB_ID:-user$(id -u)}.$i.lock"   # outside Slurm: one namespace per user
         if flock -n $fd; then
             CUDA_VISIBLE_DEVICES=$i "$@"
             exit $?

@@ -29,6 +29,14 @@ clamped copies. Nearest neighbours and the automatic radius use lab-frame pixel 
 the .geom corner and fs/ss vectors. Panel-local coordinates would pile every panel onto (0, 0); the
 laue-dials docstrings explain why that breaks both.
 
+SIGMAS. sigma is laue-dials' sqrt(sum v w^2), the profile-fit variance for a KNOWN background and
+profile. Both are estimated, the background from the window and the profile from k noisy
+neighbours, so sigma understates the scatter: on synthetic frames redrawn under Poisson noise,
+std(I) / sigma is ~1.1-1.2 for weak spots and ~1.5 for strong ones, even when every spot has the
+true profile shape (the box integrator's is 0.84-0.96). On real SFX data (CXIDB 45, 61) the weak
+reflections' scatter across frames matches sigma (ratio 0.98-1.04). For strong spots, the
+partiality and scale spread the merge models is ~10x larger than this, so it does not show there.
+
 DEPARTURES, none of which changes a number:
   * the Poisson score of a pixel whose count is not a non-negative integer is -inf, as in
     ``scipy.stats.poisson.logpmf``. The score is then inf, the relative improvement is nan, and

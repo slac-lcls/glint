@@ -13,7 +13,12 @@ on a Poisson background, a bad-pixel mask, and spots near panel edges, so window
   A  integer counts, auto radius, maxiter=2 (the laue.integrate default);
   B  integer counts, fixed radius 4, maxiter=6, where the Poisson score's early stop can fire;
   C  float (gain-corrected) counts, where the score is inf and the stop never fires;
-  D  a frame with one prediction, which must fail (sigma = 0 everywhere).
+  D  a frame with one prediction, which must fail (sigma = 0 everywhere);
+  E  sparse frames (four or five strong spots) where the mask drops some predictions. Fewer strong
+     spots than k + 1 leaves unused neighbour slots, and those can point at a dropped reflection,
+     whose intensity is nan inside the fit. The fit must match laue-dials, the same frame batched
+     beside a dense one and, at a fixed radius, the same frame with the dropped predictions never
+     given (glint#282).
 Checks: float64 CPU and CUDA against the reference to 1e-8 relative; one batch of all frames
 against each frame alone, bit for bit on a device; float32 CUDA against float64 to 1e-3 of sigma.
 
@@ -93,6 +98,34 @@ def make_frame(seed, n=160, integer=True):
     mask.flat[bad] = False
     mask[50:53, 30:34] = False
     return img, pred, mask
+
+
+def make_sparse_frame(seed, n_strong):
+    """A frame with ``n_strong`` bright spots, a dozen weak ones, and a mask that drops three
+    predictions (a bad block over each). Returns (img, pred, mask, dropped)."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:H, 0:W]
+    n = n_strong + 12
+    lam = np.full((H, W), 2.5)
+    # a jittered grid, so the spots are well apart and each sits inside its panel
+    gx, gy = np.meshgrid(np.linspace(20, W - 21, 6), np.linspace(20, H - 21, 5))
+    pick = rng.permutation(gx.size)[:n]
+    fs = gx.flat[pick] + rng.uniform(-3, 3, n); ss = gy.flat[pick] + rng.uniform(-3, 3, n)
+    amp = np.r_[rng.uniform(1500, 3000, n_strong), rng.uniform(0, 15, n - n_strong)]
+    for f, s_, a in zip(fs, ss, amp):
+        sx, sy = rng.uniform(1.0, 1.5, 2)
+        lam += a * np.exp(-0.5 * (((xx - f) / sx) ** 2 + ((yy - s_) / sy) ** 2)) / (2 * np.pi * sx * sy)
+    img = rng.poisson(lam).astype(np.float64)
+    pred = np.zeros(n, dtype=[("fs", float), ("ss", float), ("panel", int)])
+    pred["fs"], pred["ss"] = fs, ss
+    pred["panel"] = [panel_of(np.rint(a), np.rint(b)) for a, b in zip(fs, ss)]
+    mask = np.ones((H, W), bool)
+    dropped = np.zeros(n, bool)
+    for i in range(n_strong, n_strong + 3):                   # weak spots: the strong set is unchanged
+        r, c = int(np.rint(ss[i])), int(np.rint(fs[i]))
+        mask[r - 1:r + 2, c - 1:c + 2] = False
+        dropped[i] = True
+    return img, pred, mask, dropped
 
 
 def reference(ld, img, pred, mask, radius, k, isigi, maxiter):
@@ -185,6 +218,31 @@ def main():
     img, pred, mask = make_frame(9)
     one = profile_integrate_frames([img], [pred[:1]], PANELS, [mask], device=devs[-1])[0]
     check(bool(np.all(one[1] == 0)), "a frame with one prediction fails: sigma == 0")
+    print("E sparse frames, predictions dropped by the mask")
+    dense = make_frame(10)
+    for n_strong in (4, 5):
+        img, pred, mask, dropped = make_sparse_frame(20 + n_strong, n_strong)
+        for radius in (4, None):
+            kw = dict(radius=radius, k=5, isigi_cutoff=3.0, maxiter=4)
+            tag = f"{n_strong} strong, radius {radius or 'auto'}"
+            for dev in devs:
+                got = profile_integrate_frames([img], [pred], PANELS, [mask], device=dev, **kw)[0]
+                check(bool(np.all(got[1][dropped] == 0)) and bool(np.all(got[1][~dropped] > 0)),
+                      f"{dev} {tag}: the mask drops exactly the three blocked predictions")
+                if radius is not None:      # the auto radius comes from every prediction, dropped or not
+                    kept = profile_integrate_frames([img], [pred[~dropped]], PANELS, [mask], device=dev,
+                                                    **kw)[0]
+                    d = max(rel(got[0][~dropped], kept[0]), rel(got[1][~dropped], kept[1]))
+                    check(d < 1e-9, f"{dev} {tag}: same as never giving the dropped predictions, "
+                                    f"max rel |d| = {d:.1e}")
+                pair = profile_integrate_frames([dense[0], img], [dense[1], pred], PANELS,
+                                                [dense[2], mask], device=dev, **kw)[1]
+                d = max(rel(pair[0], got[0]), rel(pair[1], got[1]))
+                check(d < 1e-9, f"{dev} {tag}: same batched beside a dense frame, max rel |d| = {d:.1e}")
+                if ld is not None:
+                    ref = reference(ld, img, pred, mask, radius, 5, 3.0, 4)
+                    d = max(rel(got[0], ref[0]), rel(got[1], ref[1]))
+                    check(d < 1e-8, f"{dev} {tag}: vs laue-dials, max rel |d| = {d:.1e}")
     if ld is None:
         print("SKIPPED the laue-dials reference checks: set LAUE_DIALS_INTEGRATION to laue-dials' "
               "src/laue_dials/algorithms/integration.py")

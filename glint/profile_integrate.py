@@ -242,7 +242,9 @@ class _Batch:
         pf = torch.where(self.valid, torch.exp(logp), torch.zeros_like(logp))
         wp = (self.c - self.bg[..., None]).clamp(min=0) / self.I.clamp(min=eps)[..., None] * pf
         fi = torch.arange(F, device=wp.device)[:, None, None]
-        wk = (wp[fi, nn] * use[..., None]).reshape(F, N, -1)                  # (F,N,k*M)
+        # An unused slot (fewer than k+1 strong spots, or padding) still indexes some row, possibly a
+        # dropped reflection whose I is nan; select rather than multiply so 0 * nan cannot leak in.
+        wk = torch.where(use[..., None], wp[fi, nn], torch.zeros_like(wp[fi, nn])).reshape(F, N, -1)
         xk = self.xyrel[fi, nn].reshape(F, N, -1, 2)
         ws = wk.sum(-1)
         sig = (ws > 0) & A & self.rv

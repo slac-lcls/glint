@@ -187,24 +187,30 @@ print("\nthe CLI")
 cli = [sys.executable, "-m", "glint.glint_cli"]
 env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 p = subprocess.run(cli + ["--help"], capture_output=True, text=True, env=env)
-if p.returncode == 0:
-    check("--help lists --rescue", "--rescue {frame,batch}" in p.stdout, p.stdout[-300:])
-    p = subprocess.run(cli + ["--peaks", "x.txt", "--rescue", "batch", "--select", "matched"],
-                       capture_output=True, text=True, env=env)
-    check("--rescue batch with --select matched is refused before any file is read",
-          p.returncode == 2 and "--rescue batch" in p.stderr, p.stderr[-300:])
-else:
-    print("  skip  the CLI did not start here (no torch?):", p.stderr.strip().splitlines()[-1:] or "")
+check("--help starts without torch and lists --rescue",                 # the parser runs before torch is imported
+      p.returncode == 0 and "--rescue {frame,batch}" in p.stdout, (p.stdout + p.stderr)[-300:])
+p = subprocess.run(cli + ["--peaks", "x.txt", "--rescue", "batch", "--select", "matched"],
+                   capture_output=True, text=True, env=env)
+check("--rescue batch with --select matched is refused before any file is read",
+      p.returncode == 2 and "--rescue batch" in p.stderr, p.stderr[-300:])
 
 print("\nthe two real engines on synthetic frames")
 try:
     import torch                                                        # noqa: F401
+except ImportError as e:                                                # torch is not in every CI image
+    torch = None
+    print(f"  skip  torch is not installed here ({e})")
+if torch is not None:                                                   # an engine that fails to import fails the test
     from glint.replica_gpu import index_known_gpu_cell
     from glint.replica_gpu_batch import index_fused
     from glint.multishot import same_lattice
-except Exception as e:                                                  # torch is not in every CI image
-    print(f"  skip  torch or the engines are not importable here ({type(e).__name__}: {e})")
-else:
+
+    def fits(M, q, tol=0.1, frac=0.9):                                  # same_lattice ignores the orientation
+        if M is None:
+            return False
+        h = q @ M
+        return float(np.mean(np.abs(h - np.round(h)).max(1) < tol)) >= frac
+
     g = np.random.default_rng(3)
     Ms = [rot(*g.uniform(0, 3, 3)) @ CELL for _ in range(6)]
     fr = [frame_on(M, g, n=60) + g.normal(0, 2e-4, (60, 3)) for M in Ms]
@@ -213,6 +219,9 @@ else:
     check("each engine finds the lattice on all 6 frames",
           all(M is not None and same_lattice(M, CELL) for M in one)
           and all(M is not None and same_lattice(M, CELL) for M in many))
+    check("each engine's fit indexes its own frame's peaks",
+          all(fits(M, q) for M, q in zip(one, fr)) and all(fits(M, q) for M, q in zip(many, fr)))
+    check("the unrotated cell would fail that check", not any(fits(CELL, q) for q in fr))
     split = index_fused(fr[:2], CELL, B=120) + index_fused(fr[2:], CELL, B=120)
     check("a frame's fit does not depend on the frames it is batched with",
           all(np.allclose(a, b, atol=1e-6) for a, b in zip(many, split)))

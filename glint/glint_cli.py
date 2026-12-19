@@ -49,6 +49,8 @@ def _sparse_only_flags(args, ap):
         used.append(f"--nbest {args.nbest}")
     if args.select != ap.get_default("select"):
         used.append(f"--select {args.select}")
+    if args.rescue != ap.get_default("rescue"):
+        used.append(f"--rescue {args.rescue}")
     if args.escalate:
         used.append("--escalate")
     if args.cascade:
@@ -177,6 +179,11 @@ def main():
                     help="sparse mode: give frames that still fail the observable gate a deeper known-cell search, "
                          "accepted only if the fit beats all 32 of its own azimuth-scrambled copies (sequential "
                          "null, ~8 searches per missed frame). Off by default")
+    ap.add_argument("--rescue", choices=("frame", "batch"), default="frame",
+                    help="sparse mode: how the frames the blind search missed get their known-cell search. frame = "
+                         "one frame at a time (default); batch = all of them in GPU batches, faster on a run with "
+                         "many missed frames. The two index about the same number of frames, not exactly the same "
+                         "ones. Not with --select matched")
     ap.add_argument("--select", choices=("first", "matched"), default="first",
                     help="sparse mode: which consensus-consistent candidate a frame keeps. first = the first N-best "
                          "cell, the known-cell search only if there is none (default); matched = the known-cell search "
@@ -237,6 +244,9 @@ def main():
                          "--cell when it is given, else the one decided by axis lengths alone")
     ap.add_argument("-o", "--out", default="glint.stream")
     args = ap.parse_args()
+    if args.rescue == "batch" and args.select == "matched":
+        ap.error("--rescue batch cannot be combined with --select matched, which runs its own known-cell search "
+                 "on every frame")
     if (args.peaks or args.images) and not args.geom:
         ap.error("--peaks/--images requires --geom")
     if args.floor is not None and args.gate != "floor":
@@ -297,7 +307,8 @@ def main():
             from glint.cascade import external_cascade
             casc = external_cascade(args.cascade)
         results, stats = hybrid_index(frames, images, Mc_known=Mc_known, nbest=args.nbest, cascade=casc,
-                                      escalate=args.escalate or None, select=args.select)
+                                      escalate=args.escalate or None, select=args.select,
+                                      **({"rescue": args.rescue} if args.rescue != "frame" else {}))
     if args.gate != "none":                                      # before --integrate / --tofile / the stream
         from glint.hybrid_stream import gate_results
         stats["n_gated"] = gate_results(results, frames, args.gate, floor=gate_floor)

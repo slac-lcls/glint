@@ -5,6 +5,12 @@ in the pages it guards; this file names what changed, not how much.
 
 ## Unreleased
 
+### Known-cell rescue in batches
+- `--rescue batch`, `hybrid_index(rescue="batch")`: the frames the blind search missed get their known-cell search
+  in GPU batches of 120 (`index_fused`) where the default searches them one at a time. A run with many missed
+  frames gets faster. The two engines index about the same number of frames and not exactly the same ones, so the
+  default is unchanged. Not with `--select matched`.
+
 ### Detector distance
 - `--images`: a `.geom` `clen` with a unit (`120 mm`, `0.12 m`, also after an HDF5 path) or written per panel is now
   read. A `clen` that is missing, unreadable, or an HDF5 path absent from the `.cxi` stops the run and names the

@@ -391,7 +391,8 @@ accepted only against the frame's own scrambled copies; glint#208) · `--gate no
 crystal only if it passes the paper's scoring bar, glint#216; `floor` adds a per-peak-count chance floor
 fitted on scrambled frames, named or given with `--floor`, dataset-specific) · `--select first|matched` (which
 consensus-consistent candidate a frame keeps; `matched` runs the known-cell search on every frame and keeps the
-candidate matching the most peaks, glint#215) · `--cascade <driver>` (external fallback) ·
+candidate matching the most peaks, glint#215) · `--rescue frame|batch` (`batch` searches the missed frames in GPU
+batches) · `--cascade <driver>` (external fallback) ·
 `--integrate` (real I/σ) · `--tofile <sol>` (hand orientations to CrystFEL for the refined merge) ·
 `--device cpu|auto`. `--images raw.cxi --geom detector.geom` runs GLINT's own peak finder on the pixels
 instead of reading a peak stream; `--per-panel-finder` runs it per panel of a multi-panel slab (glint#232);

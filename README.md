@@ -95,13 +95,15 @@ glint --qframes frames.txt -o indexed.stream
 
 Options: `--cell "a b c al be ga"` (known cell, skip consensus) · `--nbest N` (multi-hypothesis
 consensus, default 3) · `--mode auto|sparse|dense` (dense self-indexes each frame and refuses `--cell`,
-`--nbest`, `--select`, `--escalate` and `--cascade`; auto stays sparse when `--cell` is given) · `--escalate`
+`--nbest`, `--select`, `--rescue`, `--escalate` and `--cascade`; auto stays sparse when `--cell` is given) · `--escalate`
 (a deeper known-cell search on the frames that still fail the gate, accepted only against the frame's own
 azimuth-scrambled copies; off by default) ·
 `--gate none|strict|floor` (write a frame as a crystal only if it passes the paper's scoring bar; `floor` also
 requires `--floor NAME|a,b[,c]` for a dataset-specific chance floor; default none) ·
 `--select first|matched` (which consensus-consistent candidate a frame keeps: the first N-best cell, or the
 known-cell search on every frame keeping the candidate that matches the most peaks; default first) ·
+`--rescue frame|batch` (the known-cell search on the frames the blind search missed: one frame at a time, or in
+GPU batches, which is faster when many frames are missed; default frame) ·
 `--integrate` (real I/σ) · `--tofile` (hand orientations to CrystFEL for the refined merge) ·
 `--device cpu|auto` · `-N` (limit frames). `--images raw.cxi --geom detector.geom` runs GLINT's own peak
 finder on the pixels instead of reading a peak stream; on this route it runs on the host CPU (numpy/scipy),

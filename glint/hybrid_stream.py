@@ -128,6 +128,9 @@ def gate_results(results, frames, gate="none", floor=None):
 
 # hybrid_index(select=...): how each frame's registration is chosen among its consensus-consistent candidates.
 SELECTS = ("first", "matched")
+# hybrid_index(rescue=...): how the frames without a consensus-consistent N-best cell get their known-cell search.
+RESCUES = ("frame", "batch")
+RESCUE_BATCH = 120          # frames per GPU batch for rescue="batch" (replica_gpu_batch.index_fused, its B)
 
 
 def _escalation_config(escalate):
@@ -173,7 +176,7 @@ def _frame_meta(meta):
 
 def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, cascade=None,
                  alias_gate=None, triage_topk=None, escalate=None, select="first", laue=None,
-                 alias_fold=False, vote=None):
+                 alias_fold=False, vote=None, rescue="frame"):
     """Fully-blind hybrid. (1) N-BEST blind-index every frame (top-`nbest` distinct cells, not just
     argmax). (2) consensus over the POOLED N-best hypotheses (aliases scatter, truth clusters ->
     sturdier cell). (3) per frame pick the highest-scored N-best cell consistent with the consensus
@@ -205,6 +208,13 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
     the cxidb-17 480 set this took 366 to 370 (exp/joint-ceiling RESULTS.md, "ADMM-lite round 0"); see
     experiments/select_matched/ for the preregistered check. It costs one known-cell search per frame.
 
+    `rescue` chooses the engine of step (4) under select="first". "frame" (the default): index_known_gpu_cell on
+    each missed frame, one at a time. "batch": all missed frames go through replica_gpu_batch.index_fused in batches
+    of RESCUE_BATCH. A run with many missed frames gets faster, because the per-frame engine spends most of its
+    time on launches. The two engines search differently, so they index about the same number of frames and not
+    exactly the same ones. A frame's result does not depend on the batch it lands in. select="matched" keeps its own
+    per-frame search, so it cannot be combined with rescue="batch".
+
     `vote` replaces the consensus of step (2) for a caller that holds only part of the run's frames
     (experiments/xtc_bridge/glint_xtc_mpi.py: one shard per MPI rank). It is called once, as
     vote([(event, cell), ...], n_frames) with this call's pooled hypotheses and its number of frames, and returns
@@ -215,6 +225,11 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
     combined with it."""
     if select not in SELECTS:
         raise ValueError(f"hybrid_index(select=...): one of {SELECTS}, got {select!r}")
+    if rescue not in RESCUES:
+        raise ValueError(f"hybrid_index(rescue=...): one of {RESCUES}, got {rescue!r}")
+    if rescue == "batch" and select != "first":
+        raise ValueError('hybrid_index(rescue="batch") needs select="first": select="matched" runs its own '
+                         'known-cell search on every frame')
     if alias_fold and alias_gate is None:
         raise ValueError("hybrid_index(alias_fold=True) needs an alias_gate to decide the pairs")
     if vote is not None and (triage_topk or alias_gate is not None):
@@ -347,6 +362,7 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
                 Mc = alias_gate.confirm_frames(Mc, voters)       # may return a tighter alias, or None
 
     results = []; n_idx = n_resc = n_nb = n_kc = n_swap = 0
+    to_rescue = []                                               # rescue="batch": the frames step (4) still owes
     for q, nb, t1, meta in zip(frames, NB, top1, images):
         M = None
         if Mc is not None and select == "matched":              # best-matching consistent candidate, KC included
@@ -369,7 +385,9 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
                     M = c
                     n_nb += (c is not t1)                        # recovered via a non-top-1 hypothesis
                     break
-        if M is None and Mc is not None and select == "first":   # cell-general GPU known-cell rescue (ffbidx-style)
+        if M is None and Mc is not None and select == "first" and rescue == "batch":
+            to_rescue.append(len(results))                       # searched after the loop, all in one call
+        elif M is None and Mc is not None and select == "first": # cell-general GPU known-cell rescue (ffbidx-style)
             Mr = index_known_gpu_cell(q, Mc, **kc); n_kc += 1
             if Mr is not None and same_lattice(Mr, Mc):
                 M = Mr; n_resc += 1
@@ -380,6 +398,14 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
         else:
             hkl, qin = None, q
         results.append({**_frame_meta(meta), "M": M, "q": qin, "hkl": hkl})
+    if to_rescue:                                                # (4) for rescue="batch"
+        from glint.replica_gpu_batch import index_fused
+        n_kc += len(to_rescue)
+        for i, Mr in zip(to_rescue, index_fused([results[i]["q"] for i in to_rescue], Mc, B=RESCUE_BATCH, **kc)):
+            if Mr is not None and same_lattice(Mr, Mc):
+                hkl, qin, _ = _hkl(results[i]["q"], Mr)
+                results[i].update({"M": Mr, "q": qin, "hkl": hkl})
+                n_idx += 1; n_resc += 1
     n_casc = 0                                                   # (5) optional external cascade on the still-unindexed
     if cascade is not None and Mc is not None:
         resid = [i for i, r in enumerate(results) if r["M"] is None]
@@ -435,7 +461,7 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
     edges = np.round(np.sort(np.linalg.norm(Mc, axis=0)), 1) if Mc is not None else None
     stats = {"n": n, "n_blind": n_blind, "support": support, "edges": edges, "n_nbest": n_nb,
              "n_resc": n_resc, "n_casc": n_casc, "n_idx": n_idx, "Mc": Mc,
-             "select": select, "n_kc_searches": n_kc, "n_select_swaps": n_swap,
+             "select": select, "rescue": rescue, "n_kc_searches": n_kc, "n_select_swaps": n_swap,
              "n_pool": n_pool, "support_frac": (support / n_pool) if n_pool else None,
              "n_voters": n_voters, "triage_topk": triage_topk,
              "n_refine": n_refine,

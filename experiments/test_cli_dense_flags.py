@@ -123,7 +123,8 @@ with tempfile.TemporaryDirectory() as d:
     check("plain: dense_index, nothing on stderr", code == 0 and [c[0] for c in calls] == ["dense_index"]
           and err == "", (code, calls, err))
     for extra, flag in ((["--escalate"], "--escalate"), (["--cascade", "drv"], "--cascade"),
-                        (["--nbest", "5"], "--nbest 5"), (["--select", "matched"], "--select matched")):
+                        (["--nbest", "5"], "--nbest 5"), (["--select", "matched"], "--select matched"),
+                        (["--rescue", "batch"], "--rescue batch")):
         code, err, calls, _ = run_cli(base(dense) + extra)
         check(f"{flag}: dense_index ran and stderr says {flag} is IGNORED",
               code == 0 and [c[0] for c in calls] == ["dense_index"] and flag in err and "IGNORED" in err,
@@ -134,7 +135,7 @@ with tempfile.TemporaryDirectory() as d:
     print("\n--mode dense: sparse-only options are refused before any frame is loaded")
     for extra, flag in ((["--cell"] + CELL, "--cell"), (["--escalate"], "--escalate"),
                         (["--cascade", "drv"], "--cascade"), (["--nbest", "1"], "--nbest 1"),
-                        (["--select", "matched"], "--select matched")):
+                        (["--select", "matched"], "--select matched"), (["--rescue", "batch"], "--rescue batch")):
         code, err, calls, loads = run_cli(base(dense) + ["--mode", "dense"] + extra)
         check(f"{flag}: exit 2, named, no front end, no frames loaded",
               code == 2 and flag in err and "--mode dense" in err and not calls and not loads,

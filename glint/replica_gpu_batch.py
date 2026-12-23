@@ -168,11 +168,32 @@ def _adaptive_dirs(Mc, qmax):
 
 
 def pad(frames, Pmax):
-    F = len(frames); Q = torch.zeros(F, Pmax, 3, dtype=FP, device=DEV)
-    m = torch.zeros(F, Pmax, dtype=torch.bool, device=DEV)
-    for i, f in enumerate(frames):
-        k = len(f); Q[i, :k] = torch.as_tensor(np.asarray(f, float), dtype=FP, device=DEV); m[i, :k] = True
-    return Q, m
+    """Stack frames into (F, Pmax, 3) + a validity mask, building the block on the HOST and copying once.
+
+    This was a Python loop with one host-to-device copy and two indexed device writes PER FRAME. At the
+    batch sizes _gpu_stage uses that loop dominated the stage: see experiments/bench_pad.py, which times
+    this function against the per-frame version it replaces and checks the two agree bit for bit.
+
+    Output is IDENTICAL to the per-frame loop, not merely close: the same float64 inputs are rounded to
+    FP once each, and float64 -> FP is round-to-nearest wherever it happens. bench_pad.py asserts that on
+    ragged, empty, zero-length and single-frame batches.
+
+    The staging block is allocated in FP rather than float64: no measurable difference in time, and it
+    halves the transient host buffer, which matters once B x Pmax is large."""
+    F = len(frames)
+    n = np.fromiter((len(f) for f in frames), dtype=np.int64, count=F)
+    np_fp = torch.empty(0, dtype=FP).numpy().dtype
+    Q = np.zeros((F, Pmax, 3), np_fp)
+    total = int(n.sum())
+    if total:
+        # scatter every frame's rows in one assignment: a row index per peak, and the peak's index
+        # within its own frame (a running offset subtracted from a flat arange).
+        rows = np.repeat(np.arange(F), n)
+        cols = np.arange(total) - np.repeat(np.cumsum(n) - n, n)
+        # no reshape: a frame that is not (k, 3) must still fail, as it did on the per-frame write
+        Q[rows, cols] = np.concatenate([np.asarray(f, float) for f in frames if len(f)])
+    m = np.arange(Pmax)[None, :] < n[:, None]
+    return torch.as_tensor(Q, dtype=FP, device=DEV), torch.as_tensor(m, device=DEV)
 
 
 def obj_b(V, Q, m):                                   # V:(F,K,3) Q:(F,P,3) m:(F,P)

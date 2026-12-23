@@ -52,6 +52,13 @@ def timed(fn, frames, pmax, repeats):
     return float(np.median(ts)), ts
 
 
+def bits(t):
+    """The tensor's raw bits as same-width integers: equal only if every bit is equal (unlike
+    torch.equal, which takes -0.0 == +0.0 and nan != nan)."""
+    return t.cpu().contiguous().view({torch.float16: torch.int16, torch.float32: torch.int32,
+                                      torch.float64: torch.int64}[t.dtype])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--frames", type=int, default=960)
@@ -70,13 +77,15 @@ def main():
         "zero-length mixed in": [np.random.default_rng(4).normal(size=(5, 3)), np.zeros((0, 3)),
                                  np.random.default_rng(5).normal(size=(9, 3))],
         "empty batch": [],
+        # torch.equal would call -0.0 == +0.0 and nan != nan; the bit comparison below must see both
+        "signed zero and nan": [np.array([[-0.0, 0.0, 1.0], [np.nan, -0.0, 2.0]]), np.zeros((1, 3))],
     }
     ok = True
     for lab, fr in cases.items():
         pm = max((len(f) for f in fr), default=0)
         Qa, ma = pad_per_frame(fr, pm)
         Qb, mb = rgb.pad(fr, pm)
-        same = torch.equal(Qa, Qb) and torch.equal(ma, mb) and Qa.dtype == Qb.dtype
+        same = Qa.dtype == Qb.dtype and torch.equal(bits(Qa), bits(Qb)) and torch.equal(ma, mb)
         ok &= same
         print("  %-22s F=%-3d Pmax=%-5d bit-identical %s" % (lab, len(fr), pm, same))
     assert ok, "pad is not bit-identical to the per-frame loop"

@@ -14,9 +14,10 @@ WHAT IT CHECKS (each configuration in a fresh interpreter, since the module read
     entries are EXACT in float32 (so both paths see the same numbers; cond ~1.3e4 and ~2.6e4): the default's
     result is within 1e-6 (relative) of a float64 reference, while a KC_SOLVE_FP=32 probe is off by more than 1e-3
     (measured: ~1e-8 against ~6e-2). The second half is what shows the first can fail: remove the fp64 cast and the
-    default becomes the fp32 probe. SCOPE: this checks solve3x3 alone. The engine (anneal_b) forms A and rhs in the
-    working precision before solving, so on real fp32 frames this cast does not reduce the error; it is not
-    evidence that KC_SOLVE_FP=64 protects ill-conditioned frames (it does not -- see replica_gpu_batch.py). (A matrix with entries like 1.0000001 does not work -- float32 rounds them to
+    default becomes the fp32 probe. SCOPE: this checks solve3x3 alone, on exact inputs. The engine (anneal_b) forms A and
+    rhs in the working precision before solving, and the cast cannot recover what that formation rounds away:
+    on formed near-coplanar systems it lowers the error only 1.2-1.3x (experiments/kc_solve_fp_measure.py,
+    cited in replica_gpu_batch.py). The large gap here is not what real fp32 frames see. (A matrix with entries like 1.0000001 does not work -- float32 rounds them to
     1.0, the system becomes singular in both paths and the comparison is NaN.)
   * index_known_gpu_cell_batch (the torch path; CPU here) on the first 30 cxidb-17 benchmark frames with the textbook
     cell: the same strict pass/fail per frame under the default and under KC_FP=64.

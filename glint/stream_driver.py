@@ -1302,8 +1302,8 @@ class StreamDriver:
         self.stream_peaks = stream_peaks
         if stream_peaks == "flagged" and qc_frac_threshold is None:
             raise ValueError("stream_peaks='flagged' needs qc_frac_threshold set to define 'flagged'")
-        # GeomRefiner fits ONE lab-frame beam shift (each panel sees it through its own basis) and reports it
-        # as (dfs, dss) in PANEL 0's data-array pixels; CrystFEL's predict_refine/det_shift is LAB x/y, mm.
+        # GeomRefiner's (dfs, dss) is a shift in the panel's own DATA-ARRAY basis (added to the local
+        # fs/ss that project_q produced); CrystFEL's predict_refine/det_shift is a shift in LAB x/y, mm.
         # project_q solves  res*X_xy - corner = [fs_xy ss_xy] @ [lf, ls]  (predict.py), so the lab-frame
         # shift is dfs*fs_vec + dss*ss_vec, scaled by 1/res (m per px) and 1000 (m -> mm). Using the
         # identity here instead would silently ROTATE the correction on any panel whose fs/ss are not

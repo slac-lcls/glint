@@ -1115,6 +1115,8 @@ class _ProfileQueue:
     def __init__(self, panels, profile_kw=None):
         self.panels, self.kw = panels, dict(profile_kw or {})
         self.batch = int(self.kw.get("batch", 1))
+        if self.batch < 1:                              # refuse before any frame is read
+            raise ValueError("profile batch must be a positive integer, got %r" % self.kw.get("batch"))
         self.items = []
 
     def add(self, r, frame, pred):

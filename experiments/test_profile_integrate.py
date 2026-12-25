@@ -251,6 +251,31 @@ def main():
                     ref = reference(ld, img, pred, mask, radius, 5, 3.0, 4)
                     d = max(rel(got[0], ref[0]), rel(got[1], ref[1]))
                     check(d < 1e-8, f"{dev} {tag}: vs laue-dials, max rel |d| = {d:.1e}")
+    print("F non-finite masked pixels, argument checks, stacked masks")
+    img, pred, mask = make_frame(9)
+    assert (~mask).any()
+    zero, bad = img.astype(float), img.astype(float)
+    zero[~mask], bad[~mask] = 0.0, np.nan              # a masked pixel's value must not matter
+    for dm in (False, True):
+        for dev in devs:
+            a = profile_integrate_frames([zero, dense[0]], [pred, dense[1]], PANELS, [mask, dense[2]],
+                                         device=dev, batch=2, drop_masked=dm)[0]
+            b = profile_integrate_frames([bad, dense[0]], [pred, dense[1]], PANELS, [mask, dense[2]],
+                                         device=dev, batch=2, drop_masked=dm)[0]
+            ok = bool(np.all(np.isfinite(b[0]))) and max(rel(b[0], a[0]), rel(b[1], a[1])) < 1e-12
+            check(ok, f"{dev} drop_masked={dm}: NaN in masked pixels gives the zero-filled answer")
+    for name, v in (("batch", 0), ("batch", -1), ("k", 0), ("maxiter", 0), ("radius", -2), ("radius", 2.7)):
+        try:
+            profile_integrate_frames([img], [pred], PANELS, [mask], device="cpu", **{name: v})
+            check(False, f"{name}={v!r} is refused")
+        except ValueError:
+            check(True, f"{name}={v!r} is refused")
+    sp_img, sp_pred, sp_mask, _ = make_sparse_frame(25, 5)
+    fr, pr = [dense[0], sp_img], [dense[1], sp_pred]
+    as_list = profile_integrate_frames(fr, pr, PANELS, [dense[2], sp_mask], device="cpu", batch=2)
+    stacked = profile_integrate_frames(fr, pr, PANELS, np.stack([dense[2], sp_mask]), device="cpu", batch=2)
+    d = max(max(rel(x[0], y[0]), rel(x[1], y[1])) for x, y in zip(stacked, as_list))
+    check(d == 0.0, f"an (F, H, W) mask array is one mask per frame, as a list is: max rel |d| = {d:.1e}")
     if ld is None:
         print("SKIPPED the laue-dials reference checks: set LAUE_DIALS_INTEGRATION to laue-dials' "
               "src/laue_dials/algorithms/integration.py")

@@ -189,7 +189,8 @@ class _Batch:
         self.ok &= rv.any(1)
         self.rv, self.valid = rv, valid
         self.nb = nb
-        self.c = img[fi, si, rr, cc].to(dt)                              # (F,N,M) the windows
+        c = img[fi, si, rr, cc].to(dt)                                   # (F,N,M) the windows
+        self.c = torch.where(valid, c, torch.zeros_like(c))              # invalid px may hold nan/inf
         self.cen = cen
         self.xy = idx.to(dt) + 0.5                                       # laue-dials' self.xy
         self.xyrel = self.xy - cen[:, :, None, :]
@@ -314,7 +315,20 @@ def profile_integrate_frames(frames, preds, panels=None, masks=None, *, radius=N
         device = "cuda" if torch.cuda.is_available() else "cpu"
     dt = dtype or torch.float64
     out = []
-    shared_mask = masks is not None and not isinstance(masks, (list, tuple))
+    for name, v in (("batch", batch), ("k", k), ("maxiter", maxiter)) + ((("radius", radius),) if radius is not None else ()):
+        if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or v < 1:
+            raise ValueError(f"profile_integrate_frames: {name} must be a positive integer, got {v!r}")
+    if not len(frames):
+        return out
+    shape0 = np.shape(frames[0])
+    if masks is None or isinstance(masks, (list, tuple)):
+        shared_mask = False
+    elif np.shape(masks) == shape0:
+        shared_mask = True
+    elif np.shape(masks) == (len(frames),) + tuple(shape0):
+        shared_mask = False                                   # one mask per frame, stacked
+    else:
+        raise ValueError(f"masks shape {np.shape(masks)} is neither one frame {shape0} nor one per frame")
     for b0 in range(0, len(frames), batch):
         fr = frames[b0:b0 + batch]
         pr = preds[b0:b0 + batch]

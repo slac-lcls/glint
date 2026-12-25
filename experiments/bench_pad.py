@@ -47,13 +47,16 @@ def make_frames(F, pmax, seed=0, fill=None):
     fill=None: ragged, k uniform on 6..pmax, so the batch is about half full whatever pmax is. This is not
     the typical real batch: _gpu_stage itself does not sort, but its callers sort frames by peak count
     before chunking, so a real chunk is close to uniform.
-    fill=f (0 < f <= 1): every frame carries round(f * pmax) peaks (at least 1), so the fill fraction is f
-    up to rounding, independent of pmax."""
+    fill=f (0 < f <= 1): every frame carries round(f * pmax) peaks, so the fill fraction is f up to
+    rounding, independent of pmax. A fill that rounds to zero peaks is rejected, not bumped to one."""
     rng = np.random.default_rng(seed)
     if fill is None:
         counts = rng.integers(6, pmax + 1, size=F)
     else:
-        counts = np.full(F, max(1, int(round(fill * pmax))))
+        k = int(round(fill * pmax))
+        if k < 1:
+            raise ValueError("fill %g at pmax %d rounds to %d peaks per frame" % (fill, pmax, k))
+        counts = np.full(F, k)
     return [rng.normal(size=(int(c), 3)) for c in counts]
 
 
@@ -85,6 +88,8 @@ def main():
     a = ap.parse_args()
     if a.fill is not None and not 0 < a.fill <= 1:
         ap.error("--fill must be in (0, 1]")
+    if a.fill is not None and round(a.fill * a.pmax) < 1:
+        ap.error("--fill %g at --pmax %d rounds to zero peaks per frame" % (a.fill, a.pmax))
 
     print("device %s   working precision %s   (KC_FP)" % (rgb.DEV, rgb.FP))
 

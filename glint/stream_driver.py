@@ -52,8 +52,8 @@ except Exception:                                            # pragma: no cover 
     _HAVE_CP = False
 
 from glint.merge_scale import MERGE_MIN_FRAME_SNR, MERGE_SNR_BINS, frame_scale  # noqa: F401  (re-exported)
-from glint.lattice import (LENGTH_ORDER_LAUE, LOW_LAUE, UNIQUE_C_LAUE, cell_to_Ar, place_monoclinic_unique_axis,
-                           standardize_axes)
+from glint.lattice import (LENGTH_ORDER_LAUE, LOW_LAUE, MONO_UNIQUE_SLOT, UNIQUE_C_LAUE, cell_to_Ar,
+                           monoclinic_unique_axis, place_monoclinic_unique_axis, standardize_axes)
 from glint.lute_bridge import peaks_to_q, slab_rects
 from glint.geom import q_rows_ok      # drops NaN/inf (off-panel) and |q| ~ 0 (beam-centre) rows at every front door
 from glint.predict import (predict_spots, integrate_spots, recip_from_M, _canonical_axes,
@@ -1769,15 +1769,21 @@ class StreamDriver:
         crystal's 2-fold (Copilot review of glint#186). Explicit ops and base-centred cells are left
         alone, as _standardize leaves them."""
         M = self._standardize(M)
-        base_centered = str(self.stream_symmetry.get("centering", "")).upper() in ("A", "B", "C")
+        base_centered = str(self.stream_symmetry.get("centering", "")).strip().upper() in ("A", "B", "C")
         if self._ops_explicit or base_centered:
             return M
+        if self.laue in MONO_UNIQUE_SLOT and monoclinic_unique_axis(M) is None:
+            # Nothing to place by: beta within ~0.3 degrees of 90, or no axis perpendicular to both
+            # others. Merged in the setting it arrived in, which may fold about the wrong column.
+            warnings.warn(f"{self.laue} consensus cell {np.round(np.linalg.norm(M, axis=0), 2).tolist()}: "
+                          "no single axis is clearly perpendicular to the other two, so the 2-fold cannot "
+                          "be located; the cell is merged in the setting it arrived in")
         return place_monoclinic_unique_axis(M, self.laue)
 
     def _setting_imposed(self):
         """True when _standardize imposes a canonical setting by class (unique-c and length-ordered
         classes, no explicit ops, not base-centered); False when the reference supplies the setting."""
-        base_centered = str(self.stream_symmetry.get("centering", "")).upper() in ("A", "B", "C")
+        base_centered = str(self.stream_symmetry.get("centering", "")).strip().upper() in ("A", "B", "C")
         return (not self._ops_explicit) and (not base_centered) and (
             self.laue in UNIQUE_C_LAUE or self.laue in LENGTH_ORDER_LAUE)
 
@@ -1934,10 +1940,13 @@ class StreamDriver:
         if self._on_event is not None:
             self._on_event(rec)
 
-    def _event_base(self, ev, outcome, cell):
+    def _event_base(self, ev, outcome, cell, n_active=None):
+        # n_active: cells locked when the frame was decided. Defaults to now; the batch warm-up emits
+        # after its lock and passes 0 for the frames decided before it.
         return dict(ev=ev, at=self.n_pushed, outcome=outcome, cell=cell,
                     cell_name=(self.registry[cell]["name"] if cell is not None and cell < len(self.registry) else None),
-                    n_active=(0 if self._blind else 1 + len(self.extra)), buffer=self._buffer_len())
+                    n_active=(n_active if n_active is not None else (0 if self._blind else 1 + len(self.extra))),
+                    buffer=self._buffer_len())
 
     def _emit_frame(self, i, outcome, cell=None, M=None):
         q = self._q[i]
@@ -1969,23 +1978,25 @@ class StreamDriver:
             rec["q"] = np.asarray(q, float).tolist()
         self._emit(rec)
 
-    def _emit_blind(self, ev, n_peaks, outcome, sup, lead, locked, q=None):
-        rec = self._event_base(ev, outcome, 0 if locked else None)
+    def _emit_blind(self, ev, n_peaks, outcome, sup, lead, locked, q=None, n_active=None):
+        rec = self._event_base(ev, outcome, 0 if locked else None, n_active=n_active)
         rec.update(n_peaks=int(n_peaks), frac=None, n_inl=None, M=None, support=sup, lead=lead)
         if getattr(self, "events_keep_q", False) and q is not None:
             rec["q"] = np.asarray(q, float).tolist()
         self._emit(rec)
 
-    def _emit_blank(self, ev, n_peaks):
-        rec = self._event_base(ev, "blank", None)
+    def _emit_blank(self, ev, n_peaks, n_active=None):
+        rec = self._event_base(ev, "blank", None, n_active=n_active)
         rec.update(n_peaks=int(n_peaks), frac=None, n_inl=None, M=None)
         self._emit(rec)
 
     def _emit_relock(self, k, source, lock_z):
-        # A relock fires inside a flush, after the frame that triggered it was counted: credit it to
-        # that frame (the last arrival, n_pushed - 1), not to the next arrival index n_pushed, which
-        # belongs to the first frame of the NEXT batch (Copilot review of glint#199).
-        rec = self._event_base(max(self.n_pushed - 1, 0), "relock", k)
+        # A relock fires inside a flush: credit it to the batch's latest frame, not to the next arrival
+        # index n_pushed, which belongs to the first frame of the NEXT batch (Copilot review of glint#199).
+        # Under hits_only a blank advances n_pushed without taking a slot, so n_pushed - 1 can be a blank
+        # pushed after the batch's last hit; the batch's own latest arrival is the resident slots' max.
+        ev = max(self._idx[:self._n]) if self._n > 0 else max(self.n_pushed - 1, 0)
+        rec = self._event_base(ev, "relock", k)
         rec.update(source=source, lock_z=lock_z)
         self._emit(rec)
 
@@ -2122,28 +2133,31 @@ class StreamDriver:
                 if self.stream_peaks and len(q) >= self.min_peaks:
                     pkq = np.stack([fs[ok], ss[ok], pi[ok]], 1)
                 q = q if len(q) >= self.min_peaks else None
-            counts.append(len(q) if q is not None else 0)
+            counts.append(int(fs.size))                          # what push() reports on a blank
             qmap.append(q)
             if pkqmap is not None:
                 pkqmap.append(pkq)
-        return self._warmup_from_qmap(qmap, fanout, frames=frames, pkqmap=pkqmap)
+        return self._warmup_from_qmap(qmap, fanout, frames=frames, pkqmap=pkqmap, n_peaks=counts)
 
     def warmup_batch_q(self, qs, fanout=None):
         """warmup_batch for a startup stack that arrives as q-vectors (n_i, 3) per frame instead of
         pixels -- the peaks-in twin. Same triage, consensus, gate and lock; blind mode only."""
         if not self._blind:
             return True
-        qmap = []
+        qmap, n_peaks = [], []
         for q in qs:
             q = None if q is None else np.asarray(q, float).reshape(-1, 3)
             if q is not None:
                 q = q[q_rows_ok(q)]
+            n_peaks.append(0 if q is None else len(q))           # what push_q reports on a blank
             qmap.append(q if q is not None and len(q) >= self.min_peaks else None)
-        return self._warmup_from_qmap(qmap, fanout)
+        return self._warmup_from_qmap(qmap, fanout, n_peaks=n_peaks)
 
-    def _warmup_from_qmap(self, qmap, fanout, frames=None, pkqmap=None):
+    def _warmup_from_qmap(self, qmap, fanout, frames=None, pkqmap=None, n_peaks=None):
         """Shared tail of warmup_batch / warmup_batch_q: triage by peak count, pooled consensus, lock.
-        `frames` (warmup_batch only): the pixels, kept for the picks when rescue_pixels is on."""
+        `frames` (warmup_batch only): the pixels, kept for the picks when rescue_pixels is on.
+        `n_peaks`: each frame's peak count as the per-frame path would report it -- the triage counts
+        below are 0 for a frame under min_peaks, which is a sentinel, not its count."""
         from glint.warmup_batch import triage_order, warmup_consensus
         counts = [len(q) if q is not None else 0 for q in qmap]
         picks = triage_order(counts, self.warm_topk, self.warm_floor)   # rank by peak count; skip low-signal
@@ -2183,13 +2197,14 @@ class StreamDriver:
             _, sup_now, lead_now = self._rc.verdict()
             picked = set(sel)
             last = max(sel) if sel else None
+            npk = n_peaks if n_peaks is not None else counts
             for k in range(len(qmap)):
-                if k not in picked:
-                    self._emit_blank(ev0 + k, counts[k])
+                if k not in picked:                                 # decided before any lock: n_active 0
+                    self._emit_blank(ev0 + k, npk[k], n_active=0)
                     continue
                 is_lock = locked and k == last
                 self._emit_blind(ev0 + k, counts[k], "warmup_lock" if is_lock else "warmup_vote",
-                                 sup_now, lead_now, is_lock, q=qmap[k])
+                                 sup_now, lead_now, is_lock, q=qmap[k], n_active=None if is_lock else 0)
         return locked
 
     def push(self, frame, src=None):

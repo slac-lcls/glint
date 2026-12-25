@@ -207,25 +207,36 @@ def standardize_axes(M, laue=None, rtol=AXIS_EQUAL_RTOL, centering=None):
 
 # Monoclinic classes -> the column their 2-fold (unique) axis belongs in; "2/m" means unique axis b.
 MONO_UNIQUE_SLOT = {"2/m": 1, "2/m_uaa": 0, "2/m_uab": 1, "2/m_uac": 2}
-# |cos| at or below which two axes count as perpendicular when locating that axis: about 2 degrees,
-# well outside a consensus cell's angular scatter and well inside any real monoclinic beta.
+# Locating the 2-fold: each axis's worst |cos| to the other two. The 2-fold is perpendicular to both
+# (worst |cos| ~ 0); the other two meet at beta, so theirs is |cos beta|. The 2-fold must be within
+# MONO_PERP_COS of perpendicular (~2 degrees: a triclinic cell has no such axis) AND beat the runner-up
+# by MONO_PERP_MARGIN (~0.3 degrees, above a consensus cell's angular scatter). An absolute threshold
+# alone is not enough: a pseudo-orthorhombic crystal with beta 90.5-92 degrees has ALL three axes
+# within 2 degrees of perpendicular, and refusing it left the 2-fold in the wrong column -- the very
+# defect this exists to fix (Copilot review of glint#301).
 MONO_PERP_COS = 0.035
+MONO_PERP_MARGIN = 0.005
 
 
-def monoclinic_unique_axis(M, tol=MONO_PERP_COS):
-    """Index of the one column of ``M`` perpendicular (|cos| <= tol) to both others, or None.
+def monoclinic_unique_axis(M, tol=MONO_PERP_COS, margin=MONO_PERP_MARGIN):
+    """Index of the column of ``M`` that is the clear 2-fold candidate, or None.
 
-    That axis is the 2-fold of a primitive monoclinic cell. None when no axis qualifies (a centred
-    monoclinic lattice's reduced cell need not have the 2-fold as an axis, and no permutation fixes
-    that) or when more than one does (an orthogonal metric gives nothing to choose by)."""
+    The column whose worst |cos| to the other two is smallest, provided it is at most ``tol`` and at
+    least ``margin`` below the next column's. None when no axis is near-perpendicular to both others
+    (triclinic metric; or a centred monoclinic lattice whose reduced cell lacks the 2-fold as an axis,
+    which no permutation fixes), or when the best two are tied within ``margin`` (an orthogonal, or
+    beta within ~0.3 degrees of 90, metric gives nothing to choose by)."""
     M = np.asarray(M, float)
     U = M / np.linalg.norm(M, axis=0)
     C = np.abs(U.T @ U)
-    hits = [i for i in range(3) if max(C[i, (i + 1) % 3], C[i, (i + 2) % 3]) <= tol]
-    return hits[0] if len(hits) == 1 else None
+    worst = np.array([max(C[i, (i + 1) % 3], C[i, (i + 2) % 3]) for i in range(3)])
+    o = np.argsort(worst, kind="stable")
+    if worst[o[0]] > tol or worst[o[1]] - worst[o[0]] < margin:
+        return None
+    return int(o[0])
 
 
-def place_monoclinic_unique_axis(M, laue, tol=MONO_PERP_COS):
+def place_monoclinic_unique_axis(M, laue, tol=MONO_PERP_COS, margin=MONO_PERP_MARGIN):
     """Put a monoclinic cell's 2-fold axis in the column ``laue`` names (b for 2/m and 2/m_uab).
 
     For a CONSENSUS cell only. A blind lock hands over a Buerger-reduced cell whose columns are in
@@ -238,7 +249,7 @@ def place_monoclinic_unique_axis(M, laue, tol=MONO_PERP_COS):
     other class, and for a cell with no single perpendicular axis."""
     M = np.asarray(M, float)
     t = MONO_UNIQUE_SLOT.get(laue)
-    u = monoclinic_unique_axis(M, tol) if t is not None else None
+    u = monoclinic_unique_axis(M, tol, margin) if t is not None else None
     if u is None or u == t:
         return M.copy()
     return M[:, [(u - t + i) % 3 for i in range(3)]].copy()

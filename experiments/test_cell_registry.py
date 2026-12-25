@@ -297,17 +297,32 @@ def test_warmup_batch_q_one_terminal_event_per_arrival():
     drv, oracle = _driver(None, events=True, B=8, warm_topk=3, warm_floor=0,
                           lock_support=2, lock_gap=1, warmup_nbest=1)
     stack = [oracle.add(frame_on(A, rng), A) for _ in range(5)]
-    stack.insert(2, np.zeros((2, 3)))                        # a frame with too few rows: never usable
+    stack.insert(2, frame_on(A, rng, n=3))                   # 3 real rows, under min_peaks: never usable
     assert drv.warmup_batch_q(stack) is True, drv.stats()
     term = _terminal(drv.events)
     assert sorted(term) == list(range(len(stack))), sorted(term)
     votes = [k for k, e in term.items() if e["outcome"] in ("warmup_vote", "warmup_lock")]
     assert len(votes) == 3 and 2 not in votes, term
     assert term[2]["outcome"] == "blank" and term[2]["cell"] is None, term[2]
+    assert term[2]["n_peaks"] == 3, term[2]                  # its real count, as push_q reports it, not 0
+    # every record but the lock was decided before the lock: no cell active then
+    assert all(e["n_active"] == 0 for k, e in term.items() if e["outcome"] != "warmup_lock"), term
     locks = [k for k, e in term.items() if e["outcome"] == "warmup_lock"]
-    assert len(locks) == 1 and term[locks[0]]["cell"] == 0, locks
+    assert len(locks) == 1 and term[locks[0]]["cell"] == 0 and term[locks[0]]["n_active"] == 1, locks
     assert all(term[k]["cell"] is None for k in votes if k != locks[0]), [term[k] for k in votes]
     assert [e["ev"] for e in drv.events if e["outcome"] in TERMINAL] == list(range(len(stack)))
+
+
+def test_relock_ev_is_the_batch_latest_arrival_not_a_trailing_blank():
+    """Under hits_only a blank advances n_pushed without taking a ring slot, so n_pushed - 1 can be a
+    blank pushed after the batch's last hit. The relock record names the latest RESIDENT frame."""
+    drv, _ = _driver(adaptive_relock=True, events=True, roster=ROSTER, B=8)
+    drv._n = 3; drv._idx[:3] = [10, 11, 12]; drv.n_pushed = 15          # 13, 14 were hits_only blanks
+    drv._emit_relock(1, "relock", None)
+    assert drv.events[-1]["ev"] == 12, drv.events[-1]
+    drv._n = 0; drv.n_pushed = 15                                     # empty ring: the last arrival
+    drv._emit_relock(1, "relock", None)
+    assert drv.events[-1]["ev"] == 14, drv.events[-1]
 
 
 def test_push_q_blind_lock_then_index_only_with_zero_reflection_chunks():
@@ -618,6 +633,7 @@ TESTS = [test_roster_names_primary_relock_and_fallback,
          test_event_sequence_two_cells_relock_and_rescued_relock,
          test_gate_rejected_and_blank_in_single_cell_mode,
          test_warmup_batch_q_one_terminal_event_per_arrival,
+         test_relock_ev_is_the_batch_latest_arrival_not_a_trailing_blank,
          test_push_q_blind_lock_then_index_only_with_zero_reflection_chunks,
          test_default_config_stats_key_set_unchanged,
          test_new_constructor_options_are_appended,

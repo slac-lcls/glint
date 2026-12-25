@@ -700,6 +700,23 @@ def test_consensus_cell_gets_the_monoclinic_2fold_in_the_class_column():
             assert np.sign(np.linalg.det(out)) == np.sign(np.linalg.det(Mp)), (laue, perm)
             assert _same_M(d._standardize_consensus(out), out), (laue, perm)       # idempotent
         assert _same_M(d._standardize(length_ordered), length_ordered)            # frames: unchanged
+    # pseudo-orthorhombic beta (Copilot review of glint#301): every axis is within 2 degrees of
+    # perpendicular, but the 2-fold is still the clearly best one and must be placed
+    d = _driver(ref, laue="2/m_uab")
+    for beta in (90.5, 91.0, 92.0):
+        Mb = cell_to_Ar(50.0, 30.0, 32.0, 90, beta, 90)
+        Mb = Mb[:, np.argsort(np.linalg.norm(Mb, axis=0), kind="stable")]
+        assert monoclinic_unique_axis(Mb) == 0, beta
+        assert monoclinic_unique_axis(d._standardize_consensus(Mb)) == 1, beta
+    # beta within the margin of 90: no choice to make -> refused, with a warning, left as handed in
+    Mt = cell_to_Ar(50.0, 30.0, 32.0, 90, 90.2, 90)
+    Mt = Mt[:, np.argsort(np.linalg.norm(Mt, axis=0), kind="stable")]
+    assert monoclinic_unique_axis(Mt) is None
+    import warnings as _w
+    with _w.catch_warnings(record=True) as caught:
+        _w.simplefilter("always")
+        assert _same_M(d._standardize_consensus(Mt), Mt)
+    assert any("2-fold cannot be located" in str(c.message) for c in caught), [str(c.message) for c in caught]
     # no single perpendicular axis -> nothing to place
     tri = cell_to_Ar(50.0, 30.0, 32.0, 95, 100, 105)
     assert monoclinic_unique_axis(tri) is None and _same_M(place_monoclinic_unique_axis(tri, "2/m_uab"), tri)

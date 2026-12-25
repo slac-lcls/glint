@@ -144,7 +144,10 @@ def task(arm, size, rep, ids, arm_files, header, spans, a):
                                 stderr=subprocess.STDOUT).returncode
         os.remove(st)
         if rc:
-            return tag, f"partialator rc {rc}"
+            for p in os.listdir(od):                  # so a rerun merges again instead of reading half a merge
+                if p.startswith("merged.hkl"):
+                    os.remove(f"{od}/{p}")
+            raise RuntimeError(f"{tag}: partialator rc {rc}, see {od}/partialator.log")
     s = stats(od, a.cell, a.dmin, a.nshell, a.outer, a.cut)
     s.update({"arm": arm, "size": size, "rep": rep, "seconds": round(time.time() - t0, 1)})
     json.dump(s, open(res, "w"))
@@ -205,9 +208,17 @@ def main():
                 s = stats(f"{a.work}/partialator/merge/{arm}", a.cell, a.dmin, a.nshell, a.outer, a.cut)
                 s.update({"arm": arm, "size": N, "rep": 0, "seconds": 0})
                 json.dump(s, open(res, "w"))
+        failed = []
         for f in cf.as_completed(fut):
-            tag, msg = f.result()
+            try:
+                tag, msg = f.result()
+            except Exception as e:                # every draw must merge, or the averages are not over REPS
+                failed.append(fut[f])
+                tag, msg = "_".join(map(str, fut[f])), f"FAILED: {e}"
             print(f"{time.strftime('%H:%M:%S')} {tag}: {msg}", flush=True)
+    if failed:
+        sys.exit(f"{len(failed)} of {len(fut)} merges failed, e.g. {failed[0]}; all.json not written "
+                 "(rerun to retry them, finished draws are cached)")
 
     rows = [json.load(open(f"{a.out}/results/{p}")) for p in sorted(os.listdir(f"{a.out}/results"))]
     json.dump({"n_lattices": N, "cut": a.cut, "outer": a.outer, "rows": rows}, open(f"{a.out}/all.json", "w"))

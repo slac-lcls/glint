@@ -212,6 +212,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_clen_resolution.py
 
+      # GeomRefiner's forgetting update (b -= N d, legacy_update keeps the old one) and its lab-frame
+      # beam shift on rotated panels. NumPy only.
+      - name: experiments/test_geom_refine_review.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_geom_refine_review.py
+
       # A GLOBAL .geom coffset is applied once on the --images route: z = clen + coffset, as CrystFEL
       # and the --peaks route have it. frames_from_cxi and integrate_cxi added it to clen AND let every
       # panel inherit it, so q, the ring_focus mask and predicted (fs, ss) belonged to a detector at

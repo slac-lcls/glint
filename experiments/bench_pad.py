@@ -97,6 +97,9 @@ def main():
         "two 1-D (3,) frames": [rng.normal(size=3), rng.normal(size=3)],
         "one 1-D (3,) frame": [rng.normal(size=3)],
         "a (k, 1) column": [rng.normal(size=(4, 3)), rng.normal(size=(5, 1))],
+        # main's scatter also accepted this, as it did one 1-D frame: a concatenate-based staging would pass the
+        # mixed case above and still let this one through
+        "a lone (k, 1) column": [rng.normal(size=(5, 1))],
     }
     for lab, fr in bad.items():
         try:

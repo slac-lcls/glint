@@ -6,9 +6,10 @@ _SOLVE_FP. This script measures the relative error of that solve on synthetic 12
 q component is shrunk by `flat` (smaller flat = more nearly coplanar = larger cond(A)).
 
 The reference is the engine's own system solved exactly: A = q^T q + 1e-9 I (anneal_b adds that ridge,
-`eyes`), rhs = q^T h, in fp64 from the same fp32-rounded q ("formation+solve"), or from the unrounded q
-("+ input rounding", which no solve precision recovers; KC_FP=64 keeps q in fp64). A third line, "ridge
-bias", is the ridged exact solve against the unridged one: it is the same under every setting.
+`eyes`), rhs = q^T h, in fp64. "formation+solve" builds it from the q each setting actually holds (fp32-rounded
+under KC_FP=32, unrounded under KC_FP=64), so it is the error the formation and the solve add. "+ input
+rounding" builds it from the unrounded q for every setting, adding the rounding of q to fp32, which no solve
+precision recovers. "ridge bias" is the ridged exact solve against the unridged one: the same in every setting.
 
 Each setting runs in its own interpreter because replica_gpu_batch reads KC_FP / KC_SOLVE_FP at import.
 CPU, torch only. Usage: python experiments/kc_solve_fp_measure.py [n_frames_per_row]
@@ -42,7 +43,8 @@ for flat in json.loads(sys.argv[3]):
         Q = torch.tensor(q, dtype=rgb.FP); H = torch.tensor(h, dtype=rgb.FP)
         A = (Q.T @ Q)[None] + 1e-9 * torch.eye(3, dtype=rgb.FP); r = (Q.T @ H)[None]
         X = rgb.solve3x3(A, r)[0].double().numpy()
-        e_in.append(np.abs(X - ref_in).max() / np.abs(ref_in).max())
+        own = ref_in if rgb.FP == torch.float32 else ref_ex     # the system this setting actually formed
+        e_in.append(np.abs(X - own).max() / np.abs(own).max())
         e_ex.append(np.abs(X - ref_ex).max() / np.abs(ref_ex).max())
     out.append(dict(flat=flat, cond=float(np.median(conds)),
                     vs_fp32_inputs=[float(np.median(e_in)), float(np.percentile(e_in, 90))],
@@ -67,7 +69,7 @@ def main():
             ("KC_FP=64", {"KC_FP": "64"})]
     res = {name: run(env, n) for name, env in arms}
     print(f"{n} frames per row, 12 peaks; median / 90th percentile relative error of the solve")
-    labels = {"vs_fp32_inputs": "formation+solve (vs the exact ridged solve of the same fp32 q)",
+    labels = {"vs_fp32_inputs": "formation+solve (vs the exact ridged solve of the q this setting holds)",
               "vs_exact_inputs": "+ input rounding (vs the exact ridged solve of the unrounded q)",
               "ridge_bias": "ridge bias (exact ridged vs exact unridged; independent of precision)"}
     for ref in labels:
@@ -83,7 +85,7 @@ def main():
     f = res[arms[2][0]]
     print("\nformation+solve, median: SOLVE=32 / SOLVE=64 and SOLVE=64 / KC_FP=64: "
           + ", ".join(f"cond {a['cond']:.1e}: {b['vs_fp32_inputs'][0] / a['vs_fp32_inputs'][0]:.2f}x, "
-                      f"{a['vs_fp32_inputs'][0] / c['vs_fp32_inputs'][0]:.0f}x" for a, b, c in zip(d, s, f)))
+                      f"{a['vs_fp32_inputs'][0] / c['vs_fp32_inputs'][0]:.1e}x" for a, b, c in zip(d, s, f)))
 
 
 if __name__ == "__main__":

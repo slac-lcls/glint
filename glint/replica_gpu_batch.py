@@ -38,10 +38,10 @@ ANCHOR_POOL = 120
 # index_all_graph, the CPU and no-cupy fallbacks). Under KC_FP=32 it gives a small gain: anneal_b forms A = sum qq^T
 # and rhs at the working precision, so the fp64 solve cannot recover what the formation rounded away; KC_FP=64 keeps
 # that. On near-coplanar 12-peak frames (cond(A) 1.7e3-1.7e7; experiments/kc_solve_fp_measure.py, 300 frames a row)
-# the solve's median relative error against the exact solve of the engine's own ridged system is ~1e-7 under the
-# default, 1.2-1.3x higher with KC_SOLVE_FP=32 and ~4x lower with KC_FP=64, at every cond. All three are far below
-# the bias of the 1e-9 ridge anneal_b adds (`eyes`), 1e-6 to 1e-2 over the same range and the same in every setting:
-# on such frames the ridge, not the precision, sets the error.
+# the solve's median relative error against the exact solve of the system each setting formed (the engine's own,
+# ridged) is ~1e-7 under the default and 1.2-1.3x higher with KC_SOLVE_FP=32, at every cond; KC_FP=64 is at fp64
+# rounding, ~2e-16. All are far below the bias of the 1e-9 ridge anneal_b adds (`eyes`), 1e-6 to 1e-2 over the same
+# range and the same in every setting: on such frames the ridge, not the precision, sets the error.
 # The fused kernels (index_fused) solve inside their anneal kernel at the working precision: KC_FP=64 is theirs.
 _W = os.environ.get("KC_FP", "32"); _S = os.environ.get("KC_SOLVE_FP", "64")
 FP = torch.float32 if _W == "32" else torch.float64
@@ -60,7 +60,7 @@ def solve3x3(A, rhs):
     linear algebra runs at _SOLVE_FP (default fp64); result cast back to A's dtype.
     The fp64 solve cannot recover precision lost when A and rhs were formed: anneal_b forms them at the
     working precision, so under KC_FP=32 the cast gives a small gain (1.2-1.3x lower error than an fp32
-    solve; see the KC_SOLVE_FP note above), and KC_FP=64 a larger one."""
+    solve; see the KC_SOLVE_FP note above), and KC_FP=64 removes it."""
     wdt = A.dtype
     if wdt != _SOLVE_FP:
         A = A.to(_SOLVE_FP); rhs = rhs.to(_SOLVE_FP)

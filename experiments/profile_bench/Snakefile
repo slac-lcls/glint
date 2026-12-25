@@ -7,7 +7,9 @@
 #
 # Re-running is incremental: start it while the 243 GB download is still landing and it processes
 # the runs already on disk; run it again later and only the new runs, and everything downstream of
-# them, are redone. `--config runs=[run179641,run179651]` pins the run list.
+# them, are redone. `--config runs=[run179641,run179651]` pins the run list. Nothing depends on the
+# `fetch` rule: on an empty raw directory run the `fetch` target first (README), else the merge and
+# report rules stop with "no runs to process".
 import glob
 import os
 import re
@@ -38,6 +40,18 @@ def _runs():
 
 
 RUNS = _runs()
+
+
+def _runs_or_fail():
+    """RUNS, or a clear error for the rules that merge and report over them. Only those rules call
+    it (from input functions), so `snakemake ... fetch` still runs on an empty raw directory."""
+    if not RUNS:
+        raise ValueError(
+            f"no runs to process: none of the run files is in {RAW}. Fetch first "
+            "(snakemake -s Snakefile --configfile CONFIG fetch), or pin them with --config runs=[...]")
+    return RUNS
+
+
 localrules: all, fetch, geom, rfree
 WAVELENGTH = config["wavelength"]
 
@@ -166,7 +180,7 @@ rule merge:
     arm. Unity model: GLINT's streams carry a placeholder profile radius, bandwidth and divergence, so
     xsphere's partialities would be meaningless. Writes half-datasets (.hkl1, .hkl2) as well."""
     input:
-        lambda w: expand(f"{W}/streams/{w.integ}/{{run}}.stream", run=RUNS),
+        lambda w: expand(f"{W}/streams/{w.integ}/{{run}}.stream", run=_runs_or_fail()),
     output:
         hkl=f"{PM}/merge/{{integ}}/merged.hkl",
         hkl1=f"{PM}/merge/{{integ}}/merged.hkl1",
@@ -259,10 +273,10 @@ rule anom_peaks:
 
 rule report:
     input:
-        runs=expand(f"{W}/streams/{{run}}.json", run=RUNS),
+        runs=lambda w: expand(f"{W}/streams/{{run}}.json", run=_runs_or_fail()),
         refine=expand(f"{PM}/refine/{{integ}}/stats.json", integ=INTEG),
         anom=expand(f"{PM}/refine/{{integ}}/anom_peaks.json", integ=INTEG),
-        streams=expand(f"{W}/streams/{{integ}}/{{run}}.stream", integ=INTEG, run=RUNS),
+        streams=lambda w: expand(f"{W}/streams/{{integ}}/{{run}}.stream", integ=INTEG, run=_runs_or_fail()),
     output:
         f"{PM}/report/summary.json",
     params:

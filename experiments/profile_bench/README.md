@@ -26,6 +26,15 @@ snakemake -s Snakefile --configfile config.yaml -j 10 --resources gpu=2      # o
 snakemake -s Snakefile --configfile config.yaml --workflow-profile perlmutter  # one slurm job per step
 ```
 
+The run list is the run files already in the raw directory, read when the workflow starts, and no
+step depends on `fetch` (a rule when the config gives a `url`). So on a fresh deposit fetch first, as its own target, then run the rest
+(an empty run list stops the merge and report steps with "no runs to process"):
+
+```bash
+snakemake -s Snakefile --configfile config.yaml -j 1 fetch     # or let it land partly and start the rest
+snakemake -s Snakefile --configfile config.yaml -j 10 --resources gpu=2
+```
+
 Edit `data` and the tool paths in `config.yaml` first. The workflow needs one Python env (torch):
 
 * `pip install -e . torchref reciprocalspaceship gemmi snakemake snakemake-executor-plugin-slurm`

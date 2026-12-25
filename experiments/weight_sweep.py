@@ -83,15 +83,18 @@ if len(sys.argv) > 4:
     keep = set(sys.argv[4].split(","))
     ARMS = [a for a in ARMS if a[0] in keep]
 
-_BASE_INVQ = gf.invq_weight
+_BASE_QPOW = gf.qpow_weight
 _IW = {"v": None}
 
 
-def _patched_invq(Q):
-    """invq_weight is IMPORTED into glint_fast's namespace (line 16), so rebinding gf.invq_weight
-    is what lines 175/417 actually look up. Q there is the full frame in input order, straight from
-    the caller's q, so a per-peak vector aligned to q aligns to w."""
-    w = _BASE_INVQ(Q)
+def _patched_qpow(Q, qpow=1.0):
+    """glint_fast computes the M2/M3 peak weight as qpow_weight(Q, QPOW) (index_blind_fast and
+    index_blind_nbest), a name it imported into its own namespace, so rebinding gf.qpow_weight is
+    what those calls look up. Patching gf.invq_weight, as this harness did before, stopped having
+    any effect when glint_fast moved to qpow_weight (#226): every intensity arm then ran as binary.
+    Q there is the frame after clean_q, in input order, so a per-peak vector aligned to q aligns
+    to w; the length check catches a frame that clean_q shortened."""
+    w = _BASE_QPOW(Q, qpow)
     v = _IW["v"]
     if v is None:
         return w
@@ -100,7 +103,7 @@ def _patched_invq(Q):
     return w * torch.as_tensor(v, dtype=w.dtype, device=w.device)
 
 
-gf.invq_weight = _patched_invq
+gf.qpow_weight = _patched_qpow
 _BLIND_FAST, _BLIND_NBEST = gf.index_blind_fast, gf.index_blind_nbest
 
 
@@ -204,8 +207,12 @@ if "binary" in dict((r[0], r) for r in rows):
     for name, _ in ARMS:
         d = int(gates[f"blind_{name}"].sum()) - int(gates["blind_binary"].sum())
         print(f"  {name:8s} n_eff/N {neff[name]:.3f}   blind {d:+5d}")
-    xs = np.array([neff[nm] for nm, _ in ARMS]); ys = np.array(
-        [int(gates[f"blind_{nm}"].sum()) - int(gates["blind_binary"].sum()) for nm, _ in ARMS])
+    # The recorded r (check_numbers FACTS pw_r_neff_upweighting = 0.997) is over the up-weighting
+    # arms only: `inverse` is the falsifier the correlation is tested AGAINST, so it is left out.
+    up = [nm for nm, _ in ARMS if nm != "inverse"]
+    xs = np.array([neff[nm] for nm in up]); ys = np.array(
+        [int(gates[f"blind_{nm}"].sum()) - int(gates["blind_binary"].sum()) for nm in up])
     if len(xs) > 2:
-        print(f"  Pearson r(n_eff, blind delta) = {np.corrcoef(xs, ys)[0,1]:+.3f}")
+        print(f"  Pearson r(n_eff, blind delta), up-weighting arms (falsifier excluded) = "
+              f"{np.corrcoef(xs, ys)[0,1]:+.3f}")
 

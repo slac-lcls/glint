@@ -52,7 +52,8 @@ except Exception:                                            # pragma: no cover 
     _HAVE_CP = False
 
 from glint.merge_scale import MERGE_MIN_FRAME_SNR, MERGE_SNR_BINS, frame_scale  # noqa: F401  (re-exported)
-from glint.lattice import LENGTH_ORDER_LAUE, LOW_LAUE, UNIQUE_C_LAUE, cell_to_Ar, standardize_axes
+from glint.lattice import (LENGTH_ORDER_LAUE, LOW_LAUE, UNIQUE_C_LAUE, cell_to_Ar, place_monoclinic_unique_axis,
+                           standardize_axes)
 from glint.lute_bridge import peaks_to_q, slab_rects
 from glint.geom import q_rows_ok      # drops NaN/inf (off-panel) and |q| ~ 0 (beam-centre) rows at every front door
 from glint.predict import (predict_spots, integrate_spots, recip_from_M, _canonical_axes,
@@ -1075,9 +1076,10 @@ class StreamDriver:
     as "2/m_uac" / "-31m" (see laue_ops) -- or `ops` supplies the operator list outright. Left unset
     it follows `stream_symmetry`'s lattice (the holohedry of its lattice_type and centering;
     laue_from_symmetry), and without that it is "4/mmm", the historical default. Blind locks are
-    put in the tetragonal conventional setting (4-fold axis in c) only for the tetragonal classes;
-    other classes are merged in the setting the cell arrives in, so a known cell must be given in
-    the setting its class assumes.
+    put in the conventional setting of their class: the unique axis in c for the tetragonal,
+    trigonal and hexagonal classes, a <= b <= c for mmm, and for the monoclinic classes the axis
+    perpendicular to the other two in the slot the class names (b for 2/m). Other classes are merged
+    in the setting the cell arrives in, so a known cell must be given in the setting its class assumes.
 
     Ring dtype: `dtype` (uint16 by default, for raw ADU) must hold the pushed frames losslessly; use
     dtype=np.float32 for calibrated frames (det.calib). push() raises TypeError on a frame the ring
@@ -1758,6 +1760,20 @@ class StreamDriver:
             out = _relabel_like(out, ref)
         return out
 
+    def _standardize_consensus(self, M):
+        """_standardize for a cell the stream VOTED (blind lock, relock), not one a user supplied.
+
+        On top of _standardize, a monoclinic consensus cell gets its 2-fold axis moved to the column
+        the class names (lattice.place_monoclinic_unique_axis): a voted cell is Buerger-reduced and
+        length-ordered, so without this a 2/m_uab merge could fold about an axis that is not the
+        crystal's 2-fold (Copilot review of glint#186). Explicit ops and base-centred cells are left
+        alone, as _standardize leaves them."""
+        M = self._standardize(M)
+        base_centered = str(self.stream_symmetry.get("centering", "")).upper() in ("A", "B", "C")
+        if self._ops_explicit or base_centered:
+            return M
+        return place_monoclinic_unique_axis(M, self.laue)
+
     def _setting_imposed(self):
         """True when _standardize imposes a canonical setting by class (unique-c and length-ordered
         classes, no explicit ops, not base-centered); False when the reference supplies the setting."""
@@ -1774,7 +1790,7 @@ class StreamDriver:
         known cells so the grid, prediction and merge share one setting."""
         Mc = np.asarray(Mc, float)
         if standardize:
-            Mc = self._standardize(Mc)
+            Mc = self._standardize_consensus(Mc) if self._blind else self._standardize(Mc)
         source = "warmup" if self._blind else "given"
         if self._blind:
             self.locked_after = self.n_pushed; self.consensus_support = support
@@ -1966,7 +1982,10 @@ class StreamDriver:
         self._emit(rec)
 
     def _emit_relock(self, k, source, lock_z):
-        rec = self._event_base(self.n_pushed, "relock", k)
+        # A relock fires inside a flush, after the frame that triggered it was counted: credit it to
+        # that frame (the last arrival, n_pushed - 1), not to the next arrival index n_pushed, which
+        # belongs to the first frame of the NEXT batch (Copilot review of glint#199).
+        rec = self._event_base(max(self.n_pushed - 1, 0), "relock", k)
         rec.update(source=source, lock_z=lock_z)
         self._emit(rec)
 
@@ -2058,8 +2077,9 @@ class StreamDriver:
         stack, rank events by Bragg-peak count, blind-index only the top `warm_topk` -- fanned across
         workers via `fanout` (callable(list_q, nbest) -> list of N-best lists; default = serial
         single-GPU loop) -- and pool their N-best into ONE consensus round. Locks the cell (fast
-        known-cell path) when consensus fires; returns True. Frames not picked are not consumed here;
-        push() them afterwards to integrate.
+        known-cell path) when consensus fires; returns True. Every frame of the stack takes an arrival
+        index; frames not picked are not indexed here (with events on, each gets a `blank` record).
+        push() them afterwards to integrate; they then arrive again under new indices.
 
         Triage is by the peak-finder's peak COUNT (spatial-background ring finder), not a temporal
         MAD z-count: on a liquid jet the MAD score is dominated by shot-varying water/jet scatter
@@ -2153,13 +2173,23 @@ class StreamDriver:
             self.consensus_members = self._rc.leader_counts()[1]   # folded >= sup (glint#182)
             self._lock(Mc, sup, standardize=True)
             locked = True
-        if self._events_on:                                      # events for the triaged picks only:
-            _, sup_now, lead_now = self._rc.verdict()            # unpicked frames get theirs when pushed later
+        if self._events_on:
+            # One terminal record per arrival index, in arrival order: every frame of the stack took
+            # an index above (n_pushed += len(qmap)), so every one gets its record here. The triaged
+            # picks voted; a frame that was not picked -- no usable peaks, or below the triage cut --
+            # was never blind-indexed, which is what `blank` means on the per-frame path too (a
+            # frame that casts no vote). Only the last pick carries the lock and the locked cell;
+            # the earlier picks voted while no cell was locked, as they would have one at a time.
+            _, sup_now, lead_now = self._rc.verdict()
+            picked = set(sel)
             last = max(sel) if sel else None
-            for k in sel:
-                outcome = "warmup_lock" if (locked and k == last) else "warmup_vote"
-                self._emit_blind(ev0 + k, counts[k], outcome, sup_now, lead_now, locked,
-                                 q=qmap[k] if k < len(qmap) else None)
+            for k in range(len(qmap)):
+                if k not in picked:
+                    self._emit_blank(ev0 + k, counts[k])
+                    continue
+                is_lock = locked and k == last
+                self._emit_blind(ev0 + k, counts[k], "warmup_lock" if is_lock else "warmup_vote",
+                                 sup_now, lead_now, is_lock, q=qmap[k])
         return locked
 
     def push(self, frame, src=None):
@@ -3157,7 +3187,7 @@ class StreamDriver:
         Mn = self._watch.verdict()[0]
         if Mn is None:
             return
-        Mn = self._standardize(Mn)
+        Mn = self._standardize_consensus(Mn)
         if self._alias_gate is not None:
             # Deterministic relock confirmation, scored PER FRAME and voted -- the missed frames are at
             # different orientations, and coverage/occupancy are only meaningful within one orientation.
@@ -3186,7 +3216,7 @@ class StreamDriver:
             if Mg is None:
                 self.n_gate_refused += 1
                 return
-            Mn = self._standardize(Mg)
+            Mn = self._standardize_consensus(Mg)
         if any(same_lattice(Mn, Mc) for Mc in self._all_cells()):
             return
         lock_z = None

@@ -579,6 +579,10 @@ jobs:
       - name: experiments/test_axis_standardizer.py
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_axis_standardizer.py
+      # weight_sweep.py must patch a weight function glint_fast's blind indexers actually call (#126 review).
+      - name: experiments/test_weight_sweep_patch.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_weight_sweep_patch.py
 
       # refine_sym.refine_bravais (integrate_cxi's sym_refine) from a start that is NOT the conventional
       # cell -- the Buerger-reduced primitive cells the blind indexer emits, hexagonal gamma 60, mixed

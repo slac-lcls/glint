@@ -206,8 +206,11 @@ def test_relock_rescue_integrates_the_kept_frames():
     assert "n_rescued_integrated" not in without.stats()
     # each rescued frame: terminal `miss`, then `rescued_relock`, then its `integrated` marker, in that order
     ev = with_px.events
+    # the relock marker belongs to the frame whose flush fired it, the last arrival (glint#199 review)
+    assert [e["ev"] for e in ev if e["outcome"] == "relock"] == [with_px.n_pushed - 1], ev
     for k in range(4, 8):
-        rows = [(j, e["outcome"], e["cell"], e.get("slot", "-")) for j, e in enumerate(ev) if e["ev"] == k]
+        rows = [(j, e["outcome"], e["cell"], e.get("slot", "-")) for j, e in enumerate(ev)
+                if e["ev"] == k and e["outcome"] != "relock"]
         outs = [r[1] for r in rows]
         assert outs == ["miss", "rescued_relock", "integrated"], rows
         assert rows[2][2] == 1 and rows[2][3] is None, rows            # into cell 1, from no ring slot

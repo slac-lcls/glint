@@ -205,6 +205,45 @@ def standardize_axes(M, laue=None, rtol=AXIS_EQUAL_RTOL, centering=None):
     return P
 
 
+# Monoclinic classes -> the column their 2-fold (unique) axis belongs in; "2/m" means unique axis b.
+MONO_UNIQUE_SLOT = {"2/m": 1, "2/m_uaa": 0, "2/m_uab": 1, "2/m_uac": 2}
+# |cos| at or below which two axes count as perpendicular when locating that axis: about 2 degrees,
+# well outside a consensus cell's angular scatter and well inside any real monoclinic beta.
+MONO_PERP_COS = 0.035
+
+
+def monoclinic_unique_axis(M, tol=MONO_PERP_COS):
+    """Index of the one column of ``M`` perpendicular (|cos| <= tol) to both others, or None.
+
+    That axis is the 2-fold of a primitive monoclinic cell. None when no axis qualifies (a centred
+    monoclinic lattice's reduced cell need not have the 2-fold as an axis, and no permutation fixes
+    that) or when more than one does (an orthogonal metric gives nothing to choose by)."""
+    M = np.asarray(M, float)
+    U = M / np.linalg.norm(M, axis=0)
+    C = np.abs(U.T @ U)
+    hits = [i for i in range(3) if max(C[i, (i + 1) % 3], C[i, (i + 2) % 3]) <= tol]
+    return hits[0] if len(hits) == 1 else None
+
+
+def place_monoclinic_unique_axis(M, laue, tol=MONO_PERP_COS):
+    """Put a monoclinic cell's 2-fold axis in the column ``laue`` names (b for 2/m and 2/m_uab).
+
+    For a CONSENSUS cell only. A blind lock hands over a Buerger-reduced cell whose columns are in
+    length order, so the 2-fold sits wherever its length puts it, while the 2/m_ua* operators fold
+    about a fixed column: a b-unique crystal whose b is not the middle length was merged about the
+    wrong axis (Copilot review of glint#186). Frames are not passed through here; the known-cell path
+    relabels them into this reference's column order (stream_driver._relabel_like).
+
+    A cyclic shift moves the axis, so handedness is kept and no column is negated. Identity for any
+    other class, and for a cell with no single perpendicular axis."""
+    M = np.asarray(M, float)
+    t = MONO_UNIQUE_SLOT.get(laue)
+    u = monoclinic_unique_axis(M, tol) if t is not None else None
+    if u is None or u == t:
+        return M.copy()
+    return M[:, [(u - t + i) % 3 for i in range(3)]].copy()
+
+
 _BR = np.arange(-3, 4)
 _BN = np.array(np.meshgrid(_BR, _BR, _BR, indexing="ij")).reshape(3, -1).T
 _BN = _BN[np.any(_BN != 0, axis=1)]

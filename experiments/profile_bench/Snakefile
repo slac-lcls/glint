@@ -81,9 +81,11 @@ rule geom:
 
 
 rule stack:
-    """(event, ss, fs) int16 lzf copy of a Cheetah per-tag run file, one chunk per event."""
+    """(event, ss, fs) int16 lzf copy of a Cheetah per-tag run file, one chunk per event, with the
+    geometry's bad-pixel mask (peak finding reads the mask from the stack, not from mask_file)."""
     input:
         raw=f"{RAW}/{{run}}.h5",
+        geom=f"{DATA}/{config['geom']}",     # its bad-pixel mask, if it names one, goes into the stack
         ok=[f"{W}/md5/{{run}}.ok"] if "md5" in config else [],
     output:
         f"{W}/stacked/{{run}}.h5",
@@ -91,7 +93,7 @@ rule stack:
         runtime=30,
         mem_mb=1900,        # Perlmutter's shared QOS gives 1905 MB a core; more bills extra cores
     shell:
-        "{config[python]} -I {HERE}/stack_sacla.py {input.raw} {output}"
+        "{config[python]} -I {HERE}/stack_sacla.py {input.raw} {output} --geom {input.geom}"
 
 
 rule peaks:

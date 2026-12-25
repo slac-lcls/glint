@@ -50,7 +50,7 @@ everything with `PYTHONNOUSERSITE=1`.
 |---|---|
 | `fetch` | stream-extract the 243 GB tar over HTTP, resumable, no second copy on disk (`fetch_tar.py`) |
 | `md5` | check each run file against the deposit's md5 list |
-| `stack` | int16 lzf `(event, ss, fs)` copy of each Cheetah per-tag file, one chunk per event (`stack_sacla.py`) |
+| `stack` | int16 lzf `(event, ss, fs)` copy of each Cheetah per-tag file, one chunk per event, plus the geometry's bad-pixel mask, which peak finding reads from the stack (`stack_sacla.py`) |
 | `peaks` | GLINT v4 peak finding, host CPU, one job per run (`find_peaks.py`) |
 | `index_integrate` | GLINT known-cell indexing + strict gate on the GPU, then **the same orientations** integrated by each integrator (`index_integrate.py`) |
 | `crystfel_integrate` | `indexamajig --indexing=file` on GLINT's orientations, at the same excitation-error gate, from the raw files |

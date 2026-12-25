@@ -8,6 +8,9 @@ the host and keep the GPU steps (index_integrate.py) to a few at a time.
 ``sig_floor`` and ``abs_thr`` are in detector units. CXIDB 33 is 10 ADU per photon and clipped at
 zero, so without a floor the local sigma of an empty patch is 0, every lit pixel is a high-SNR
 "peak", and the finder returns 500-3000 per frame where ~30-300 are real.
+
+The bad-pixel mask is read from the image file at the geometry's ``mask`` path, never from its
+``mask_file``: stack_sacla.py --geom copies the geometry's mask into the stack for this.
 """
 import argparse
 import json

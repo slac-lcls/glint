@@ -3,10 +3,11 @@
 For each arm, every observation of a unique reflection (Bijvoet mates kept apart) with at least
 ``--min-mult`` observations gets the normalised deviation
 
-    delta_i = (I_i - <I>_h) / sigma_i * sqrt(n_h / (n_h - 1))
+    delta_i = (I_i - <I>_h) / sqrt(v_i),   v_i = (1 - 2/n_h) sigma_i^2 + sum_j sigma_j^2 / n_h^2
 
-where <I>_h is the unweighted mean of the n_h observations. If sigma_i is the true standard error of
-I_i, var(delta) = 1. In still-shot data the observations of one reflection also differ by
+where <I>_h is the unweighted mean of the n_h observations and v_i is the variance of I_i - <I>_h
+when the sigma_j are the true standard errors. Then var(delta) = 1 also when the sigmas of one
+reflection differ (with equal sigmas v_i reduces to sigma^2 (n_h - 1) / n_h). In still-shot data the observations of one reflection also differ by
 partiality and per-frame scale, a spread proportional to <I>, so rms(delta) rises above 1 with
 intensity whatever the integrator does. The weak end is where counting noise dominates and the
 sigma's scale can be read off. The table bins by <I>_h / median(sigma_h), and the fit is the usual
@@ -73,7 +74,10 @@ def analyse(x, sg, cell, dmin, min_mult, nbin):
     m = n[inv] >= min_mult
     corr = np.sqrt(n[inv] / (n[inv] - 1.0))
     dev = (I - mean[inv]) * corr
-    delta = dev / s
+    # var(I_i - <I>_h) for independent errors sigma_j: normalise each residual by its own variance
+    v = (1 - 2.0 / n[inv]) * s ** 2 + (np.bincount(inv, s ** 2) / n ** 2)[inv]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        delta = (I - mean[inv]) / np.sqrt(v)
     snr = (mean / msig)[inv]
     m &= np.isfinite(delta)
     dev, delta, snr, s, mI = dev[m], delta[m], snr[m], s[m], mean[inv][m]

@@ -5,7 +5,7 @@ WHY THIS EXISTS. replica_gpu_batch reads KC_FP / KC_SOLVE_FP at import. The defa
 exclusive A100s, and the published streaming replay decision-identical, 26 Sep) and is 12-19 % faster at B=120 on a
 warm A100 and far faster on fp32-strong GPUs. This pins what the
 defaults ARE, that KC_FP=64 still gives the fp64 path the published timings were measured on, that the torch
-path's solve runs in fp64 under the fp32 default (the hedge) and returns the working dtype, and -- on real frames
+path's solve runs in fp64 under the fp32 default and returns the working dtype, and -- on real frames
 -- that the two precisions make the same strict decisions.
 
 WHAT IT CHECKS (each configuration in a fresh interpreter, since the module reads the environment at import):
@@ -14,7 +14,9 @@ WHAT IT CHECKS (each configuration in a fresh interpreter, since the module read
     entries are EXACT in float32 (so both paths see the same numbers; cond ~1.3e4 and ~2.6e4): the default's
     result is within 1e-6 (relative) of a float64 reference, while a KC_SOLVE_FP=32 probe is off by more than 1e-3
     (measured: ~1e-8 against ~6e-2). The second half is what shows the first can fail: remove the fp64 cast and the
-    default becomes the fp32 probe. (A matrix with entries like 1.0000001 does not work -- float32 rounds them to
+    default becomes the fp32 probe. SCOPE: this checks solve3x3 alone. The engine (anneal_b) forms A and rhs in the
+    working precision before solving, so on real fp32 frames this cast does not reduce the error; it is not
+    evidence that KC_SOLVE_FP=64 protects ill-conditioned frames (it does not -- see replica_gpu_batch.py). (A matrix with entries like 1.0000001 does not work -- float32 rounds them to
     1.0, the system becomes singular in both paths and the comparison is NaN.)
   * index_known_gpu_cell_batch (the torch path; CPU here) on the first 30 cxidb-17 benchmark frames with the textbook
     cell: the same strict pass/fail per frame under the default and under KC_FP=64.
@@ -96,14 +98,14 @@ def check(name, cond, msg=""):
 def main():
     d = probe({}, frames=True)
     check("default: working precision float32", d["fp"] == "torch.float32", d["fp"])
-    check("default: torch-path 3x3 solve float64 (the hedge)", d["solve"] == "torch.float64", d["solve"])
+    check("default: torch-path 3x3 solve float64", d["solve"] == "torch.float64", d["solve"])
     check("default: solve3x3 returns the working dtype", d["solve_dtype"] == "torch.float32", d["solve_dtype"])
     e = probe({"KC_FP": "64"}, frames=True)
     check("KC_FP=64: working precision float64", e["fp"] == "torch.float64", e["fp"])
     check("KC_FP=64: solve float64", e["solve"] == "torch.float64", e["solve"])
     f = probe({"KC_FP": "32", "KC_SOLVE_FP": "32"})
     check("KC_FP=32 KC_SOLVE_FP=32: both float32", f["fp"] == f["solve"] == "torch.float32", (f["fp"], f["solve"]))
-    check("default: the fp64 hedge solves ill-conditioned fp32-exact systems to <= 1e-6",
+    check("default: the fp64 solve handles ill-conditioned fp32-exact systems to <= 1e-6",
           max(d["solve_rel_err"]) <= 1e-6, [f"{x:.1e}" for x in d["solve_rel_err"]])
     check("KC_SOLVE_FP=32: the same systems are off by > 1e-3 (so the check above can fail)",
           min(f["solve_rel_err"]) > 1e-3, [f"{x:.1e}" for x in f["solve_rel_err"]])

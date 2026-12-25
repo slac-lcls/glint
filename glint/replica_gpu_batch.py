@@ -34,8 +34,12 @@ ANCHOR_POOL = 120
 # published streaming replay, 333/480 with 10 watchdog rescues and 1 relock, is decision-identical in both, job
 # 39218734), at 12-19 % less time at B=120 on a warm A100 (3-10 % at B=32-64) and far less on fp32-strong GPUs (RTX Blackwell, L40S: fp64 at 1/32-1/64 of the fp32 rate). The default is fp32 since
 # 26 Sep 2026; KC_FP=64 restores the fp64 path the published timings (0.17 ms/frame at B=120) were measured on.
-# KC_SOLVE_FP=64 keeps the tiny 3x3 normal-equation solve in fp64 as a hedge for ill-conditioned (near-coplanar,
-# sparse) frames on the TORCH path (index_known_gpu_cell_batch, index_all_graph, the CPU and no-cupy fallbacks).
+# KC_SOLVE_FP=64 runs the tiny 3x3 normal-equation solve in fp64 on the TORCH path (index_known_gpu_cell_batch,
+# index_all_graph, the CPU and no-cupy fallbacks). It is NOT a hedge for ill-conditioned (near-coplanar, sparse)
+# frames under KC_FP=32: anneal_b forms A = sum qq^T and rhs at the working precision, so the rounding that matters
+# has already happened when solve3x3 casts them up. Measured on near-coplanar 12-peak frames (cond(A) 1.7e3-1.7e7):
+# the error against an fp64-formed solve is the same under KC_SOLVE_FP=64 and =32 (median 1.26e-4, 90th pct 2.59e-4).
+# Only KC_FP=64 protects such frames. The knob is kept because changing the default would move fp32-path numerics.
 # The fused kernels (index_fused) solve inside their anneal kernel at the working precision: KC_FP=64 is theirs.
 _W = os.environ.get("KC_FP", "32"); _S = os.environ.get("KC_SOLVE_FP", "64")
 FP = torch.float32 if _W == "32" else torch.float64
@@ -52,8 +56,9 @@ _ANALYTIC = os.environ.get("KC_ANALYTIC", "1") != "0"
 def solve3x3(A, rhs):
     """Solve A X = rhs for A:(...,3,3), rhs:(...,3,k) via closed-form inverse (adjugate/det). The
     linear algebra runs at _SOLVE_FP (default fp64); result cast back to A's dtype.
-    A fp64 solve under fp32 working precision (KC_SOLVE_FP=64) is the 'mixed' hedge for ill-conditioned
-    (near-coplanar / sparse) frames."""
+    The fp64 solve only helps a system whose entries are exact at the working precision. The engine's
+    anneal_b forms A and rhs in that precision, so under KC_FP=32 it does not protect ill-conditioned
+    frames (see the KC_SOLVE_FP note above); KC_FP=64 does."""
     wdt = A.dtype
     if wdt != _SOLVE_FP:
         A = A.to(_SOLVE_FP); rhs = rhs.to(_SOLVE_FP)

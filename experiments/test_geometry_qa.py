@@ -10,15 +10,22 @@ and swallowed the resulting exception -- so it reported nothing and passed every
 Hence the assertions below: the check must FIRE (produce a correlation), must DROP on a
 shifted geometry, and a check that errors must NOT read as healthy.
 
-CPU-only (numpy + the drp-benchmarks RadialIntegrator); no GPU or torch required.
+CPU-only (numpy + the drp-benchmarks RadialIntegrator); no GPU or torch required. Without the
+integrator only the tests that need none run (the missing-integrator ones); the rest SKIP.
+
+It imports glint from the checkout it lives in (it used to put ~/git/glint-claude first on
+sys.path, so on a host with that directory it tested another tree).
 """
 import os
 import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.expanduser('~/git/glint-claude'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+import warnings  # noqa: E402
+import glint.gpu_pool as gp  # noqa: E402
 from glint.gpu_pool import GPUPool, _profile_corr  # noqa: E402
+
 
 H = W = 96
 NBIN = 100
@@ -47,6 +54,37 @@ def _pool(cx=W / 2, cy=H / 2):
                    reference_cell=np.eye(3), detector_geometry=_qmap(cx, cy))
     assert pool._integrator is not None, "RadialIntegrator unavailable -- is drp-benchmarks present?"
     return pool
+
+
+def test_imports_this_checkout():
+    """The module under test is the one in this repo, not a sibling tree on sys.path."""
+    here = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'glint'))
+    got = os.path.realpath(os.path.dirname(gp.__file__))
+    assert got == here, f"testing {got}, not {here}"
+
+
+def test_search_paths_are_paths():
+    """Every search entry must support .exists(); a bare str raised and aborted the search."""
+    assert gp._drp_search_paths, "no search paths"
+    assert all(hasattr(p, 'exists') for p in gp._drp_search_paths), gp._drp_search_paths
+
+
+def test_missing_integrator_is_reported():
+    """detector_geometry given but no RadialIntegrator: an 'error' with a warning, never geometry {}."""
+    saved = gp._drp_radial
+    gp._drp_radial = None
+    try:
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter('always')
+            pool = GPUPool(n_gpus=1, use_threading=False,
+                           reference_cell=np.eye(3), detector_geometry=_qmap(W / 2, H / 2))
+        assert any('geometry QA disabled' in str(x.message) for x in w), [str(x.message) for x in w]
+        res = pool.validate_reference(np.zeros((0, 3)), image=_rings(W / 2, H / 2))
+        assert res['geometry'].get('stability') == 'error', res['geometry']
+        assert res['validation']['all_agree'] is False, res['validation']
+        assert pool.reference_stats().get('geometry_error_count') == 1, pool.reference_stats()
+    finally:
+        gp._drp_radial = saved
 
 
 def _validate(pool, image):
@@ -132,10 +170,17 @@ def test_profile_corr_handles_empty_bins():
     assert _profile_corr(np.full(5, np.nan), a) == 0.0
 
 
+INTEGRATOR_FREE = {"test_imports_this_checkout", "test_search_paths_are_paths",
+                   "test_missing_integrator_is_reported", "test_profile_corr_handles_empty_bins"}
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):
         if not name.startswith("test_") or not callable(fn):
+            continue
+        if gp._drp_radial is None and name not in INTEGRATOR_FREE:
+            print(f"SKIP  {name} (no drp-benchmarks RadialIntegrator)")
             continue
         try:
             fn()

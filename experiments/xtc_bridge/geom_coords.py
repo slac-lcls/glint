@@ -37,11 +37,17 @@ orientation-only stream is still written in the pass-1 frame, so do NOT feed its
 """
 from __future__ import annotations
 
-import re
 
 import numpy as np
 
-_VEC = re.compile(r"([+-]?[\d.eE+-]+)\s*([xyz])")
+import sys
+from pathlib import Path
+
+try:                                                    # glint_xtc puts the repo root on sys.path; a bare import may not
+    from glint.geom import _check_basis, _vec as _glint_vec
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from glint.geom import _check_basis, _vec as _glint_vec
 
 # Sign of the detector Z that coords_from_geom returns: psana's (detector at NEGATIVE z), so that
 # xtc_core.prep_geometry derives kin = [0, 0, sign(Z)] = -z from it. CrystFEL puts the detector at
@@ -51,14 +57,13 @@ Z_SIGN = -1.0
 
 
 def _vec(s):
-    """'-0.999882x -0.000169y -0.015358z' -> (x, y, z); missing components are 0."""
-    out = {"x": 0.0, "y": 0.0, "z": 0.0}
-    for val, ax in _VEC.findall(s):
-        try:
-            out[ax] = float(val)
-        except ValueError:
-            pass
-    return out["x"], out["y"], out["z"]
+    """'-0.999882x -0.000169y -0.015358z' -> (x, y, z); missing components are 0.
+
+    glint.geom._vec, the parser pass 2 (lute_bridge) and the --peaks route use. This module had its own
+    regex, which needed a coefficient: bare 'x' (the form GLINT's own stream header writes, `fs = x`)
+    did not match and '-x' captured '-', so both came back as (0, 0, 0) and every pixel of the panel
+    sat on its corner, with no error. An unreadable direction now raises a ValueError naming it."""
+    return tuple(float(c) for c in _glint_vec(s))
 
 
 def parse_geom(path):
@@ -88,7 +93,11 @@ def parse_geom(path):
                     p[k] = float(v)
                 except ValueError:
                     pass
-    return {k: v for k, v in panels.items() if "min_fs" in v and "corner_x" in v}
+    out = {k: v for k, v in panels.items() if "min_fs" in v and "corner_x" in v}
+    for name, p in out.items():                          # a zero or parallel fs/ss basis has no pixels to place
+        fsv, ssv = p.get("fs", (1.0, 0.0, 0.0)), p.get("ss", (0.0, 1.0, 0.0))
+        _check_basis(name, fsv[0], fsv[1], ssv[0], ssv[1])
+    return out
 
 
 def coords_from_geom(path, shape, zdist):

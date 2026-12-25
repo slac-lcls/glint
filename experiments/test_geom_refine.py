@@ -60,7 +60,12 @@ def test_drift_tracking():
     panels, clen, lam = _synth()
     drift = lambda f: (clen * (1 + 8e-5 * f), 4.0 * np.sin(2 * np.pi * f / 80.0), 0.0)
     frames, truth = _frames(panels, lam, drift, nfr=150)
-    gr = GeomRefiner(panels, clen, lam, gamma=0.8, update_every=1, min_frames=3, gate=30.0)
+    # gamma 0.5: a window of ~2 frames. This test used gamma 0.8 and passed only because GeomRefiner applied
+    # each step again on the next solve (the right-hand side was never moved to the new estimate), which acts
+    # as extra gain: it tracked this sinusoid to 0.07 px but overshot a static offset by ~30% at the default
+    # update_every. The exact exponentially weighted fit lags by gamma/(1-gamma) frames: 0.71 px mean here at
+    # 0.8, 0.19 px at 0.5 (test_geometry_distance_review checks the static case).
+    gr = GeomRefiner(panels, clen, lam, gamma=0.5, update_every=1, min_frames=3, gate=30.0)
     e_fs, e_cl = [], []
     for i, (R, obs) in enumerate(frames):
         gr.add_frame(R, obs)

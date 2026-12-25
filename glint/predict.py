@@ -814,15 +814,21 @@ def _common_clen_m(panels, glob):
     geom.peaks_to_q indexes each panel at its own clen + coffset, with clen 0 when there is none. Prediction
     has to use the same z, so a .geom without a global clen must not fall back to a number of its own: it
     fell back to 0.1 m here, and frames indexed at 0.25 m were integrated at 0.1 m (glint review r3 C-03)."""
+    from glint.geom import clen_literal_m
     given = glob.get("clen")
     own = [p.get("clen", 0.0 if given is None else given) for p in panels.values()]
-    text = next((c for c in own or [given] if isinstance(c, str)), None)
-    if text is not None:
-        raise ValueError(f"`clen = {text}` is not a plain number of metres, and the --peaks route has no data file "
-                         f"to read it from. Write the distance in the .geom, e.g. `clen = 0.12`.")
+    metres = {}
+    for c in own or [given]:
+        if c is None:
+            continue
+        m = clen_literal_m(c)                            # CrystFEL's reading: units, bare = metres (glint.geom)
+        if m is None:
+            raise ValueError(f"`clen = {c}` is an HDF5 path, and the --peaks route has no data file to read it "
+                             f"from. Write the distance in the .geom, e.g. `clen = 0.12 m`.")
+        metres[str(c)] = m
     if given is not None and (given in own or not own):
-        return float(given)
-    return float(next((p["clen"] for p in panels.values() if "clen" in p), 0.0))
+        return clen_literal_m(given)
+    return next((metres[str(p["clen"])] for p in panels.values() if "clen" in p), 0.0)
 
 
 def panels_from_geom(geom):
@@ -837,14 +843,14 @@ def panels_from_geom(geom):
     un-assembled panel stack slab-locally instead of refusing it (glint#148)."""
     g = geom.get("global", {})
     clen = _common_clen_m(geom["panels"], g); coff = float(g.get("coffset", 0.0)); res_g = float(g.get("res", 1.0))
-    from glint.geom import check_panel_z, panel_corner
+    from glint.geom import check_panel_z, clen_literal_m, panel_corner
     unset = g.get("clen", 0.0)                          # what a panel without its own clen is indexed at
     panels = []
     for nm, p in geom["panels"].items():
         cx, cy = panel_corner(nm, p)                    # names the block instead of KeyError 'corner_x'
         panels.append(dict(name=nm, fs=np.array([p["fsx"], p["fsy"]]), ss=np.array([p["ssx"], p["ssy"]]),
                            res=float(p.get("res", res_g)), cx=float(cx), cy=float(cy),
-                           coffset=float(p.get("coffset", coff)) + (float(p.get("clen", unset)) - clen),
+                           coffset=float(p.get("coffset", coff)) + (clen_literal_m(p.get("clen", unset)) - clen),
                            min_fs=int(p["min_fs"]), max_fs=int(p["max_fs"]),
                            min_ss=int(p["min_ss"]), max_ss=int(p["max_ss"]),
                            slab=_panel_slab(p)))

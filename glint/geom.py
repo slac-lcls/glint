@@ -339,22 +339,90 @@ def check_panel_z(name, z):
     return z
 
 
+# ---- clen, read as CrystFEL reads it ---------------------------------------------------------------
+# libcrystfel datatemplate.c, im_get_length() and create_detgeom(): a number with no unit is METRES;
+# an HDF5 path with no unit is read from the file and taken as MILLIMETRES (default_scale 1e-3); a
+# unit of `m` or `mm` after either is honoured; any other unit is an error. This is the ONE reader:
+# glint.lute_bridge (--images) and the --peaks route both call it, so they cannot read one .geom at
+# two distances (adversarial review of #291: --images read a bare number above 10 as mm and a bare
+# HDF5 value of 10 or less as metres, per event, while --peaks read every bare number as metres).
+CLEN_UNIT_M = {"m": 1.0, "mm": 1e-3}
+CLEN_PATH_DEFAULT_M = 1e-3            # metres per unit of an HDF5 clen value written without a unit
+# A bare number is metres in CrystFEL, so `clen = 120` is a detector 120 m away. No serial
+# crystallography detector is, and GLINT used to read that line as 120 mm on --images. Rather than
+# pick one of the two readings without a message, such a clen is refused and the message says how to
+# write it. A value with a unit is taken as written.
+BARE_CLEN_MAX_M = 10.0
+
+
+def split_clen(spec):
+    """A .geom clen -> (number or HDF5 path as text, metres per unit or None when no unit is written).
+
+    CrystFEL separates the unit at the first space (separate_value_and_units), so `0.12 m`, `120 mm`
+    and `/LCLS/enc mm` have one; a unit other than m or mm is a ValueError, as in CrystFEL."""
+    text = str(spec).strip()
+    if " " not in text:
+        return text, None
+    value, unit = text.split(None, 1)
+    unit = unit.strip()
+    if unit not in CLEN_UNIT_M:
+        raise ValueError(f"`clen = {text}`: invalid length unit {unit!r} (CrystFEL accepts m or mm)")
+    return value, CLEN_UNIT_M[unit]
+
+
+def clen_literal_m(spec, clen_scale=None):
+    """The distance [m] a .geom clen states as a number, or None when it is an HDF5 path or absent.
+
+    `clen_scale` (metres per unit) is the caller's explicit override and wins over the .geom. A bare
+    number above BARE_CLEN_MAX_M is refused (see there). Non-finite values are returned as they are;
+    check_panel_z refuses them where a distance is used."""
+    if spec is None:
+        return None
+    if isinstance(spec, (int, float, np.floating)):
+        text, unit = f"{float(spec):g}", None
+    else:
+        text, unit = split_clen(spec)
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    if clen_scale is not None:
+        return value * clen_scale
+    if unit is None and np.isfinite(value) and abs(value) > BARE_CLEN_MAX_M:
+        raise ValueError(
+            f"`clen = {text}` has no unit, and CrystFEL reads a number without a unit as metres, so "
+            f"this is a detector {value:g} m away. Write the unit: `clen = {text} mm` or "
+            f"`clen = {value * 1e-3:g} m`.")
+    return value * (1.0 if unit is None else unit)
+
+
+def clen_path_scale(unit, clen_scale=None):
+    """Metres per unit of a clen read from an HDF5 path: the override, else the stated unit, else mm."""
+    if clen_scale is not None:
+        return clen_scale
+    return CLEN_PATH_DEFAULT_M if unit is None else unit
+
+
 def _panel_z(name, p):
     """clen + coffset [m], insisting BOTH are literals.
 
     `clen` is frequently an HDF5 path in an LCLS .geom (`clen = /LCLS/detector_1/EncoderValue`)
     because the distance is per-run. This route has no file to resolve it against, and adding a str
-    to a float raises `can only concatenate str` -- which names the language, not the geometry."""
-    out = 0.0
-    for k in ("clen", "coffset"):
-        v = p.get(k, 0.0)
-        if isinstance(v, str):
-            raise ValueError(
-                f"panel {name}: '{k} = {v}' is an HDF5 path, not a distance. The --peaks route has "
-                f"no file to read it from -- edit the .geom to a literal, or use a route that "
-                f"supplies the distance per event.")
-        out += float(v)
-    return check_panel_z(name, out)
+    to a float raises `can only concatenate str` -- which names the language, not the geometry.
+    A clen with a unit (`0.12 m`, `120 mm`) is a literal and is read here as CrystFEL reads it."""
+    try:
+        clen = clen_literal_m(p.get("clen", 0.0))
+    except ValueError as e:
+        raise ValueError(f"panel {name}: {e}") from None
+    if clen is None:
+        raise ValueError(
+            f"panel {name}: 'clen = {p.get('clen')}' is an HDF5 path, not a distance. The --peaks route "
+            f"has no file to read it from -- edit the .geom to a literal (e.g. `clen = 0.12 m`), or "
+            f"use a route that supplies the distance per event.")
+    v = p.get("coffset", 0.0)
+    if isinstance(v, str):
+        raise ValueError(f"panel {name}: 'coffset = {v}' is not a number of metres.")
+    return check_panel_z(name, clen + float(v))
 
 
 def panel_corner(name, p):

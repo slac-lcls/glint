@@ -477,6 +477,39 @@ def case_nonzero_coffset(tmp):
     check(code == 0, f"glint_xtc.main exits 0 (got {code})")
     check(sorted(chunks) == want, f"one integrated chunk per indexed event (events {sorted(chunks)}, want {want})")
     frame_checks(chunks, want)
+    # The header must describe the plane the rows were predicted on (clen = --zdist, coffset 0), as the
+    # orientation-only route's stream_geometry() does. It was the raw .geom, so a CrystFEL reader put the
+    # detector at clen + coffset from the source file (adversarial review of #88 / #233).
+    geo = geom_block(os.path.join(tmp, "coffset.stream"))
+    clens = [float(v) for k, v in geo if k.rsplit("/", 1)[-1] == "clen"]
+    coffs = [float(v) for k, v in geo if k.rsplit("/", 1)[-1] == "coffset"]
+    check(clens and all(abs(c - ZDIST) < 1e-12 for c in clens) and all(c == 0.0 for c in coffs),
+          f"--integrate header geometry: clen {clens} (want {ZDIST}), coffset {coffs} (want 0)")
+    # the same for a run in which nothing indexes: the header-only stream
+    empty = os.path.join(tmp, "coffset_empty.stream")
+    args = glint_xtc.build_parser().parse_args(
+        ["--exp", "synthx", "--run", "1", "--zdist", str(ZDIST), "--geom", os.path.join(tmp, "quad_coff.geom"),
+         "--integrate", "-o", empty])
+    with contextlib.redirect_stdout(io.StringIO()):
+        glint_xtc.integrate_and_write([], args, empty, report=False)
+    geo = geom_block(empty)
+    check([float(v) for k, v in geo if k == "clen"] == [ZDIST] and
+          all(float(v) == 0.0 for k, v in geo if k.rsplit("/", 1)[-1] == "coffset"),
+          f"--integrate header with no indexed frame: {[(k, v) for k, v in geo if 'clen' in k or 'coffset' in k]}")
+
+
+def geom_block(path):
+    """(key, value) pairs of a stream's geometry block."""
+    out, inside = [], False
+    for line in open(path):
+        if line.startswith("----- Begin geometry file"):
+            inside = True
+        elif line.startswith("----- End geometry file"):
+            break
+        elif inside and "=" in line.split(";")[0]:
+            k, v = line.split(";")[0].split("=", 1)
+            out.append((k.strip(), v.strip()))
+    return out
 
 
 def case_refusals(tmp):

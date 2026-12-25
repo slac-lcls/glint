@@ -212,6 +212,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_clen_resolution.py
 
+      # One clen reader for --peaks and --images (CrystFEL's rule), bare-axis fs/ss in geom_coords,
+      # GeomRefiner's forgetting update and lab-frame beam shift. NumPy and h5py only.
+      - name: experiments/test_geometry_distance_review.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_geometry_distance_review.py
+
       # A GLOBAL .geom coffset is applied once on the --images route: z = clen + coffset, as CrystFEL
       # and the --peaks route have it. frames_from_cxi and integrate_cxi added it to clen AND let every
       # panel inherit it, so q, the ring_focus mask and predicted (fs, ss) belonged to a detector at

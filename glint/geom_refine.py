@@ -9,14 +9,27 @@ a small correction. The Jacobian w.r.t. ``clen`` is taken NUMERICALLY through
 derivatives; the beam-center columns are analytic (a global shift of the predicted pattern).
 
 Two signatures make the three parameters identifiable and separable:
-  * a beam-center error shifts every peak UNIFORMLY   (dU/d(dfs) = 1) ;
+  * a beam-center error shifts every peak UNIFORMLY IN THE LAB FRAME. Each panel sees that shift in its
+    own data-array fs/ss, through its own basis: on quadrants rotated 0/90/180/270 degrees the same
+    lab shift is +fs on one panel and -fs on the opposite one. It used to be one shift in data-array
+    fs/ss for all panels, so on such a detector the panels cancelled and a 6 px error was reported as
+    0.2 px (adversarial review of #55) ;
   * a distance error BREATHES them radially           (dU/d(clen) via project_q).
 They separate as soon as peaks span a range of radii -- i.e. given orientation diversity, which
 serial data supplies for free.
 
 ``gamma`` < 1 turns on EXPONENTIAL FORGETTING so the estimate TRACKS a slowly drifting detector
 (thermal creep) instead of averaging it away; ``gamma`` = 1 is a static calibration (the normal
-equations reset after each solve, an ICP-style outer loop).
+equations reset after each solve, an ICP-style outer loop). With forgetting the information N is kept
+across a solve, and the right-hand side is moved to the new estimate (b -= N d, the residuals' first-order
+change under the step). It used to keep b as it was, so the next solve applied most of the last step
+again: a static 5 px offset read 6.5 px and rang for ~300 frames at gamma 0.99. The estimate is now the
+exact exponentially weighted fit, with a window of ~1/(1-gamma) frames and a lag of ~gamma/(1-gamma) frames
+behind a drifting detector: choose gamma for the drift rate (0.5 follows a +-4 px, 80-frame wander to
+0.2 px). The old update tracked such a wander faster because the re-applied step acted as extra gain.
+
+``dfs``/``dss`` in correction() are the lab-frame shift expressed in PANEL 0's data-array pixels (what
+StreamDriver turns into det_shift with panel 0's basis); ``dx_mm``/``dy_mm`` are the same shift in lab mm.
 
 This PR is DIAGNOSTIC-ONLY: ``correction()`` reports the running (clen, dfs, dss). Feeding the
 correction back into indexing/prediction (closing the live-recalibration loop) is the flagged
@@ -47,8 +60,11 @@ class GeomRefiner:
         self.min_frames = int(min_frames)
         self.dmin, self.tol = float(dmin), float(tol)
         self.dclen = 0.0                              # correction to clen0 (m)
-        self.dfs = 0.0                                # beam-center shift, fast axis (px)
-        self.dss = 0.0                                # beam-center shift, slow axis (px)
+        self.dxy = np.zeros(2)                        # beam-center shift in LAB x/y (m)
+        # lab metres -> each panel's local (fs, ss) pixels: res * inv([fs_xy ss_xy]) (predict.project_q
+        # solves res*X_xy - corner = [fs_xy ss_xy] @ [lf, ls]).
+        self._lab_to_px = np.stack([float(p["res"]) * np.linalg.inv(
+            np.array([[p["fs"][0], p["ss"][0]], [p["fs"][1], p["ss"][1]]], float)) for p in panels])
         self.N = np.zeros((3, 3))
         self.b = np.zeros(3)
         self.n_frames = 0
@@ -59,8 +75,18 @@ class GeomRefiner:
     def clen_m(self):
         return self.clen0 + self.dclen
 
+    @property
+    def dfs(self):
+        """The lab shift in panel 0's fast-axis pixels (identity panel: lab x in pixels)."""
+        return float((self._lab_to_px[0] @ self.dxy)[0])
+
+    @property
+    def dss(self):
+        return float((self._lab_to_px[0] @ self.dxy)[1])
+
     def correction(self):
         return dict(clen_m=self.clen_m, dclen_m=self.dclen, dfs=self.dfs, dss=self.dss,
+                    dx_mm=float(self.dxy[0] * 1e3), dy_mm=float(self.dxy[1] * 1e3),
                     n_frames=self.n_frames, n_resid=self.n_resid, n_solves=self.n_solves)
 
     def _project(self, q, clen):
@@ -79,26 +105,26 @@ class GeomRefiner:
             return np.zeros((3, 3)), np.zeros(3), 0
         q = hkl @ R
         m0, pan = self._project(q, self.clen_m)
-        m = m0 + np.array([self.dfs, self.dss])
-        ok = (pan >= 0) & np.isfinite(m).all(1)
-        q, m = q[ok], m[ok]
+        ok = (pan >= 0) & np.isfinite(m0).all(1)
+        q, m0, pan = q[ok], m0[ok], pan[ok]
+        L = self._lab_to_px[pan]                                 # (k, 2, 2): lab m -> this panel's (fs, ss) px
+        m = m0 + L @ self.dxy
         if len(m) == 0:
             return np.zeros((3, 3)), np.zeros(3), 0
         d2 = ((m[:, None, :] - obs[None, :, :]) ** 2).sum(2)     # nearest observed peak per prediction
         j = d2.argmin(1)
         sel = d2[np.arange(len(m)), j] < self.gate * self.gate
-        q, m, om = q[sel], m[sel], obs[j[sel]]
+        q, m, om, L, m0, pan = q[sel], m[sel], obs[j[sel]], L[sel], m0[sel], pan[sel]
         k = len(m)
         if k == 0:
             return np.zeros((3, 3)), np.zeros(3), 0
-        m1, _ = self._project(q, self.clen_m + self.fd_clen)
-        dclen_col = (m1 + np.array([self.dfs, self.dss]) - m) / self.fd_clen   # d(fs,ss)/d(clen)
+        m1, pan1 = self._project(q, self.clen_m + self.fd_clen)
+        dclen_col = (m1 - m0) / self.fd_clen                     # d(fs,ss)/d(clen); the lab shift does not depend on clen
+        dclen_col[pan1 != pan] = np.nan                          # stepped onto another panel: no derivative
         N, b = np.zeros((3, 3)), np.zeros(3)
         for ax in (0, 1):                                        # fs row, then ss row
             r = om[:, ax] - m[:, ax]
-            J = np.column_stack([dclen_col[:, ax],
-                                 np.full(k, 1.0 if ax == 0 else 0.0),
-                                 np.full(k, 0.0 if ax == 0 else 1.0)])
+            J = np.column_stack([dclen_col[:, ax], L[:, ax, 0], L[:, ax, 1]])
             good = np.isfinite(J).all(1) & np.isfinite(r)
             J, r = J[good], r[good]
             w = np.where(np.abs(r) <= self.huber, 1.0, self.huber / np.maximum(np.abs(r), 1e-9))
@@ -130,12 +156,13 @@ class GeomRefiner:
         except np.linalg.LinAlgError:
             return None
         self.dclen += float(d[0])
-        self.dfs += float(d[1])
-        self.dss += float(d[2])
+        self.dxy += d[1:]
         self.n_solves += 1
         if self.gamma >= 1.0:                # static calibration: re-linearise at the new estimate
             self.N[:] = 0.0
             self.b[:] = 0.0
+        else:                                # forgetting: keep N, move b to the new estimate (r -> r - J d)
+            self.b -= self.N @ d
         return d
 
 

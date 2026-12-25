@@ -22,7 +22,8 @@ import numpy as np
 
 from glint.geom import Q_FLOOR, _q_from_panels, clean_q   # one geometry core, two panel schemas -- see geom.py
 from glint.geom import _vec             # ...and one fs/ss direction parser, so the routes agree
-from glint.geom import _check_basis, check_panel_z, is_bad_region, warn_bad_regions
+from glint.geom import (CLEN_UNIT_M, _check_basis, check_panel_z, clen_literal_m, clen_path_scale, is_bad_region,
+                        split_clen, warn_bad_regions)
 
 HC_EV_A = 12398.419843320026     # h*c in eV*Angstrom -> lambda[A] = HC/E[eV]
 
@@ -167,41 +168,23 @@ def _meta(spec, h5, i, default):
     return default
 
 
-_CLEN_UNIT_M = {"m": 1.0, "mm": 1e-3}
+_CLEN_UNIT_M = CLEN_UNIT_M
 # Relative change of the panel distance before --ring-focus builds a new mask. |q| moves by at most this
 # fraction, so by 3e-4 1/A at ring_qmask's qmax = 0.6: a tenth of its annulus half-width.
 RING_CLEN_TOL = 5e-4
 
 
 def _split_clen(spec):
-    """A .geom clen -> (number or HDF5 path as text, metres per unit or None when no unit is written).
-
-    CrystFEL allows `clen = 0.12`, `clen = 120 mm`, `clen = 0.12 m`, and the same units after an HDF5 path."""
-    parts = str(spec).split()
-    if len(parts) == 2 and parts[1] in _CLEN_UNIT_M:
-        return parts[0], _CLEN_UNIT_M[parts[1]]
-    return str(spec).strip(), None
-
-
-def _clen_scale(value, unit, clen_scale):
-    """Metres per unit of `value`: the caller's clen_scale, else the .geom's unit, else metres, or mm above 10."""
-    if clen_scale is not None:
-        return clen_scale
-    if unit is not None:
-        return unit
-    return 0.001 if abs(value) > 10 else 1.0
+    """A .geom clen -> (number or HDF5 path as text, metres per unit or None). See glint.geom.split_clen."""
+    return split_clen(spec)
 
 
 def literal_clen_m(spec, clen_scale=None):
-    """The distance [m] a .geom clen states as a number, or None for an HDF5 path, an unreadable value or no clen."""
-    if spec is None:
-        return None
-    text, unit = _split_clen(spec)
-    try:
-        value = float(text)
-    except ValueError:
-        return None
-    return value * _clen_scale(value, unit, clen_scale)
+    """The distance [m] a .geom clen states as a number, or None for an HDF5 path or no clen.
+
+    CrystFEL's reading (glint.geom.clen_literal_m): a bare number is metres, a unit is honoured, and a bare
+    number above 10 is refused. It used to be read as mm here and as metres on --peaks."""
+    return clen_literal_m(spec, clen_scale)
 
 
 def clen_spec_of(panels, glob, geom_path="", clen_scale=None):
@@ -212,7 +195,10 @@ def clen_spec_of(panels, glob, geom_path="", clen_scale=None):
     at one of the values. The values are compared under the caller's clen_scale, which overrides their units:
     0.12 m and 120 mm are one distance without it and two with it."""
     specs = {p["clen"] if "clen" in p else glob.get("clen") for p in panels} or {glob.get("clen")}
-    metres = {s: literal_clen_m(s, clen_scale) for s in specs}
+    try:
+        metres = {s: literal_clen_m(s, clen_scale) for s in specs}
+    except ValueError as e:
+        raise ValueError(f"{geom_path}: {e}") from None
 
     def key(s):                                                    # 0.12 == 120 mm; a path by its name and unit
         if metres[s] is not None:
@@ -247,12 +233,15 @@ def _read_clen_m(spec, h5, i, clen_scale, geom_path):
     fix = "Write the distance in the .geom, e.g. `clen = 0.12` (metres) or `clen = 120 mm`."
     if spec is None:
         raise ValueError(f"{geom_path}: the .geom has no clen, so the detector distance is unknown. {fix}")
-    literal = literal_clen_m(spec, clen_scale)
+    try:
+        literal = literal_clen_m(spec, clen_scale)
+        text, unit = _split_clen(spec)
+    except ValueError as e:                                        # a bare number above 10, a unit CrystFEL lacks
+        raise ValueError(f"{geom_path}: {e}") from None
     if literal is not None:
         if not np.isfinite(literal):
             raise ValueError(f"{geom_path}: `clen = {spec}` is not finite. {fix}")
         return literal
-    text, unit = _split_clen(spec)
     try:
         value = _meta(text, h5, i, None)
     except (TypeError, ValueError) as e:                           # a group, a string, an array with no entry for i
@@ -261,7 +250,7 @@ def _read_clen_m(spec, h5, i, clen_scale, geom_path):
         why = (f"is an HDF5 path that is not in {getattr(h5, 'filename', 'the data file')}"
                if text.startswith("/") else "is neither a number, with or without the unit m or mm, nor an HDF5 path")
         raise ValueError(f"{geom_path}: `clen = {spec}` {why}. {fix}")
-    resolved = value * _clen_scale(value, unit, clen_scale)
+    resolved = value * clen_path_scale(unit, clen_scale)    # CrystFEL: a bare HDF5 value is mm, every event
     if not np.isfinite(resolved):
         raise ValueError(f"{geom_path}: `clen = {spec}` is not finite for event {i}. {fix}")
     return resolved
@@ -293,7 +282,7 @@ def frames_from_cxi(cxi_path, geom_path, wavelength_A=None, n=0, min_peaks=6, da
     per_panel: on a multi-panel slab, run the finder once per panel rectangle (slab_rects), so nothing it
     computes reaches across a panel seam. Off by default: one finder per panel costs a fixed overhead per panel.
     clen/photon_energy may be per-event h5 paths. clen may carry a unit (m or mm); clen_scale overrides it, and
-    without either a value above 10 is read as mm. A clen that cannot be read raises ValueError (resolve_clen_m)
+    without either, CrystFEL's rule: a number is metres (one above 10 is refused), an HDF5 value is mm. A clen that cannot be read raises ValueError (resolve_clen_m)
     for an event with enough peaks to index, and at the end when no event has enough. One bad reading on a blank
     event does not stop a run: it is counted on stderr. (_unread: the .list recursion collects those here.)
 

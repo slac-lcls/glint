@@ -100,8 +100,10 @@ def run_stream(frames, relock):
     if relock:
         kw.update(adaptive_relock=True, min_inliers=GATE_MIN)
     recs = []
+    # q-only input (push_q) needs no device ring, so run on CPU when cupy is absent: with the
+    # default use_gpu=True the constructor raised 'cupy required' on any CPU box.
     drv = sd.StreamDriver(None, panels, 0.1, 1.0, (N_PANEL, N_PANEL), dtype=np.uint16,
-                          on_event=recs.append, **kw)
+                          on_event=recs.append, use_gpu=sd._HAVE_CP, **kw)
     warm = 0
     for qq in frames:
         warm += int(drv._blind)

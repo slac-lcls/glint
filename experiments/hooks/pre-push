@@ -49,8 +49,15 @@ pick_checker() {   # $1 = exported tree, or "" for the working tree
 
 # Strict mode blocks only on this repo's own files; the rest of the scan still prints, as a
 # warning (check_numbers.py --block-only). Warn mode never blocks, so it needs no scoping.
-SCOPE=""
-[ "$MODE" = "strict" ] && SCOPE="--block-only $REPO_ROOT"
+# REPO_ROOT is passed quoted: unquoted, a checkout path with a space split into two arguments, the
+# second became an explicit target that replaced the default list, and the run checked 0 files.
+checker() {        # $1 = checker; the scope flag only in strict mode, the root as ONE argument
+    if [ "$MODE" = "strict" ]; then
+        python3 "$1" --pdf --block-only "$REPO_ROOT"
+    else
+        python3 "$1" --pdf
+    fi
+}
 
 run_check() {      # $1 = exported tree or "", $2 = label
     CHECKER="$(pick_checker "$1")"
@@ -61,9 +68,9 @@ run_check() {      # $1 = exported tree or "", $2 = label
     # Say WHICH checker ran, and on WHAT. The original failure was silent precisely because it did not.
     echo "pre-push: checking deliverable numbers in $2 ($CHECKER) ..."
     if [ -n "$1" ]; then
-        GLINT_NUMCHECK_TREE="$REPO_ROOT=$1" python3 "$CHECKER" --pdf $SCOPE
+        GLINT_NUMCHECK_TREE="$REPO_ROOT=$1" checker "$CHECKER"
     else
-        python3 "$CHECKER" --pdf $SCOPE
+        checker "$CHECKER"
     fi
 }
 
@@ -79,11 +86,16 @@ while read -r lref lsha rref rsha; do
     case "$lsha" in *[!0]*) ;; *) continue ;; esac     # all zeros: a deletion
     t="$(mktemp -d "${TMPDIR:-/tmp}/glint-numcheck.XXXXXX")" || { status=1; continue; }
     TMPS="$TMPS $t"
-    if ! git archive "$lsha" | tar -x -C "$t"; then
-        echo "pre-push: could not export $lsha -- checking the working tree instead" >&2
-        run_check "" "the working tree" || status=1
+    # Archive to a file, then extract: in a pipe the status was tar's, and bsdtar exits 0 on empty
+    # input, so a failed archive checked an EMPTY tree. A push whose commit cannot be exported is
+    # refused; checking the working tree instead would be checking something that is not pushed.
+    if ! { git archive -o "$t.tar" "$lsha" && tar -xf "$t.tar" -C "$t"; }; then
+        echo "pre-push: could not export $lsha ($lref), so it cannot be checked -- refusing" >&2
+        rm -f "$t.tar"
+        status=1
         continue
     fi
+    rm -f "$t.tar"
     run_check "$t" "$lref @ $(git rev-parse --short "$lsha")" || status=1
 done
 if [ "$nref" -eq 0 ]; then

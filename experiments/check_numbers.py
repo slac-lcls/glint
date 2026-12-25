@@ -4069,6 +4069,18 @@ def main(argv: list[str]) -> int:
             except ValueError:
                 pass
         return p
+
+    def _home(p: Path) -> Path:
+        """Where p lives in the CHECKOUT. When the pushed commit carries this checker, the hook runs
+        the copy in the export, so REPO and every in-repo target are under tree_to; --block-only
+        names the checkout. Mapping back is what lets those files (and FACTS) block at all."""
+        p = p.resolve()
+        if tree_to is not None:
+            try:
+                return tree_from / p.relative_to(tree_to)
+            except ValueError:
+                pass
+        return p
     # A target the CALLER ASKED FOR must exist: an explicit path on the command line, or a
     # PDF_TARGETS entry once --pdf is passed. Of DEFAULT_TARGETS, the IN-REPO files must exist
     # too -- they live in this checkout, so "missing" can only mean renamed or deleted, and a
@@ -4091,16 +4103,12 @@ def main(argv: list[str]) -> int:
         print("ADVISORY (not a failure -- a framing the numbers no longer comfortably support):")
         print("\n".join(advisories) + "\n")
 
-    if block_root is not None and not REPO.resolve().is_relative_to(block_root):
+    if block_root is not None and not _home(REPO).is_relative_to(block_root):
         fails = []     # arithmetic printed above; FACTS live in the checker's repo, not the pushed one
     def _blocks(p: Path) -> bool:
         if block_root is None:
             return True
-        try:
-            p.resolve().relative_to(block_root)
-            return True
-        except ValueError:
-            return False
+        return _home(p).is_relative_to(block_root)
     warned = []
     checked = skipped = 0
     for path in paths:

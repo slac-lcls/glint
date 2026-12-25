@@ -71,9 +71,14 @@ Reference frame (every N events):
 │  └─ Profile correlation > 0.95 = stable; < 0.90 = drift signal
 │     Needs the raw frame image (`image=`) — a radial profile cannot be built
 │     from the peak list alone. Without it the check is skipped, not failed.
-│     Baseline: the first injection, unless `reference_profile=` supplies one
-│     from a trusted calibration. With the first-injection baseline the check
-│     measures CHANGE only — a geometry wrong from the start reads 'stable'.
+│     The profile is compared to the baseline in |q| (each profile carries its
+│     integrator's bin centres), so a wrong distance, which rescales the q map,
+│     moves the rings. On the test's ring frame a 10% scale error reads 'drift',
+│     5% 'monitor', and 3% or less 'stable'; sharper rings resolve less.
+│     Baseline: the first injection, unless `reference_profile=(q, I)` supplies
+│     one from a trusted calibration (a bare intensity array is refused). With
+│     the first-injection baseline the check measures CHANGE only — a geometry
+│     wrong from the start reads 'stable'.
 │     `detector_geometry=` without drp-benchmarks' RadialIntegrator → 'error'.
 │
 └─ Consensus validation: all four paths should agree
@@ -286,8 +291,10 @@ Each entry in the queue has:
     'z_median': 2.5,       # spurious-meter z-score (null_margin)
     'z_min': 0.3,
     'z_max': 5.2,
-    'wall_fraction': 0.4,  # % above spurious ceiling
-    'blank_fraction': 0.1  # % too few peaks
+    'n_scored': 40,        # frames whose blind basis is the new cell's lattice
+    'n_not_scored': 10,    # frames with no such basis (not scored)
+    'wall_fraction': 0.4,  # of the scored frames: below the spurious ceiling
+    'blank_fraction': 0.1  # of the scored frames: too few peaks
 }
 ```
 
@@ -345,8 +352,8 @@ Reference cell: (79.0, 79.0, 38.0, 90.0, 90.0, 90.0)
 - Consensus barrier (one-time): ~165 ms
 
 **Spurious meter sweep** (threaded):
-- ~10-20 ms for 50-frame buffer (depends on peak count)
-- Negligible if I/O-bound (CPUs spinning, not saturated)
+- Each buffered frame is blind-indexed for its own orientation, then scored, so the sweep costs
+  one blind index plus one null_margin per frame. Not measured.
 
 **Overhead of idle-GPU activation**:
 - Spawn: <1 ms (just thread creation)

@@ -20,6 +20,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))   # test_gpu_pool_reference's helpers
 import glint.gpu_pool as gpu_pool  # noqa: E402
 from glint.gpu_pool import GPUPool, _profile_corr  # noqa: E402
 
@@ -161,13 +162,40 @@ def test_first_injection_baseline_measures_change_only():
 def test_supplied_baseline_catches_a_wrong_initial_calibration():
     """A baseline profile from a trusted calibration lets injection 1 already read 'drift'."""
     good = _integrator(_qmap(W / 2, H / 2))
-    _, baseline = good.integrate(_rings(W / 2, H / 2, seed=0))
+    baseline = good.integrate(_rings(W / 2, H / 2, seed=0))                # (q, I)
     pool = _pool(W / 2 + 9.0, H / 2 - 6.0, reference_profile=baseline)   # wrong geometry
     r = _validate(pool, _rings(W / 2, H / 2, seed=1))
     assert r['baseline'] == 'supplied', r
     assert r['stability'] == 'drift' and r['profile_correlation'] < 0.90, r
     ok = _pool(reference_profile=baseline)                                  # right geometry
     assert _validate(ok, _rings(W / 2, H / 2, seed=1))['stability'] == 'stable'
+
+
+def test_supplied_baseline_catches_a_wrong_distance():
+    """A wrong distance rescales the pool's q map. An auto-ranging integrator's bins stretch with it,
+    so a bin-by-bin comparison read q x 1.3 as 'stable' (corr 1.0); in |q| the rings move."""
+    good = _integrator(_qmap(W / 2, H / 2))
+    baseline = good.integrate(_rings(W / 2, H / 2, seed=0))
+    for scale in (1.3, 1.1, 1 / 1.1):
+        pool = GPUPool(n_gpus=1, use_threading=False, reference_cell=np.eye(3),
+                       integrator=_integrator(_qmap(W / 2, H / 2) * scale), reference_profile=baseline)
+        r = _validate(pool, _rings(W / 2, H / 2, seed=1))
+        assert r['stability'] == 'drift', (scale, r)
+    same = GPUPool(n_gpus=1, use_threading=False, reference_cell=np.eye(3),
+                   integrator=_integrator(_qmap(W / 2, H / 2)), reference_profile=baseline)
+    assert _validate(same, _rings(W / 2, H / 2, seed=1))['stability'] == 'stable'
+
+
+def test_a_baseline_without_its_q_axis_is_refused():
+    """A bare intensity profile cannot catch a distance error, so it is refused, not compared by bin."""
+    _, I = _integrator(_qmap(W / 2, H / 2)).integrate(_rings(W / 2, H / 2, seed=0))
+    try:
+        GPUPool(n_gpus=1, use_threading=False, reference_cell=np.eye(3),
+                integrator=_integrator(_qmap(W / 2, H / 2)), reference_profile=I)
+    except ValueError as e:
+        assert "(q, I)" in str(e), e
+    else:
+        raise AssertionError("a bare intensity baseline was accepted")
 
 
 def test_geometry_asked_for_without_an_integrator_is_an_error():
@@ -180,10 +208,20 @@ def test_geometry_asked_for_without_an_integrator_is_an_error():
                        detector_geometry=_qmap(W / 2, H / 2))
     finally:
         gpu_pool._drp_radial = saved
-    res = pool.validate_reference(np.zeros((0, 3)), image=_rings(W / 2, H / 2))
+    # Every other check passes (60 exact peaks, both indexers find the true basis, the meter
+    # clears), so the missing integrator is the only thing that can fail validation.
+    from test_gpu_pool_reference import _meter, _reference_frame
+    q, Mc, M_true = _reference_frame(seed=3)
+    cb = dict(known_indexer=lambda qs, M: [M_true for _ in qs], blind_indexer=lambda qs: [M_true for _ in qs],
+              same_lattice_fn=lambda A, B: True, spurious_meter=_meter([]))
+    pool.reference_cell = Mc
+    res = pool.validate_reference(q, image=_rings(W / 2, H / 2), **cb)
     assert res['geometry'].get('stability') == 'error', res['geometry']
     assert 'RadialIntegrator' in res['geometry']['error'], res['geometry']
-    assert res['validation']['all_agree'] is False
+    assert res['validation']['all_agree'] is False, res
+    control = GPUPool(n_gpus=1, use_threading=False, reference_cell=Mc)       # no geometry asked for
+    ok = control.validate_reference(q, image=_rings(W / 2, H / 2), **cb)
+    assert ok['validation']['all_agree'] is True, (ok['known_cell'], ok['spurious'], ok['geometry'])
 
 
 def test_integrator_search_paths_are_all_searchable():

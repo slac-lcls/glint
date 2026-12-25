@@ -141,6 +141,51 @@ def test_rescue_refuses_an_nbest_list():
     assert 'error' in err and '3x3' in err['error'], err
 
 
+
+class _DeviceBasis:
+    """Stands in for a cupy array: .get() gives the host copy, and np.asarray on it raises
+    TypeError, as cupy refuses an implicit device-to-host conversion."""
+
+    def __init__(self, a):
+        self.a = np.asarray(a, float)
+
+    def get(self):
+        return self.a
+
+    def __array__(self, *args, **kwargs):
+        raise TypeError("Implicit conversion to a NumPy array is not allowed")
+
+
+def test_rescue_accepts_a_device_basis():
+    """A blind_indexer on the GPU returns cupy bases; they come to the host before the shape
+    check, instead of failing np.asarray and reading as a contract error."""
+    pool = GPUPool(n_gpus=2, use_threading=False)
+    seq = iter([_DeviceBasis(np.eye(3)), None])
+    r = pool._spawn_blind_rescue(1, [np.zeros((8, 3))] * 2, np.eye(3),
+                                 lambda chunk: [next(seq) for _ in chunk])
+    assert r == {'qs_count': 2, 'rescued': 1, 'rescue_rate': 0.5}, (r, pool.diag.drain())
+
+
+def test_spurious_sweep_scores_each_frame_on_its_own_orientation():
+    """Each missed frame is scored against its own blind basis, not against Mn in one setting, which
+    reads every frame in another orientation as noise. A frame with no blind basis on Mn's lattice
+    is counted, not scored."""
+    frames = [_reference_frame(seed=s) for s in range(10, 14)]
+    Mc = frames[0][1]
+    oriented = {id(q): M for q, _, M in frames}
+    miss = [(q, k) for k, (q, _, _) in enumerate(frames)] + [(np.zeros((8, 3)), 99)]
+    pool = GPUPool(n_gpus=3, use_threading=False)
+    seen = []
+    out = pool.activate_on_new_cell(7, miss, Mc,
+                                    blind_indexer=lambda qs: [oriented.get(id(q)) for q in qs],
+                                    spurious_meter=_meter(seen))
+    sweep = [r for r in out if r is not None and 'z_median' in r]
+    assert len(sweep) == 1, out
+    r = sweep[0]
+    assert r['n_scored'] == 4 and r['n_not_scored'] == 1, r
+    assert r['z_min'] > 3.0 and r['wall_fraction'] == 0.0, r
+    assert all(not np.allclose(M, Mc) for M in seen), "a frame was scored against the bare cell"
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):

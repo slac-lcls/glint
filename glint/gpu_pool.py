@@ -60,7 +60,7 @@ def _basis(M, who):
     if M is None:
         return None
     try:
-        A = np.asarray(M, dtype=float)
+        A = np.asarray(_to_host(M), dtype=float)  # a cupy basis comes to the host first
     except (TypeError, ValueError):
         A = None                                   # e.g. a list of (cell, score) pairs
     if A is None or A.shape != (3, 3):
@@ -69,17 +69,40 @@ def _basis(M, who):
     return A
 
 
-def _profile_corr(profile, baseline):
-    """Pearson correlation of two radial profiles over the bins both resolve.
+def _profile_corr(profile, baseline, q=None, q_base=None):
+    """Pearson correlation of two radial profiles over the |q| both resolve.
 
-    Empty bins come back NaN from the integrator (zero denominator), so compare only
-    where both profiles are finite. A profile with no variance (flat, or too few live
-    bins) carries no geometry information -- report 0.0 rather than a NaN that would
-    silently compare as neither stable nor drifted.
+    With `q` and `q_base` (each profile's own bin centres), `profile` is interpolated onto the
+    baseline's |q| before comparing, so a distance or wavelength error, which rescales the pool's q
+    map and moves every ring in |q|, shows up. Without them the profiles are compared bin by bin,
+    which an auto-ranging integrator makes blind to such a scale error: its bins stretch with the q
+    map, and a ring stays in the same bin.
+
+    Empty bins come back NaN from the integrator (zero denominator), so compare only where both
+    profiles are finite. A profile with no variance (flat, or too few live bins) carries no geometry
+    information -- report 0.0 rather than a NaN that would silently compare as neither stable nor
+    drifted. Baseline bins outside the new profile's |q| range count as missing, and if fewer than
+    half of the baseline's finite bins are covered the geometry is reported inconsistent (0.0).
     """
     profile = np.asarray(profile, dtype=float).ravel()
     baseline = np.asarray(baseline, dtype=float).ravel()
-    if profile.shape != baseline.shape:
+    if q is not None and q_base is not None:
+        q = np.asarray(q, dtype=float).ravel()
+        q_base = np.asarray(q_base, dtype=float).ravel()
+        if q.shape != profile.shape or q_base.shape != baseline.shape:
+            raise ValueError("each profile needs one |q| per bin")
+        live = np.isfinite(profile) & np.isfinite(q)
+        if live.sum() < 3:
+            return 0.0
+        order = np.argsort(q[live])
+        qs, ps = q[live][order], profile[live][order]
+        inside = np.isfinite(q_base) & (q_base >= qs[0]) & (q_base <= qs[-1])
+        resampled = np.full_like(baseline, np.nan)
+        resampled[inside] = np.interp(q_base[inside], qs, ps)
+        if (inside & np.isfinite(baseline)).sum() < 0.5 * np.isfinite(baseline).sum():
+            return 0.0
+        profile = resampled
+    elif profile.shape != baseline.shape:
         raise ValueError(f"profile shape {profile.shape} != baseline {baseline.shape}")
     ok = np.isfinite(profile) & np.isfinite(baseline)
     if ok.sum() < 3:
@@ -88,6 +111,22 @@ def _profile_corr(profile, baseline):
     if a.std() == 0 or b.std() == 0:
         return 0.0
     return float(np.corrcoef(a, b)[0, 1])
+
+
+def _as_profile(ref):
+    """A supplied baseline as (q, I): the integrator's own (q_centres, I) pair. A bare intensity
+    array is refused: without its |q| axis it cannot catch a distance error (see _profile_corr)."""
+    try:
+        q, I = ref
+        q = np.asarray(_to_host(q), float).ravel()
+        I = np.asarray(_to_host(I), float).ravel()
+    except (TypeError, ValueError):
+        q = I = None
+    if q is None or q.shape != I.shape or q.size < 3:
+        raise ValueError("reference_profile must be the (q, I) pair integrate() returns for a trusted "
+                         "calibration: an intensity profile without its |q| axis cannot catch a "
+                         "distance or wavelength error")
+    return q, I
 
 
 class GPUPoolDiagnostics:
@@ -138,10 +177,12 @@ class GPUPool:
                                RadialIntegrator; asked for without it, the check reports 'error')
             integrator: optional prebuilt radial integrator with integrate(image) -> (q, I);
                         overrides detector_geometry
-            reference_profile: optional baseline radial profile from a TRUSTED calibration.
-                        Without it the first injection becomes the baseline, and the check then
-                        measures only change since that injection: a geometry that is wrong from
-                        the start reads 'stable'.
+            reference_profile: optional baseline (q, I) radial profile, as integrate() returns
+                        it, from a TRUSTED calibration. It is compared in |q|, so injection 1 can
+                        already read 'drift' for a wrong beam centre or a wrong distance (a rescaled
+                        q map). Without it the first injection becomes the baseline, and the check
+                        then measures only change since that injection: a geometry that is wrong
+                        from the start reads 'stable'.
         """
         if n_gpus is None:
             n_gpus = 1  # Conservative default
@@ -159,8 +200,7 @@ class GPUPool:
 
         # Geometry validation (fast radial integration if available)
         self._integrator = integrator
-        self._reference_profile = (None if reference_profile is None
-                                   else np.asarray(_to_host(reference_profile), float).ravel())
+        self._reference_profile = None if reference_profile is None else _as_profile(reference_profile)
         self._baseline = 'supplied' if reference_profile is not None else 'first_injection'
         self._geom_init_error = None
         if integrator is None and detector_geometry is not None and _drp_radial is None:
@@ -275,20 +315,23 @@ class GPUPool:
                     result['geometry']['stability'] = 'error'
                 elif self._integrator is not None and image is not None:
                     try:
-                        # Fast radial integration (cupy/CPU CSR matvec). integrate()
-                        # returns (q_centres, I) -- we compare profiles, not the q axis.
-                        _, I_q = self._integrator.integrate(image)
+                        # Fast radial integration (cupy/CPU CSR matvec). integrate() returns
+                        # (q_centres, I) on the pool's own q map; the profile is compared to the
+                        # baseline in |q|, so a wrong distance (a rescaled q map) moves the rings.
+                        q_c, I_q = self._integrator.integrate(image)
+                        q_c = np.asarray(_to_host(q_c), dtype=float).ravel()
                         I_q = np.asarray(_to_host(I_q), dtype=float).ravel()
                         result['geometry']['baseline'] = self._baseline
                         if self._reference_profile is None:
                             # Seed reference profile on first injection. From here on the check
                             # measures CHANGE since this frame, not whether the geometry is right.
-                            self._reference_profile = I_q
+                            self._reference_profile = (q_c, I_q)
                             result['geometry']['profile_correlation'] = 1.0
                             result['geometry']['stability'] = 'seeded'
                         else:
+                            q_b, I_b = self._reference_profile
                             result['geometry']['profile_correlation'] = _profile_corr(
-                                I_q, self._reference_profile)
+                                I_q, I_b, q=q_c, q_base=q_b)
                             corr = result['geometry']['profile_correlation']
                             result['geometry']['stability'] = (
                                 'stable' if corr > 0.95 else
@@ -356,7 +399,7 @@ class GPUPool:
 
         # Task 2: Gather spurious meter on rejected frames (if spurious_meter is wired)
         if miss_buffer and spurious_meter and self.n_gpus > 2:
-            task = self._spawn_spurious_sweep(frame_id, miss_buffer, Mn, spurious_meter)
+            task = self._spawn_spurious_sweep(frame_id, miss_buffer, Mn, spurious_meter, blind_indexer)
             results.append(task)
 
         # Store for later collection
@@ -396,16 +439,29 @@ class GPUPool:
         else:
             return task()
 
-    def _spawn_spurious_sweep(self, frame_id, miss_buffer, Mn, spurious_meter):
-        """Gather spurious meter diagnostics on rejected frames."""
+    def _spawn_spurious_sweep(self, frame_id, miss_buffer, Mn, spurious_meter, blind_indexer):
+        """Gather spurious meter diagnostics on rejected frames.
+
+        The meter asks how many peaks sit on a basis against random orientations of it, so each
+        frame needs its OWN oriented basis. Mn is the new cell in one setting; scored against it,
+        a frame in any other orientation reads as noise. Each frame is scored against its blind
+        basis when that basis is the new cell's lattice, and otherwise counted as not scored."""
+        from glint.multishot import same_lattice
+
         def task():
             try:
                 zs = []
                 wall_count = 0
                 blank_count = 0
+                not_scored = 0
 
                 for q, old_frame_id in miss_buffer:
-                    r = spurious_meter(q, Mn)
+                    out = blind_indexer([q])
+                    M = _basis(out[0], 'blind_indexer') if out else None
+                    if M is None or not same_lattice(M, np.asarray(_to_host(Mn), float)):
+                        not_scored += 1
+                        continue
+                    r = spurious_meter(q, M)
                     z = r.get('z', None)
                     if z is not None:
                         zs.append(z)
@@ -414,12 +470,15 @@ class GPUPool:
                     if r.get('blank', False):
                         blank_count += 1
 
+                n_scored = len(miss_buffer) - not_scored
                 result = {
                     'z_median': np.median(zs) if zs else None,
                     'z_min': min(zs) if zs else None,
                     'z_max': max(zs) if zs else None,
-                    'wall_fraction': wall_count / len(miss_buffer) if miss_buffer else 0.0,
-                    'blank_fraction': blank_count / len(miss_buffer) if miss_buffer else 0.0,
+                    'n_scored': n_scored,
+                    'n_not_scored': not_scored,      # no blind basis on the new cell's lattice
+                    'wall_fraction': wall_count / n_scored if n_scored else 0.0,
+                    'blank_fraction': blank_count / n_scored if n_scored else 0.0,
                 }
                 self.diag.append(frame_id, 0, 'spurious_sweep', result)
                 return result

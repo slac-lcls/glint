@@ -46,6 +46,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_alias_gate.py
 
+      # glint.alias_fold, the opt-in refusal fold (hybrid_index(alias_fold=True)). The helper tests are
+      # torch-free; the hybrid_index wiring tests SKIP here and run in the torch-CPU job below.
+      - name: experiments/test_alias_fold.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_alias_fold.py
+
       - name: experiments/test_pf8_thr_adu.py
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_pf8_thr_adu.py
@@ -153,6 +159,20 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_device_selection.py
 
+      # glint_xtc_mpi never writes CUDA_VISIBLE_DEVICES (the launcher owns placement, glint#256 review), and
+      # stops when a rank has no GPU or two ranks resolve to one GPU. main() runs as rank 0 and rank 1 of a
+      # simulated job through the real reader dispatch, with stand-in mpi4py/cupy/torch, so it runs here.
+      - name: experiments/test_gpu_binding.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_gpu_binding.py
+
+      # A blind glint_xtc_mpi run takes one consensus vote over all ranks, so N ranks write what one rank writes,
+      # and a rank that raises aborts the job. Ranks are threads with a stand-in communicator (no MPI here), and
+      # the reader and the indexers are scripted (no torch).
+      - name: experiments/test_mpi_one_cell.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_mpi_one_cell.py
+
       # Un-assembled multi-panel input integrates slab-locally via the .geom's integer dimN keys
       # (glint#148): 4 panels sharing 2 slabs, each recovering its OWN planted flux; the 4-D
       # event+panel path; the no-mapping refusal; and the window-exceeds-slab mismatch error.
@@ -185,6 +205,12 @@ jobs:
       - name: experiments/test_stream_header_energy.py
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_stream_header_energy.py
+
+      # The detector distance comes from the .geom's clen or the run stops. `clen = 120 mm`, a per-panel
+      # clen, a missing clen and an HDF5 path absent from the .cxi were all read as 0.1 m without a message.
+      - name: experiments/test_clen_resolution.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_clen_resolution.py
 
       # A GLOBAL .geom coffset is applied once on the --images route: z = clen + coffset, as CrystFEL
       # and the --peaks route have it. frames_from_cxi and integrate_cxi added it to clen AND let every
@@ -240,6 +266,15 @@ jobs:
       - name: experiments/test_lock_gate_wiring.py
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_lock_gate_wiring.py
+
+      # The opt-in recurrence lock (glint.recurrence): the test's own statistics, and its wiring into
+      # StreamDriver's blind warm-up -- a 1-in-60 cell the vote cannot lock, locked by recurrence.
+      - name: experiments/test_recurrence.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_recurrence.py
+      - name: experiments/test_recurrence_lock_wiring.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_recurrence_lock_wiring.py
 
       # The Laue-class operator registry (glint#180): group order/closure/inversion per class,
       # metric preservation on a cell of each system, and laue_ops("4/mmm") pinned element-for-
@@ -473,6 +508,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_consensus_gate_constants.py
 
+      # The refusal log names the test that failed and the runner-up, from the rule itself; numpy half
+      # plus a torch half that self-skips.
+      - name: experiments/test_consensus_refusal_log.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_consensus_refusal_log.py
+
       # Re-derives the sequential-stop FACTS (seqstop_median_lock, seqstop_false_locks,
       # poolgate_clean_lock_max, poolgate_clean_maxpool) by replaying RunningConsensus over the cached
       # cxidb-120 N-best (nbest_120.npz) in deposition order and 400 seeded random orders, ~2 s,
@@ -499,6 +540,12 @@ jobs:
       - name: experiments/test_same_lattice_symmetry.py
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_same_lattice_symmetry.py
+
+      # Review r3 D-01: a reduced basis is not unique when lattice vectors tie in length (cF, hR, oI), and
+      # same_lattice and its cached copies called two copies of such a lattice different. Numpy only.
+      - name: experiments/test_lattice_match_ties.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_lattice_match_ties.py
 
 
       # The GPU comparison itself cannot run here, but its PASS/FAIL RULES can: without cupy this
@@ -576,6 +623,11 @@ jobs:
       # experiments/xtc_bridge. Each gets its own step so a failure is attributed
       # to a file; `if: ${{ !cancelled() }}` keeps later files running after an earlier
       # failure, and the job still fails overall.
+      - name: experiments/xtc_bridge/test_envbridge_local.py
+        if: ${{ !cancelled() }}
+        run: python test_envbridge_local.py
+        working-directory: experiments/xtc_bridge
+
       - name: experiments/xtc_bridge/test_geom_manifest.py
         if: ${{ !cancelled() }}
         run: python test_geom_manifest.py
@@ -621,15 +673,20 @@ jobs:
 
   torch-cpu-tests:
     name: torch-CPU tests (${{ matrix.torch }}, Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         include:
+          # torch 1.11's libtorch_cpu.so asks for an executable stack, and on ubuntu-26.04 (ubuntu-latest
+          # since this job started failing) `import torch` then raises ImportError. Pinned to the last image
+          # that loads it, which holds until that image is retired.
           - python-version: '3.10'
             torch: torch==1.11.0+cpu
             numpy: numpy<2
+            os: ubuntu-24.04
           - python-version: '3.11'
             torch: torch
+            os: ubuntu-latest
     steps:
       # slac-lcls requires every action pinned to a full-length commit SHA, not a tag.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
@@ -679,6 +736,10 @@ jobs:
             https://raw.githubusercontent.com/rs-station/laue-dials/d57f96ee35540016834223975bf5f2311e74619b/src/laue_dials/algorithms/integration.py
           LAUE_DIALS_INTEGRATION="$RUNNER_TEMP/ld_integration.py" PYTHONPATH=. python experiments/test_profile_integrate.py
 
+      - name: experiments/test_batch_rescue.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_batch_rescue.py
+
       # The blind searches score out a basis the anneal flattened (glint_fast.plausible_t, has_cell's rule on the
       # device): the rule agrees with has_cell, and every cell index_blind_nbest returns on 12 real frames passes it.
       - name: experiments/test_blind_plausible.py
@@ -720,6 +781,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_live_gate_floor.py
 
+      - name: experiments/test_alias_fold.py (hybrid_index wiring, CPU torch)
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_alias_fold.py
+
       # glint_cli --gate: with --cell every frame is registered and same_lattice cannot fail, so --gate strict
       # applies the paper's scoring bar to what is WRITTEN. Synthetic frames, 30 real cxidb-17 frames against
       # their azimuth-scrambled copies (CPU torch), and the CLI end to end; self-skips without torch.
@@ -739,6 +804,11 @@ jobs:
       # safe -- orthogonal cell AND L0 * (the frame's largest |q|) <= KC_ADAPT_L0Q (25). Lysozyme / cxidb-17 stays on
       # it; 100x120x150 A at 1.8 A gets the full grid (7/16 orientation-correct on 149370e, >= 14/16 required). Also a
       # mixed-grid batch and the CUDA-graph path's grid-keyed cache (stand-in graph on CPU). Self-skips below 1.12.
+      # The _report half, which prints the refusal line, needs torch; the CPU job skips it.
+      - name: experiments/test_consensus_refusal_log.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_consensus_refusal_log.py
+
       - name: experiments/test_adaptive_grid_basin.py
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_adaptive_grid_basin.py

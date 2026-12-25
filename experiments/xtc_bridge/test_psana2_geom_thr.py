@@ -9,6 +9,8 @@ coordinates and which ADU floor reach the peak-finder setup. Checks:
     a deployed refinement silently used calibconst's placeholder.
   * psana2 without --geom: calibconst's coordinates, exactly as before.
   * pf8_thr_adu reaches prep_geometry from both readers, and None stays the default.
+  * the psana2 reader is serial whatever PS_PARALLEL it inherits: psana sees 'none' at DataSource even
+    when the launcher exported 'mpi' (glint#256 review; coordinated MPI input is glint#273).
   * the CLI: --pf8-thr-adu parses, defaults to None, and travels with --geom over the bridge as the
     two LAST positional arguments, so older callers of run_to_qframes are unaffected; --calib-dir is
     still refused on psana2.
@@ -74,8 +76,10 @@ class FakeRun:
 
 
 class FakeDataSource:
+    ps_parallel = []          # PS_PARALLEL as psana would read it, at DataSource construction
+
     def __init__(self, **kw):
-        pass
+        FakeDataSource.ps_parallel.append(os.environ.get("PS_PARALLEL"))
 
     def runs(self):
         return iter([FakeRun()])
@@ -158,6 +162,18 @@ check("psana1 reader accepts pf8_thr_adu (default None)",
 src = inspect.getsource(xtc_qreader_psana1.run_to_qframes_psana1)
 check("psana1 reader passes it to prep_geometry", "pf8_thr_adu=pf8_thr_adu" in src)
 
+print("psana2 reader stays serial (PS_PARALLEL)")
+for inherited in (None, "mpi", "none"):
+    if inherited is None:
+        os.environ.pop("PS_PARALLEL", None)
+    else:
+        os.environ["PS_PARALLEL"] = inherited
+    FakeDataSource.ps_parallel.clear()
+    xtc_qreader.run_to_qframes("exp", 1, zdist=0.1, wavelength=1.3)
+    check(f"inherited PS_PARALLEL={inherited!r} -> 'none' at DataSource", FakeDataSource.ps_parallel == ["none"],
+          repr(FakeDataSource.ps_parallel))
+os.environ.pop("PS_PARALLEL", None)
+
 print("CLI")
 import glint_xtc
 ap = glint_xtc.build_parser()
@@ -177,8 +193,26 @@ class _Env:
         return ("env", env)
 
 
+worker_timeouts = []
+
+
+class _Worker:
+    def __init__(self, env, timeout=120.0, call_timeout="same"):
+        worker_timeouts.append(call_timeout)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def call(self, fn, *args):
+        calls.append((fn, args))
+        return {"qframes": [], "events": []}
+
+
 eb.Env = _Env
-eb.call = lambda env, fn, *args: calls.append((fn, args)) or {"qframes": [], "events": []}
+eb.Worker = _Worker
 sys.modules["envbridge"] = eb
 
 a = ap.parse_args(base + ["--psana", "2", "--geom", geom, "--peakfinder", "pf8", "--pf8-thr-adu", "5000"])
@@ -193,6 +227,15 @@ check("bridge gets geom (absolute) and the floor as the last two args",
 a = ap.parse_args(base + ["--psana", "2"])
 calls.clear(); glint_xtc.read_qframes(a, verbose=False)
 check("no --geom: bridge gets (None, None)", calls and calls[-1][1][-2:] == (None, None))
+check("--bridge-timeout defaults to no limit on the reader call", worker_timeouts[-1] is None,
+      repr(worker_timeouts[-1]))
+a = ap.parse_args(base + ["--psana", "2", "--bridge-timeout", "21600"])
+glint_xtc.read_qframes(a, verbose=False)
+check("--bridge-timeout 21600 reaches the worker", worker_timeouts[-1] == 21600.0, repr(worker_timeouts[-1]))
+_launch = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "lute",
+                            "glint_launch.sh")).read()
+check("lute/glint_launch.sh forwards --bridge-timeout on the xtc route",
+      " --bridge-timeout " in _launch.split("XTC_FLAGS=", 1)[1].split('"')[1])
 a = ap.parse_args(base + ["--psana", "2", "--calib-dir", tmp])
 try:
     glint_xtc.read_qframes(a, verbose=False)

@@ -154,6 +154,14 @@ def main():
             check("the refusal names both readings: an event stack (give the index) or a panel stack (unsupported)",
                   named, "" if named else str(msg if isinstance(msg, str) else msg.shape))
 
+    import types as _types
+    measured = R.setting_counters(_types.SimpleNamespace(n_setting_refused=5, n_setting_ambiguous=0))
+    check("the setting counters reach the report, with a measured zero as 0",
+          measured == dict(n_setting_refused=5, n_setting_ambiguous=0), str(measured))
+    older = R.setting_counters(_types.SimpleNamespace())
+    check("a tree without the counters reports None, not a zero it never measured",
+          older == dict(n_setting_refused=None, n_setting_ambiguous=None), str(older))
+
     print("ALL PASS" if not FAILS else f"{len(FAILS)} FAILED")
     return 1 if FAILS else 0
 

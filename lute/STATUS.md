@@ -705,7 +705,8 @@ nodes. The *Memory* point below applies to the first experiment too. The boundar
 `9b32dda` (`psexp/tools.py`, `datasource.py`, `psexp/mpi_ds.py`):
 - `PS_PARALLEL` defaults to `mpi`. `DataSource(exp=...)` then returns `MPIDataSource` only when MPI
   reports more than one rank.
-- `MPIDataSource` calls `init_gpu_rank()` on GPU BD ranks.
+- `MPIDataSource` calls `init_gpu_rank()` on GPU BD ranks (the reviewed branch; lcls2#187 removes that
+  export and selects the device during `RunParallel` setup instead, see below).
 - `PS_PARALLEL=none` makes `DataSource(exp=...)` return `SerialDataSource` without asking MPI for
   the world size. It did not keep MPI from starting: at `9b32dda`, `import psana` reaches
   `detector/UtilsJungfrau.py`, which ran `from mpi4py import MPI` at module level.
@@ -776,6 +777,30 @@ from reading the source and has not yet been validated in a launch.
 - select only within each rank's allowed devices;
 - discover the actual GPU-sharing peers across EB groups for the budget.
 
+[lcls2#175](https://github.com/slac-lcls/lcls2/pull/175) implemented this first; it was closed without
+merging. Its design notes measured CUDA already initialized after `import psana` (whose CUDA-aware MPI
+calls `cuInit` when mpi4py loads), so a later write to the mask is ignored; that measurement stands.
+The replacement is [lcls2#187](https://github.com/slac-lcls/lcls2/pull/187), an open draft against
+`features/psana2-gpu` (head `4b068a8` on 19 Oct; @monarin's update on glint#256). What it changes:
+- selection and discovery happen together during `RunParallel` setup: `discover_peers()` selects the
+  BD's device and makes it current with CuPy `Device.use()`. The `PinnedDevice` handoff from
+  DataSource to Run is gone, so the P1 that #175's review had open (the selected device not reaching
+  the run) does not apply to #187;
+- assignment is by physical identity across the node's BD workers: their visible PCI ids are gathered
+  and each worker gets a deterministic least-loaded device within its allowed set, so reordered or
+  differing visibility lists work without ordinal arithmetic. Sharing groups are keyed by hostname and
+  driver-reported PCI id across EB groups. The launcher's mask is not changed;
+- shared constants are established once per Run and released at teardown (no BeginStep refresh);
+  different selector declarations disable sharing for that device group and use budgeted private
+  copies; an IPC failure aborts instead of falling back silently;
+- the `init_gpu_rank` export is removed. Integration code follows psana's selected device after Run
+  setup rather than calling a helper before `DataSource`.
+Not a readiness sign-off: @monarin's review of #187 found an early-close cleanup-order problem (a
+closing BD can enter the collective constant release before draining its outstanding EB traffic;
+draining through transport termination before the collective release completed a CPU-only real-MPI
+reproducer). That fix and the native GPU validation are still open, and GLINT's bridge smoke test
+does not exercise that path.
+
 The serial GLINT integration does not have to wait for it.
 
 @monarin's suggested starting configuration for a native-MPI run:
@@ -789,16 +814,104 @@ The serial GLINT integration does not have to wait for it.
 **Where this collides with GLINT.**
 - **Device placement.** Each `glint_xtc_mpi.py` rank is meant to see exactly one GPU through
   `CUDA_VISIBLE_DEVICES`:
-  - On the documented launch (`srun --gpus-per-task=1`), Slurm sets it and `pin_gpu` leaves it
-    alone.
-  - Otherwise `pin_gpu` sets it when `--gpus-per-node N` is given. The default, 0, leaves every GPU
-    visible.
+  - The launcher sets it (the documented launch is `srun --gpus-per-task=1`). `glint_xtc_mpi.py`
+    never writes it (glint#256). A write after `import mpi4py` moves the rank only if MPI has not
+    already initialized CUDA. In GLINT's conda1 envs it had not (S3DF job 40623083), but lcls2#175
+    measured that it had after `import psana` in the psana2-gpu env.
+  - Before reading, every rank identifies the GPU it will use physically: CuPy's PCI bus id, or
+    torch's UUID (torch >= 2.5; the S3DF envs have 2.1 and 1.11) if CuPy is missing. The wrapper
+    stops with the launch fix if a rank sees no GPU, or if two ranks on a node resolve to the same
+    GPU, unless `--share-gpu` says they share it on purpose. If neither library can identify the
+    device, two or more such ranks on a node also stop the run unless `--share-gpu`: different mask
+    strings can name the same GPU, so masks are not compared. Rank 0 logs hostname, rank, mask and
+    GPU for every rank. `--gpus-per-node` is removed.
+  - **Checked on hardware.** S3DF job 40623083 ran on 2× A100 in both conda1 envs
+    (`experiments/xtc_bridge/placement_validation/`):
+    - one GPU per task runs, and two tasks on one GPU, or both seeing both GPUs, stop;
+    - `--share-gpu` runs;
+    - each rank's **conda1 child** lands on the rank's GPU. That probe spawns `sys.executable`
+      (`placement_validation/probe_placement.py:33-35`), so it is a child in the *parent's*
+      environment and says nothing about the conda2 reader — @monarin's caveat on glint#256.
+  - **Checked through the conda2 worker** (S3DF jobs 43534733 and 43534839, 6 Nov 2026, `d7fce31`,
+    `srun --mpi=pmix`; scripts and logs for all four jobs below are in
+    `experiments/xtc_bridge/placement_validation/conda2/`). No data was opened. The worker is started
+    the way `glint_xtc.py` starts the reader — `envbridge.Env.conda(stack="conda2")` +
+    `envbridge.Worker` — and is asked what device it holds:
+    - 1 rank, `--gpus-per-task=1`: the worker is genuinely conda2 (`xpp_drp_gpu_311`, python 3.11.14,
+      CuPy 13.6.0, psana importable) and **resolves to the rank's GPU**;
+    - 2 ranks, `--gpus-per-task=1` on 2× A100: both ranks report the identical mask `'0'` while on
+      **different** physical GPUs, and each rank's conda2 worker resolves to its own rank's GPU — the
+      case that makes identity, not the mask string, the only workable check;
+    - 2 ranks on one GPU without `--share-gpu` stop; with `--share-gpu` they run;
+    - behind a shifted mask the worker still selects local device zero, and that device
+      resolves to a **non-zero physical** GPU. `gpu_identity()` queries
+      `cupy.cuda.Device(0)` under the inherited mask, so the local ordinal is always zero
+      and only the physical identity behind it moves.
+
+    GLINT left `CUDA_VISIBLE_DEVICES` unchanged in every case.
+
+    **Checked by the driver** (S3DF job 49822313, 14 Dec 2026, `5a21ce4`, 2× A100,
+    `srun --mpi=pmix`). The runs above identified the device with `cupy.cuda.Device(0).pci_bus_id`,
+    which queries it without creating a context, so `nvidia-smi --query-compute-apps` reported no
+    process on any GPU and the driver never corroborated CuPy. Here the conda2 worker allocates
+    64 MB and holds it. A context outlives the call that made it, so the driver can still be asked
+    which GPU holds that PID:
+    - 2 ranks, `--gpus-per-task=1`: rank 0 on `0000:41:00.0` and rank 1 on `0000:81:00.0`, both
+      behind the identical mask `'0'`, and `nvidia-smi` names each rank's conda2 worker PID on that
+      rank's own GPU. Asked once by the worker and once by the parent, which agree.
+    - So the conda2 worker **allocates** on the rank's GPU, and not only resolves to it.
+
+    **The both-GPUs-visible case, through the conda2 worker.** Forcing `CUDA_VISIBLE_DEVICES=0,1`
+    inside the task, after Slurm has set its own, gives the mask `'0,1'` on both ranks. Within a
+    run both ranks are on one host, where they resolve to the same `0000:41:00.0` and the run
+    stops with the launch fix. That is the refusal being tested: `decide_placement` compares
+    identities only within a hostname, and the same key on *different* hosts is deliberately
+    allowed (`experiments/test_gpu_binding.py`, "same key on different hosts"). Two runs show
+    it, job 49822198 with both ranks on `sdfampere003` and job 49822313 with both on
+    `sdfampere012`, so the node is reproduced and never the comparison. The 6 Nov
+    attempt used `--gpu-bind=none`, saw the mask `'1'`, and so tested the one-GPU collision twice.
+    Setting the mask inside the task is deterministic.
+
+    **The `PS_PARALLEL` override is observed** (job 49822313). With the launcher exporting `PS_PARALLEL=mpi` the
+    conda2 worker inherits `mpi`, and a call into the real `xtc_qreader.run_to_qframes` leaves
+    `PS_PARALLEL=none` behind, which is that override running before psana is imported. It is no
+    longer source-verified only.
+
+    **What this does not establish.** The real reader has not processed an event through this path.
+    `run_to_qframes` imported psana and overrode `PS_PARALLEL`, then stopped while fetching
+    calibration from `psdmint.sdf.slac.stanford.edu` with
+    `CERTIFICATE_VERIFY_FAILED: certificate has expired`; that certificate expired 1 Nov 2026. The
+    allocation recorded above is therefore a 64 MB probe allocation and not a peak-find under load.
+    Closing it needs the certificate renewed or a local calib directory, not a disabled TLS check.
+
+    Under `--gpus-per-task=1` both tasks see the mask `'0'` on different GPUs, so the check has to
+    use identity, not the string.
 
   The conda2 reader inherits that mask, so the torch indexer and the reader's peak-find share one
-  device. A reader on psana's native MPI GPU path can have the variable rewritten. If the new index
-  is visible and CUDA has not yet initialized, the two then land on different physical GPUs, or
-  several ranks pile onto one, and nothing reports it. Until lcls2#155 lands, keep the reader
-  serial.
+  device. The reader must stay serial (`PS_PARALLEL=none`) whether or not lcls2#187 lands: this
+  serial bridge takes no part in #187's MPI placement. `xtc_qreader.py` sets `PS_PARALLEL=none` before
+  it imports psana, overriding any inherited value, so the reader comes up serial whatever the
+  launcher exported. Coordinated psana MPI input (SMD0/EB/BD) is tracked in glint#273.
+- **Native psana2-gpu (follow-up adapter, glint#219; not started).** It replaces the bridge rather
+  than nesting under `glint_xtc_mpi.py`'s sharding. Per @monarin's review of glint#256, GLINT then:
+  - keeps the launcher's mask and skips `glint_xtc_mpi.py`'s placement check; psana assigns each BD
+    within that mask;
+  - initializes torch and CuPy on the device psana selected, never assuming `cuda:0` or recomputing
+    the rank-to-device map. With a mask `3,4` and a BD on physical GPU 4, that is local device 1;
+  - verifies the physical GPU identity, not the environment string, including a run where the
+    assigned local device is 1;
+  - budgets memory for every worker's GLINT allocations (see *Memory*), since psana's quota does
+    not cover them;
+  - makes no CUDA allocation at import, before psana's device is current. `glint/replica_gpu_batch.py`
+    and `glint/replica_gpu.py` create tensors at module scope today;
+  - orders its CuPy and PyTorch streams, and finishes with a batch before psana reuses its buffers.
+    CuPy loads a kernel module once per process, so a kernel's `__device__` globals (a peak counter,
+    say) are shared by every GpuTask instance there; a stage that uses them has to serialize across
+    streams, as a GpuTask-contract prototype of the peak stage found;
+  - submits calibration and peak finding through `GpuTask(function(batch, stream))`, publishing
+    compact results first; full indexing inside the BDs can follow, as in glint#219.
+
+  This waits for lcls2#187 (which supersedes #175 and its P1) and its own open cleanup-order fix.
 - **Memory.** psana's per-worker quota does not cap GLINT's own allocations: the torch indexer, cupy
   peak-finder scratch and the ring. Neither psana's current EB-group count nor the peer discovery
   planned in lcls2#155 can see GLINT's indexer processes or independent serial readers. This applies

@@ -15,7 +15,7 @@ constructor keyword by topic, with its default and the pull request that measure
 
 | | |
 |---|---|
-| Input | The **480-frame extension** of the cxidb-17 sparse lysozyme run (CXIDB entry 17, Boutet *et al.* 2012, CC0) — the paper's primary streaming set. One protein, one run, the same crystals as the published 120-frame subset; 480 buys statistical power, not generality. Nothing injected, nothing planted, no second species, no drift. |
+| Input | The **480-frame extension** of the cxidb-17 sparse lysozyme run (CXIDB entry 17, Boutet *et al.* 2012, CC0) — the set of the paper's 331-of-480 streaming count. One protein, one run, the same crystals as the published 120-frame subset; 480 buys statistical power, not generality. Nothing injected, nothing planted, no second species, no drift. |
 | Peaks | CrystFEL 0.12.0 `peakfinder8` peaks read out of the blind `indexamajig` stream for these 480 images and converted to reciprocal-space q-vectors through the package's own bridge, `glint.geom.read_crystfel_peaks` + `peaks_to_q`. No pixels are replayed and no peak finder runs in the replay: the driver is fed q-vectors. |
 | Wavelength | **One fixed wavelength for every frame** (1.322216 Å = 9377.00 eV, frame 0's photon energy) rather than the per-shot SASE energy. That is the convention the published 120-frame q lists were built under; it is worth a few frames per arm, so it is stated rather than assumed. |
 | Indexer | `glint.stream_driver.StreamDriver` at commit `2d6eacb53a33`, cold-started with no cell (`Mc=None`). |
@@ -27,10 +27,10 @@ constructor keyword by topic, with its default and the pull request that measure
 Result: consensus locked after **5 frames** on 4 votes (support 4); the 5 frames
 spent on discovery were re-indexed against the locked cell and **3** of them cleared the strict bar.
 The driver accepted **451 of 480** at its live gate and refused 24. At the strict bar the run indexes
-**331 / 480 = 69.0%** — 328 post-lock plus the 3 rescued warm-up frames. That is the high end of the
-band the paper prints for the streaming driver on this set, **67–69% (323–331 of 480)**: the low end
-is the same driver with `warmup_rescue` and `adaptive_relock` both off, so the two options enabled
-here are published arms, not tuned ones. The offline known-cell reference on the same frames at the
+**331 / 480 = 69.0%** — 328 post-lock plus the 3 rescued warm-up frames. The paper's
+Supporting Information gives both that count and **323 of 480**, which is the same driver with
+`warmup_rescue` and `adaptive_relock` both off. The two options enabled here are published arms, not
+tuned ones. The offline known-cell reference on the same frames at the
 same gate is 357/480 (74.4%). The 331 is also the value `experiments/check_numbers.py` carries as
 `stream_rate_rescue_of480`, and `README.md` is one of the files that guard checks.
 

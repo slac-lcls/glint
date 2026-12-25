@@ -9,7 +9,7 @@ command**, for both data eras.
 | data | framework | where the reader runs | bridge? |
 |---|---|---|---|
 | **xtc1** (LCLS-I: MFX/CXI, the bulk of existing data) | psana1 | **in the GLINT env** — psana1 + torch coexist | **no** — in-process |
-| **xtc2** (LCLS-II) | psana2 | conda2 — numpy 2.3, no torch | **yes** — [envbridge](https://github.com/slac-lcls/drp-benchmarks/tree/main/envbridge) |
+| **xtc2** (LCLS-II) | psana2 | conda2 — numpy 2.3, no torch | **yes** — [envbridge](envbridge/), vendored here |
 
 psana1 lives in the GLINT env (`ana-4.0.58`) alongside torch, so xtc1 is read **in one interpreter, no
 bridge** — the simpler path, and where most data is. xtc2's psana2 needs numpy 2.3 and cannot co-import
@@ -25,19 +25,25 @@ conda activate ana-4.0.58-py3-minipytorch
 # xtc1 (LCLS-I) — in-process, the default
 python glint_xtc.py --exp <exp> --run <run> --det jungfrau --zdist 0.246 -o out.stream
 
-# xtc2 (LCLS-II) — over the bridge (needs envbridge, below)
+# xtc2 (LCLS-II) — over the bridge (envbridge ships in ./envbridge)
 python glint_xtc.py --exp <exp> --run <run> --zdist 0.246 --psana 2 -o out.stream
 ```
 
-`--psana 2` needs envbridge in the GLINT env:
-`pip install 'git+https://github.com/slac-lcls/drp-benchmarks.git#subdirectory=envbridge'`.
+`--psana 2` needs nothing extra installed: envbridge is vendored in [`envbridge/`](envbridge/).
+The reader reads the whole run in one call, so it has no time limit by default; `--bridge-timeout
+SECONDS` sets one.
 Add `--cell "a b c al be ga"` for known-cell; `--reader-env` picks the conda2 env (default `xpp_drp_gpu_311`).
 
 ## Scale out (MPI) — how a LUTE/slurm task runs it
 
 `glint_xtc_mpi.py` is the same body sharded across ranks: each rank owns event `i` where `i % nranks
 == rank` (round-robin, so indexable frames that cluster in time still spread evenly), reads + indexes
-its shard into a partial `.stream`, and rank 0 concatenates. Same flags as `glint_xtc.py`, both eras:
+its shard into a partial `.stream`, and rank 0 concatenates. Same flags as `glint_xtc.py`, both eras.
+Without `--cell` the ranks take one consensus vote: rank 0 pools the blind hypotheses of every rank, votes
+once, logs the cell (or the refusal) and broadcasts it, so the cell does not depend on the number of ranks.
+The vote runs on rank 0 alone and the other ranks wait for it. Its cost grows faster than the number of
+frames, as in a 1-rank run, so pass `--cell` when the cell is known.
+If one rank raises, the wrapper aborts the whole job so the others do not wait for it:
 
 ```bash
 # -n = ranks = event shards. Give each rank ONE GPU so its peak-find + index (and, for xtc2, the
@@ -47,10 +53,18 @@ srun -n 8 --gpus-per-task=1 python glint_xtc_mpi.py --exp <exp> --run <run> --zd
 ```
 
 The global event index is written into each chunk, so per-rank chunks never collide and the merge is a
-plain header-once concatenation. GPU pinning: if the launcher already gives each rank one device
-(`--gpus-per-task=1` / `--gpu-bind`), the wrapper leaves it alone; otherwise pass `--gpus-per-node N`
-and each rank is pinned to `local_rank % N` **before** torch/cupy import and before the bridge worker
-spawns (so xtc2's inherited-env worker shares the same GPU). For xtc2 the MPI is only at the conda1
+plain header-once concatenation. GPU placement: the launcher gives each rank its GPU
+(`--gpus-per-task=1` / `--gpu-bind`), and the wrapper **never writes `CUDA_VISIBLE_DEVICES`**. The rank's
+indexer and its reader inherit the same mask and both use its first device. Before reading, every rank
+identifies that device physically (CuPy's PCI bus id; torch's UUID, torch >= 2.5, if CuPy is missing),
+and the wrapper stops with the launch fix if a rank sees no GPU, or if two ranks on a node would use the
+same GPU, unless `--share-gpu` says they share it on purpose. If neither can identify the device, two
+or more such ranks on a node also stop the run unless `--share-gpu`: different mask strings can name the
+same GPU (a UUID and its prefix, an ordinal and a UUID), so masks are not compared. Rank 0 logs every rank's hostname, mask
+and GPU. The reader's own device is inferred from the inherited mask, not checked separately. `--gpus-per-node` / `GLINT_GPUS_PER_NODE`, which
+used to rewrite the mask, are removed and now exit with that fix. A rewrite after `import mpi4py` moves the
+rank only if MPI has not already initialized CUDA; that held in GLINT's conda1 envs but not in psana2-gpu's
+(lcls2#175, now superseded by lcls2#187, which keeps the same contract). Hardware check: `placement_validation/` (S3DF job 40623083). For xtc2 the MPI is only at the conda1
 level — each rank calls its own conda2 bridge worker with its shard, so there is no MPI inside conda2.
 
 ### Related: the online/streaming counterpart (LCLStreamer)
@@ -94,7 +108,12 @@ device-resident streaming driver at network scale.
 - **Sharding + merge** `test_shard.py`: round-robin ownership is a disjoint + complete + balanced
   partition (nranks 1–64); the stream merge keeps one header + every chunk, tolerates empty shards, and
   preserves global event ids — all psana/MPI/GPU-free.
-- **envbridge** (its home): conda1 numpy 1.26 ↔ conda2 numpy 2.3, float64 bit-exact.
+- **One cell per run** `../test_mpi_one_cell.py`: a blind run on 8 ranks writes the same chunks as 1 rank, and a
+  rank that raises aborts the job. The ranks are threads with a stand-in communicator. Under real MPI (S3DF,
+  17 Dec 2026, 480 synthetic frames) 8 ranks gave the cell, the support and the indexed count of 1 rank.
+- **envbridge** `test_envbridge_local.py`: codec, transport, worker, error propagation, the PYTHONPATH
+  regression and the call timeout, in one env. Cross-env (checked in drp-benchmarks): conda1 numpy
+  1.26 ↔ conda2 numpy 2.3, float64 bit-exact.
 
 ## The real-data gate — xtc2 VALIDATED, xtc1 pending
 

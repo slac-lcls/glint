@@ -200,6 +200,93 @@ def test_known_perframe_retry_relabels_back_to_the_reference_order():
     assert drv.stats()["n_cascade_by_arm"] == {"known_perframe": 1}
 
 
+def test_setting_incompatible_blind_candidates_do_not_stop_the_cascade():
+    """A same-lattice candidate can pass the 5% live comparison but fail the stricter reference
+    setting check. N-best must continue, and the known-cell arm must remain available as fallback."""
+    rng = np.random.default_rng(SEED + 30)
+    ref = cell_to_Ar(50.0, 30.0, 32.0, 90, 100.0, 90)
+    near = ref * 1.032
+    assert same_lattice(near, ref), "fixture must pass the same-lattice tolerance"
+    assert sd._rebase_like(near, ref) is None, "fixture must fail reference-setting compatibility"
+    q = frame_on(ref, rng)
+
+    def driver():
+        drv = StreamDriver(ref, PANELS, CLEN, WAVE, (NPX, NPX), dtype=np.uint16, B=8, dmin=DMIN,
+                           use_gpu=False, retry_cascade=True, laue="2/m_uab")
+        drv._fits = lambda q, M: same_lattice(M, ref)
+        return drv
+
+    drv = driver()
+    drv._blind_index = lambda q, k: [(near.copy(), 1.0), (ref.copy(), 0.9)]
+    calls = _instrument(drv)
+    _load(drv, [q])
+    drv.flush()
+    assert calls == [(0, 0)], f"the compatible second candidate should be integrated: {calls}"
+    assert drv.stats()["n_cascade_by_arm"] == {"blind_nbest_k10": 1}
+    assert drv.stats()["n_setting_refused"] == 1, \
+        "this statistic counts rejected candidate/reference-setting checks, even when rescued"
+
+    drv = driver()
+    order = np.argsort(np.linalg.norm(ref, axis=0), kind="stable")
+    drv._blind_index = lambda q, k: [(near.copy(), 1.0)]
+    drv._known_perframe = lambda q, Mc: ref[:, order].copy()
+    calls = _instrument(drv)
+    _load(drv, [q])
+    drv.flush()
+    assert calls == [(0, 0)], f"the known-cell fallback should rescue the frame: {calls}"
+    assert drv.stats()["n_cascade_by_arm"] == {"known_perframe": 1}
+
+
+def test_ambiguous_blind_candidate_leaves_the_known_cell_arm_free():
+    """An ambiguous setting is no match: the frame goes on to the known-cell arm, and is counted."""
+    ref = cell_to_Ar(50.0, 30.0, 32.0, 90, 90.5, 90)
+    midway = cell_to_Ar(50.0, 30.0, 32.0, 90, 90.0, 90)
+    assert same_lattice(midway, ref) and sd._rebase_like(midway, ref) is None
+    drv = StreamDriver(ref, PANELS, CLEN, WAVE, (NPX, NPX), dtype=np.uint16, B=8, dmin=DMIN,
+                       use_gpu=False, retry_cascade=True, laue="2/m_uab")
+    drv._fits = lambda q, M: same_lattice(M, ref)
+    order = np.argsort(np.linalg.norm(ref, axis=0), kind="stable")
+    drv._blind_index = lambda q, k: [(midway.copy(), 1.0)]
+    drv._known_perframe = lambda q, Mc: ref[:, order].copy()
+    _load(drv, [frame_on(ref, np.random.default_rng(SEED + 33))])
+    drv.flush()
+    st = drv.stats()
+    assert st["n_cascade_by_arm"] == {"known_perframe": 1} and st["n_setting_ambiguous"] == 1, st
+
+
+def test_rebased_candidate_must_still_pass_the_fit_gate():
+    """The componentwise fit gate is basis-dependent, so check the reference-setting result too."""
+    ref = cell_to_Ar(10.0, 30.0, 100.0, 90.0, 110.0, 90.0)
+    drv = StreamDriver(ref, PANELS, CLEN, WAVE, (NPX, NPX), dtype=np.uint16, B=8, dmin=DMIN,
+                       use_gpu=False, retry_cascade=True, laue="2/m_uab")
+    candidate = ref @ np.array([[1, 0, 3], [0, 1, 0], [0, 0, 1]], float)
+    drv._fits = lambda q, M: np.allclose(M, candidate)
+    assert drv._rescue_matrix(np.zeros((1, 3)), candidate, ref, drv.grid) == (None, False)
+
+
+def test_smaller_candidate_is_refused():
+    """A candidate of 1/2, 1/3 or 1/4 the reference volume is a superlattice. Its peaks cannot tell the
+    metric-equal index-n sublattices apart (the index-2 alias case), so neither the cascade nor the
+    watchdog may rebase it into the reference and integrate it, whatever the header says."""
+    ref = cell_to_Ar(50.0, 30.0, 32.0, 90.0, 100.0, 90.0)
+    rng = np.random.default_rng(SEED + 32)
+    for T in (np.diag([0.5, 1, 1]), np.diag([1, 0.5, 1]), np.diag([1 / 3, 1, 1]),
+              np.array([[0.5, 0.5, 0], [-0.5, 0.5, 0], [0, 0, 1]])):
+        small = ref @ T
+        assert sd._rebase_like(small, ref) is None
+        for sym in (None, dict(lattice_type="monoclinic", centering="P", unique_axis="b"),
+                    dict(lattice_type="monoclinic", centering="C", unique_axis="b")):
+            for retry_cascade, adaptive_relock in ((True, False), (False, True)):
+                drv = StreamDriver(ref, PANELS, CLEN, WAVE, (NPX, NPX), dtype=np.uint16, B=8, dmin=DMIN,
+                                   use_gpu=False, retry_cascade=retry_cascade,
+                                   adaptive_relock=adaptive_relock, laue="2/m_uab", stream_symmetry=sym)
+                drv._blind_index = lambda q, k, small=small: [(small.copy(), 0.9)]
+                drv._fits = lambda q, M, small=small: same_lattice(M, small)   # only the candidate fits
+                _load(drv, [frame_on(small, rng)])
+                drv.flush()
+                assert drv.n_indexed == 0, (T.round(3).tolist(), sym, retry_cascade)
+
+
 def test_wrong_lattice_candidate_is_refused():
     """A blind candidate can FIT a frame and still be the wrong lattice. Accepting it would add a
     different crystal's reflections to this cell's merge -- corruption, not a recovered frame."""
@@ -419,6 +506,10 @@ def test_default_off_touches_nothing():
 
 TESTS = (test_fixture_is_a_real_gate_failure, test_flag_off_frame_is_missed,
          test_flag_on_frame_indexed_exactly_once, test_arms_are_complementary,
+         test_setting_incompatible_blind_candidates_do_not_stop_the_cascade,
+         test_ambiguous_blind_candidate_leaves_the_known_cell_arm_free,
+         test_rebased_candidate_must_still_pass_the_fit_gate,
+         test_smaller_candidate_is_refused,
          test_wrong_lattice_candidate_is_refused, test_unrescued_frame_still_reaches_the_miss_buffer,
          test_watchdog_reuses_the_cascade_blind_solve,
          test_one_blind_solve_even_when_the_fanout_raises,

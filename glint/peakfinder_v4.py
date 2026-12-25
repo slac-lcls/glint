@@ -63,7 +63,12 @@ def _scatter_max(xp, rows, values, n):
 # the statistic needs, and fp64 is half rate on A100 (and ~1/32-1/64 on fp32-strong cards) -- which
 # matters because peakfind is the largest single stage of the device-resident pipeline.
 #
-# DO NOT simply change `double` to `float` here. The variance is sq/nn - mu*mu, a difference of two
+# The variance is sq/nn - mbar*mbar with mbar the ACCUMULATOR-precision mean. It used to square `mu`, the
+# mean already rounded to float, which costs ~2*mu*ulp(mu): ~12% of the variance at a 2000 ADU background with
+# sigma 1, and at 8000 / sigma 1 it clamped 38% of rings to zero, so their pixels could never be peaks. The
+# fp64 sums hid nothing; the rounding was after them (review 2026-12, test_peakfinder_mask.py part F).
+#
+# DO NOT simply change `double` to `float` here. The variance is sq/nn - mbar^2, a difference of two
 # O(mu^2) quantities recovering an O(sigma^2) one; at a realistic pedestal (mu~2000 ADU, sigma~20)
 # that burns ~4 of fp32's ~7 digits. MEASURED on an A100: a naive fp32 leaves `grow` bit-identical at
 # 10 and 500 ADU but flips 1/3/5/7/16 pixels at 2000-8000 ADU, growing with pedestal and frame size --
@@ -96,7 +101,6 @@ def _pfv4_source(fp32):
                 else ("double", "(g>0 ? (double)I[j] : 0.0)"))
     shift = "float K=0.0f; int haveK=0;" if fp32 else ""
     unshift = " + K" if fp32 else ""
-    variance = "mbar*mbar" if fp32 else "(double)mu*mu"
     return FINITE_MACRO + r"""
         extern "C" __global__ void pfv4_stats(const float* I, const float* good, int H, int W, int r, int lmr,
             float thr_low, float thr_high, float min_sig, float abs_thr, float sig_floor,
@@ -125,12 +129,12 @@ def _pfv4_source(fp32):
           for(int dy=-lmr; dy<=lmr && islm; ++dy){ int y=yy+dy; if(y<0||y>=H) continue;
             for(int dx=-lmr; dx<=lmr; ++dx){ int x=xx+dx; if(x<0||x>=W) continue;
               int j=y*W+x; if(good[j]>0.5f && GLINT_FINITE(I[j]) && I[j] > Ic){ islm=0; break; } } }
-          snr[idx]=sn; sub[idx]= sb>0.0f? sb:0.0f; var[idx]=vv;
+          snr[idx]=sn; sub[idx]= (valid && sb>0.0f)? sb:0.0f; var[idx]=vv;   // finite wherever I is not
           grow[idx] = (valid && sn > thr_low) ? 1 : 0;
           seed[idx] = (valid && sn > thr_high && islm && sb > abs_thr) ? 1 : 0;
         }""".replace("__ACC__", acc).replace("__G__", "(GLINT_FINITE(I[j]) ? good[j] : 0.0f)") \
             .replace("__VAL__", val).replace("__SHIFT__", shift).replace("__UNSHIFT__", unshift) \
-            .replace("__MEAN_SQ__", variance)
+            .replace("__MEAN_SQ__", "mbar*mbar")
 
 
 _PFV4 = {}
@@ -373,7 +377,7 @@ class PeakFinderV4:
         seed = valid & (snr > p["thr_high"]) & islm
         if p["abs_thr"] > 0:
             seed = seed & (sub > p["abs_thr"])
-        return snr, xp.clip(sub, 0.0, None), sig * sig, grow, seed
+        return snr, xp.where(valid, xp.clip(sub, 0.0, None), 0.0), sig * sig, grow, seed
 
     def find(self, image, _force_ccl=None):
         xp = self._xp; ndi = self._ndi; H, W = self.H, self.W; p = self.p

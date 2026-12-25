@@ -20,6 +20,7 @@ from functools import partial
 from glint.glint_fast import GATE_FRAC, GATE_MIN, index_blind_fast, index_blind_nbest, load, matched_strict
 from glint.replica_gpu import index_known_gpu_cell
 from glint.multishot import consensus_cell, group_medoid, same_lattice
+from glint.running_consensus import refusal_reason
 # The pooled-vote acceptance gate (min_frac / min_lead, env-overridable) LIVES in glint.multishot
 # next to consensus_cell, so torch-free code can read it; re-exported here because callers and
 # experiments/test_consensus_gate.py import it from this module (and rebind it here for A/Bs --
@@ -127,6 +128,9 @@ def gate_results(results, frames, gate="none", floor=None):
 
 # hybrid_index(select=...): how each frame's registration is chosen among its consensus-consistent candidates.
 SELECTS = ("first", "matched")
+# hybrid_index(rescue=...): how the frames without a consensus-consistent N-best cell get their known-cell search.
+RESCUES = ("frame", "batch")
+RESCUE_BATCH = 120          # frames per GPU batch for rescue="batch" (replica_gpu_batch.index_fused, its B)
 
 
 def _escalation_config(escalate):
@@ -163,8 +167,16 @@ def _escalation_config(escalate):
         cfg[key] = int(v)
     return cfg
 
+def _frame_meta(meta):
+    """What a result keeps of its images[i] entry: the frame's name, and the distance it was read at when the
+    front end gives one, so that the stream writers state that distance for frames with no crystal too. None (the
+    front end could not read it) is kept as None, and the writers then state no distance."""
+    return {k: meta[k] for k in ("image", "event", "clen_m") if k in meta}
+
+
 def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, cascade=None,
-                 alias_gate=None, triage_topk=None, escalate=None, select="first", laue=None):
+                 alias_gate=None, triage_topk=None, escalate=None, select="first", laue=None,
+                 alias_fold=False, vote=None, rescue="frame"):
     """Fully-blind hybrid. (1) N-BEST blind-index every frame (top-`nbest` distinct cells, not just
     argmax). (2) consensus over the POOLED N-best hypotheses (aliases scatter, truth clusters ->
     sturdier cell). (3) per frame pick the highest-scored N-best cell consistent with the consensus
@@ -194,10 +206,37 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
     known-cell search runs on EVERY frame and the frame keeps whichever consensus-consistent candidate (its
     N-best cells, then the known-cell fit) matches the most peaks (matched_strict; ties keep that order). On
     the cxidb-17 480 set this took 366 to 370 (exp/joint-ceiling RESULTS.md, "ADMM-lite round 0"); see
-    experiments/select_matched/ for the preregistered check. It costs one known-cell search per frame."""
+    experiments/select_matched/ for the preregistered check. It costs one known-cell search per frame.
+
+    `rescue` chooses the engine of step (4) under select="first". "frame" (the default): index_known_gpu_cell on
+    each missed frame, one at a time. "batch": all missed frames go through replica_gpu_batch.index_fused in batches
+    of RESCUE_BATCH. A run with many missed frames gets faster, because the per-frame engine spends most of its
+    time on launches. The two engines search differently, so they index about the same number of frames and not
+    exactly the same ones. A frame's result does not depend on the batch it lands in. select="matched" keeps its own
+    per-frame search, so it cannot be combined with rescue="batch".
+
+    `vote` replaces the consensus of step (2) for a caller that holds only part of the run's frames
+    (experiments/xtc_bridge/glint_xtc_mpi.py: one shard per MPI rank). It is called once, as
+    vote([(event, cell), ...], n_frames) with this call's pooled hypotheses and its number of frames, and returns
+    (Mc or None, support, n_pool, n_voters, consensus_detail) for the whole run; n_voters is the frames that
+    voted. Distributed callers must supply `images` with globally unique `event` values whose sort order is the
+    run's frame order; the default event numbers are shard-local. It is not called when Mc_known is given.
+    The triage, alias and escalation options depend on this call's own frames or frame numbers, so they cannot be
+    combined with it."""
     if select not in SELECTS:
         raise ValueError(f"hybrid_index(select=...): one of {SELECTS}, got {select!r}")
+    if rescue not in RESCUES:
+        raise ValueError(f"hybrid_index(rescue=...): one of {RESCUES}, got {rescue!r}")
+    if rescue == "batch" and select != "first":
+        raise ValueError('hybrid_index(rescue="batch") needs select="first": select="matched" runs its own '
+                         'known-cell search on every frame')
+    if alias_fold and alias_gate is None:
+        raise ValueError("hybrid_index(alias_fold=True) needs an alias_gate to decide the pairs")
+    if vote is not None and (triage_topk or alias_gate is not None):
+        raise ValueError("hybrid_index(vote=...) cannot be combined with triage_topk or alias_gate")
     esc_cfg = _escalation_config(escalate)
+    if vote is not None and esc_cfg is not None:
+        raise ValueError("hybrid_index(vote=...) cannot be combined with escalate")
     # Drop NaN/inf and zero-length rows (glint.geom.q_rows_ok) once, here, so the N-best, the rescue, the
     # gates and the written peaks all see the same rows. One NaN row (a peak on no .geom panel, kept by the
     # --images route) used to make both searches return nothing and the frame was dropped without a word
@@ -213,10 +252,14 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
     top1 = [nb[0][0] if nb else None for nb in NB]
     n_blind = sum(1 for nb in NB if nb)
 
-    n_pool = n_refine = 0
+    n_pool = n_refine = n_voters = 0
+    consensus_detail = {}              # filled by the vote; the known-cell path leaves it empty
     vote_idx = list(range(n))          # bound on BOTH branches; the known-cell path never votes
     if Mc_known is not None:
         Mc, support = np.asarray(Mc_known, float), -1
+    elif vote is not None:                                       # the caller votes over every shard's hypotheses
+        Mc, support, n_pool, n_voters, consensus_detail = vote(
+            [(images[i]["event"], c) for i in vote_idx for c, _ in NB[i]], n)
     else:                                                        # consensus over the POOLED hypotheses
         # TRIAGE (opt-in). The streaming path votes over the top-`warm_topk` frames by peak count
         # (warmup_batch); this path has always pooled EVERY frame, which is the worse position to be
@@ -235,14 +278,40 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
             from glint.warmup_batch import triage_order            # the SAME selector streaming uses
             vote_idx = triage_order([len(q) for q in frames], int(triage_topk), floor=1)
         pool = [c for i in vote_idx for c, _ in NB[i]]
+        pool_fid = [i for i in vote_idx for _ in NB[i]]       # which frame each hypothesis came from
         # A bare min_support=3 is an ABSOLUTE floor, and this pool is not a fixed size: it is
         # n_frames x nbest. At 120 frames that is 360 hypotheses; at 2200 it is ~6300, where a
         # 23-cluster (0.4% of the pool) clears 3 by chance and every downstream frame then gets
         # rescued onto that wrong cell -- observed on mfxx49820 r0016, which reported "95% indexed"
         # against a doubled-c lattice. Gate on the SHARE of the pool and on the margin over the
         # runner-up as well. Both are no-ops on the small-N regime the benchmarks use.
-        Mc, support = consensus_cell(pool, min_frac=CONSENSUS_MIN_FRAC, min_lead=CONSENSUS_MIN_LEAD)
-        n_pool = len(pool)
+        Mc, support = consensus_cell(pool, min_frac=CONSENSUS_MIN_FRAC, min_lead=CONSENSUS_MIN_LEAD,
+                                     detail=consensus_detail)
+        n_pool, n_voters = len(pool), len(vote_idx)
+        # OPT-IN (alias_fold=True): a refusal whose ONLY failed test is the runner-up ratio may be a
+        # lattice tied with its own index-2 relative on the same frames -- one population split in two
+        # groups because the vote groups by volume. glint.alias_fold asks the alias gate which of the
+        # pair is the lattice, drops the other, and re-applies the same acceptance rule. Default off:
+        # without it this path is unchanged.
+        if alias_fold and Mc is None and consensus_detail.get("failed") == ["min_lead"]:
+            from glint.alias_fold import fold_alias_relatives
+            Mf, sf, fold_info = fold_alias_relatives(
+                pool, pool_fid, frames, alias_gate, min_frac=CONSENSUS_MIN_FRAC,
+                min_lead=CONSENSUS_MIN_LEAD)
+            consensus_detail["alias_fold"] = fold_info
+            if fold_info.get("dropped"):
+                # The post-fold vote is now the decision: keep the first vote's verdict under "vote"
+                # and refresh what the report reads, so a refusal (here, or by the alias gate below)
+                # is described by the vote that was actually taken (Copilot review of #281).
+                consensus_detail["vote"] = {k: consensus_detail.get(k) for k in
+                                            ("failed", "support", "runner", "cell", "runner_cell")}
+                consensus_detail.update(
+                    failed=[] if Mf is not None else list(fold_info["failed"]),
+                    support=fold_info["support"], runner=fold_info["runner"],
+                    cell=fold_info["cell"], runner_cell=fold_info["runner_cell"])
+                support = sf
+            if Mf is not None:
+                Mc, support = Mf, sf
         # TRIAGE-THEN-REFINE. Deciding on 32 frames and REPORTING a cell derived from 32 frames are
         # separate choices, and only the first needs to be small. Measured on mfxx49820 r0016 with
         # the good geometry: the triaged vote's cell came out 37.9/79.6/81.0 against the full vote's
@@ -293,6 +362,7 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
                 Mc = alias_gate.confirm_frames(Mc, voters)       # may return a tighter alias, or None
 
     results = []; n_idx = n_resc = n_nb = n_kc = n_swap = 0
+    to_rescue = []                                               # rescue="batch": the frames step (4) still owes
     for q, nb, t1, meta in zip(frames, NB, top1, images):
         M = None
         if Mc is not None and select == "matched":              # best-matching consistent candidate, KC included
@@ -315,7 +385,9 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
                     M = c
                     n_nb += (c is not t1)                        # recovered via a non-top-1 hypothesis
                     break
-        if M is None and Mc is not None and select == "first":   # cell-general GPU known-cell rescue (ffbidx-style)
+        if M is None and Mc is not None and select == "first" and rescue == "batch":
+            to_rescue.append(len(results))                       # searched after the loop, all in one call
+        elif M is None and Mc is not None and select == "first": # cell-general GPU known-cell rescue (ffbidx-style)
             Mr = index_known_gpu_cell(q, Mc, **kc); n_kc += 1
             if Mr is not None and same_lattice(Mr, Mc):
                 M = Mr; n_resc += 1
@@ -325,7 +397,15 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
             hkl, qin, _ = _hkl(q, M); n_idx += 1
         else:
             hkl, qin = None, q
-        results.append({"image": meta["image"], "event": meta["event"], "M": M, "q": qin, "hkl": hkl})
+        results.append({**_frame_meta(meta), "M": M, "q": qin, "hkl": hkl})
+    if to_rescue:                                                # (4) for rescue="batch"
+        from glint.replica_gpu_batch import index_fused
+        n_kc += len(to_rescue)
+        for i, Mr in zip(to_rescue, index_fused([results[i]["q"] for i in to_rescue], Mc, B=RESCUE_BATCH, **kc)):
+            if Mr is not None and same_lattice(Mr, Mc):
+                hkl, qin, _ = _hkl(results[i]["q"], Mr)
+                results[i].update({"M": Mr, "q": qin, "hkl": hkl})
+                n_idx += 1; n_resc += 1
     n_casc = 0                                                   # (5) optional external cascade on the still-unindexed
     if cascade is not None and Mc is not None:
         resid = [i for i, r in enumerate(results) if r["M"] is None]
@@ -381,11 +461,11 @@ def hybrid_index(frames, images=None, Mc_known=None, warmup=True, nbest=3, casca
     edges = np.round(np.sort(np.linalg.norm(Mc, axis=0)), 1) if Mc is not None else None
     stats = {"n": n, "n_blind": n_blind, "support": support, "edges": edges, "n_nbest": n_nb,
              "n_resc": n_resc, "n_casc": n_casc, "n_idx": n_idx, "Mc": Mc,
-             "select": select, "n_kc_searches": n_kc, "n_select_swaps": n_swap,
+             "select": select, "rescue": rescue, "n_kc_searches": n_kc, "n_select_swaps": n_swap,
              "n_pool": n_pool, "support_frac": (support / n_pool) if n_pool else None,
-             "n_voters": len(vote_idx) if Mc_known is None else 0, "triage_topk": triage_topk,
+             "n_voters": n_voters, "triage_topk": triage_topk,
              "n_refine": n_refine,
-             "consensus_refused": bool(Mc is None and n_pool)}
+             "consensus_refused": bool(Mc is None and n_pool), "consensus_detail": consensus_detail}
     if esc_stats is not None:
         stats.update(esc_stats)
     return results, stats
@@ -409,7 +489,7 @@ def dense_index(frames, images=None, warmup=True):
             hkl, qin, _ = _hkl(q, M); n_idx += 1
         else:
             hkl, qin = None, q
-        results.append({"image": meta["image"], "event": meta["event"], "M": M, "q": qin, "hkl": hkl})
+        results.append({**_frame_meta(meta), "M": M, "q": qin, "hkl": hkl})
     stats = {"n": n, "mode": "dense", "n_blind": n_idx, "support": -1, "edges": None,
              "n_nbest": 0, "n_resc": 0, "n_casc": 0, "n_idx": n_idx, "Mc": None}
     return results, stats
@@ -420,6 +500,28 @@ def _floor_note(stats):
     if fl is None:
         return ""
     return f"; floor {fl[0]:g} n + {fl[1]:g}" + (f" + {fl[2]:g} sqrt(n)" if len(fl) > 2 else "")
+
+
+def _alias_fold_note(stats):
+    """One log line when the opt-in refusal fold ran (hybrid_index(alias_fold=True)), '' when it did not.
+    It says what the fold examined and dropped, so a cell accepted only after a fold is visible in the log."""
+    fold = (stats.get("consensus_detail") or {}).get("alias_fold")
+    if not fold:
+        return ""
+    pairs = fold.get("pairs", [])
+    drops = [p["outcome"] for p in pairs if p["outcome"] in ("relative dropped", "leader dropped")]
+    if not drops:
+        return (f"  alias fold         : ran on the min_lead refusal, {len(pairs)} alias relative(s) considered, "
+                f"none dropped; the refusal stands")
+    what = ", ".join(f"{drops.count(o)} {o}" for o in ("relative dropped", "leader dropped") if o in drops)
+    if not fold.get("accepted"):
+        end = "the vote still refuses"
+    elif stats.get("consensus_refused"):
+        end = "the vote then accepted and the alias gate refused the cell"
+    else:
+        end = "the vote then accepted"
+    return (f"  alias fold         : ran on the min_lead refusal, {len(pairs)} alias relative(s) considered, "
+            f"{what} by the alias gate; {end}")
 
 
 def _written_note(stats):
@@ -445,10 +547,20 @@ def _report(stats, out):
     if stats.get("consensus_refused"):
         # Loud on purpose: this is the run reporting that it does NOT have a cell, and every
         # subsequent frame fell back to its own top-1 rather than being rescued onto a shared one.
-        print(f"  consensus REFUSED  : best cluster {stats['support']}{share} -- below the "
-              f"min_frac/min_lead gate; per-frame top-1 fallback, NO rescue")
+        detail = stats.get("consensus_detail")
+        if detail and detail["failed"]:
+            why = refusal_reason(detail)
+        elif detail:
+            why = "alias gate refused the consensus cell"
+        else:
+            why = "no valid cell in the pool"
+        print(f"  consensus REFUSED  : best cluster {stats['support']}{share} -- {why}; "
+              f"per-frame top-1 fallback, NO rescue")
     else:
         print(f"  consensus cell     : {stats['edges']} A  support {stats['support']}{share}")
+    fold_note = _alias_fold_note(stats)
+    if fold_note:
+        print(fold_note)
     if stats.get("n_nbest"):
         print(f"  N-best recovered   : {stats['n_nbest']} (consensus-consistent non-top-1 hypothesis)")
     if stats.get("select") == "matched":
@@ -501,7 +613,7 @@ def index_known_fast(frames, Mc, batch=32, images=None, laue=None):
             hkl, qin, _ = _hkl(q, M); n_idx += 1
         else:
             M, hkl, qin = None, None, q
-        results.append({"image": meta["image"], "event": meta["event"], "M": M, "q": qin, "hkl": hkl})
+        results.append({**_frame_meta(meta), "M": M, "q": qin, "hkl": hkl})
     stats = {"n": n, "n_idx": n_idx, "mode": "known_fast", "Mc": Mcn,
              "edges": np.round(np.sort(np.linalg.norm(Mcn, axis=0)), 1)}
     return results, stats

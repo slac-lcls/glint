@@ -3,6 +3,116 @@
 Pull-request numbers refer to `slac-lcls/glint`. Measured figures live in `experiments/check_numbers.py --facts` and
 in the pages it guards; this file names what changed, not how much.
 
+## Unreleased
+
+### Known-cell rescue in batches
+- `--rescue batch`, `hybrid_index(rescue="batch")`: the frames the blind search missed get their known-cell search
+  in GPU batches of 120 (`index_fused`) where the default searches them one at a time. A run with many missed
+  frames gets faster. The two engines index about the same number of frames and not exactly the same ones, so the
+  default is unchanged. Not with `--select matched`.
+
+### Detector distance
+- `--images`: a `.geom` `clen` with a unit (`120 mm`, `0.12 m`, also after an HDF5 path) or written per panel is now
+  read. A `clen` that is missing, unreadable, or an HDF5 path absent from the `.cxi` stops the run and names the
+  line. All of these were read as 0.1 m without a message, in peak finding and in `--integrate`. Panels with
+  different `clen` are refused on this route.
+- `--peaks --integrate`: a `.geom` with `clen` only per panel was indexed at that distance and integrated at 0.1 m.
+  Both now use the panel's own value, and the stream header states it.
+  A panel with no `clen` of its own and no global one is integrated at 0 plus its `coffset`, where it was indexed.
+- `--images` and `--peaks`: every chunk of the stream states the `clen` its frame was read at. Without `--integrate`
+  it said 0.15 m, and with it, frames without a crystal did when `clen` is an HDF5 path.
+- `--images` names a `clen` that cannot be read when all frames have too few peaks to index. The run used to end in
+  "no frames". A bad reading on a blank frame of a run that has others to index is counted on stderr.
+- `--images`: a `clen` or `photon_energy` dataset that holds one value as an array is read with any NumPy. NumPy 2.5
+  refuses the conversion that was used, and the run stopped. The same for one value per event stored as a column.
+- `--images --ring-focus` follows a distance that changes from event to event. The mask was made at the first event's.
+- `frames_from_cxi` and `integrate_cxi` compare panels under `clen_scale` when it is given.
+- `--images` and `--peaks` refuse a panel whose `clen` + `coffset` is 0 or not finite, e.g. a `.geom` with neither, or
+  an encoder that reads 0. Every predicted spot then fell on the beam center.
+- `--images --min-peaks 0`: the chunk of a blank frame whose distance could not be read has no
+  `average_camera_length` line. It said 0.15 m.
+
+### Streaming driver
+- `StreamDriver(recurrence_alpha=...)`: an opt-in second lock rule for low-hit-rate runs, where the vote's
+  pool-share gate cannot be met. A cell locks when it recurs as a frame's top blind candidate more often than
+  its own lattice recurs on azimuth-scrambled copies of the same frames, four per frame (`glint.recurrence`). Off by default.
+- The same rule checks a passing cell's finer lattices (index 2-4) before locking, so a supercell does not
+  lock in place of the cell it contains (`recurrence_kw`).
+- With `alias_gate` set, the frames kept for gating a recurrence decision are bounded
+  (`glint.recurrence.RecurrenceEvidence`): the last 1024 frames with a candidate, plus the first 64 voters of
+  each lattice seen on two or more frames, at most 4096 in all, least-supported lattice dropped first.
+
+### Fixed
+- `same_lattice` called two copies of one lattice different when its shortest vectors tie in length (face-centered
+  cubic, rhombohedral with c/a above about 2.45, some body-centered orthorhombic cells), so the known-cell path
+  dropped correctly indexed frames and the consensus split its votes. It now looks for an integer change of basis
+  between the two cells. It also stops matching different lattices that share only their sorted `|cos|`, so a cell
+  with 84 degrees between a and b no longer matches one with 84 degrees between b and c. The same
+  rule is used by the consensus, the streaming lock, the recurrence rule, the alias gate and the fused engine.
+  The known-cell engines run this check on a whole batch at once, with the reference cell reduced once, and the
+  fused engine tries other bases only for the frames that need them. The verdicts are those of `same_lattice`.
+  The consensus vote compares each group with all remaining cells in one step, with the same groups as before.
+- The known-cell engines' setting repair missed frames of a monoclinic cell whose unique axis is the longest, and
+  did not run on such a cell when no Laue class was given. The metric deviation is now relative to each pair of
+  axes, and `KC_SETTING_TOL` (default now 0.005) is on that scale.
+- Peak finding (`peakfinder_v4` default fp64 kernel, `peakfinder9` kernel): the local background variance
+  squared the ring mean after rounding it to float, so on a high background with low noise the variance, the
+  SNR and the peak flags changed with a constant pedestal, and some rings clamped to zero variance. It now uses
+  the accumulator-precision mean. The opt-in shifted fp32 kernel (`PFV4_FP32=1`) was not affected.
+- Both finders write `sub = 0` at pixels that are not valid, so an infinite pixel no longer leaves an infinite
+  `sub`. No peak list changes: `sub` was only summed over valid pixels.
+- `glint_xtc_mpi.py` without `--cell`: each rank voted on its own shard, so ranks could lock different cells or
+  refuse, and the merged stream and the log did not say so. The run now takes one consensus vote over every
+  rank's hypotheses (`hybrid_index(vote=...)`), and rank 0 logs the cell or the refusal. With `--cell` the output
+  is unchanged.
+- A `glint_xtc_mpi.py` rank that raises now aborts the job. Before, the other ranks waited for it.
+- An envbridge worker (the psana 2 reader) now stops when its caller dies during a call. Before, it kept reading, and
+  held its GPU, until the call returned.
+
+## v0.1.1 (2026-10-21)
+
+This is the version cited in the revised manuscript of *Real-time blind indexing by cross-frame consensus*
+(arXiv:2609.07722). The tag points at commit `8143f8d`. The paper names the one result that was made at a
+different commit.
+
+To cite GLINT, use the paper and the software record, DOE CODE doi:10.11578/dc.20261006.1.
+[`CITATION.cff`](https://github.com/slac-lcls/glint/blob/main/CITATION.cff) carries both. The DOE CODE record was
+registered for v0.1.0.
+
+### Blind search
+- A basis that the anneal flattened onto a plane is scored out (#268).
+- `has_cell` also skips a basis whose axes nearly lie in a plane (#267).
+
+### Solution files
+- `write_solution_file` skips a frame with no usable cell. Before, one such frame lost the whole file (#263).
+- With no `--cell` given, every frame of a run is written in one axis setting for triclinic, primitive monoclinic
+  and rhombohedral lattice codes. A base-centered code still needs `--cell` (#265).
+
+### psana2 bridge (`glint_xtc.py`)
+- `--geom` works on psana2, and there is a `--pf8-thr-adu` flag (#271).
+- The stream carries each frame's observed peaks, and the orientation is written in CrystFEL's frame (#272).
+- `--help` exited with an error on a bare `%` in the help text of `--geom`. It is fixed and tested in CI (#257).
+
+### Peak finding and geometry
+- A non-finite q is treated as a masked pixel, so one NaN in the q-map no longer breaks peakfinder8 (#259).
+- The `--images` route applied a global `coffset` from the `.geom` file twice. It now applies it once (#255).
+- The `peakfinder_v4` docstring no longer says it agrees with psalgos `peaks_droplet`. That agreement is not
+  verified (#258).
+- The peak-finder docstrings no longer point at material outside this repository (#261).
+
+### Number guard and CI
+- `check_numbers` computes an exact McNemar p that does not overflow past 1,023 pairs (#270), and it guards the
+  revised manuscript (#262).
+- The PyTorch 1.11 job pins `numpy<2` (#269).
+
+### Documentation
+- README, `CITATION.cff` and the changelog carry the DOE CODE DOI, the authors and an ORCID (#252, #253, #254).
+- `STATUS` records which lcls2 release has lcls2#163 (#260).
+
+### Known at this tag
+- `pyproject.toml` and `CITATION.cff` at this commit still say 0.1.0.
+- The CI run on the tag fails in the PyTorch 1.11 job. The cause is the runner image, and `main` has the fix.
+
 ## v0.1.0 — 2026-10-06
 
 The state of the code behind *Real-time blind indexing by cross-frame consensus* (arXiv:2609.07722) and the first

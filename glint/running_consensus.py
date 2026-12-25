@@ -12,7 +12,7 @@ Locking is what flips the driver from blind indexing (~26 ms/frame) to the batch
 rescue path (~0.21 ms/frame at the driver's default B=64; 0.17 at B=120).
 
 Equivalence, and its EXPIRY DATE: feed every frame, then ``verdict(gap=0)`` returns the same
-max-weight group as ``consensus_cell`` -- same ``reduced_params`` fingerprint, same (rtol, ctol,
+max-weight group as ``consensus_cell`` -- same ``reduced_cell`` fingerprint, same (rtol, ctol,
 vtol) tolerances -- but only under BOTH ``GLINT_CONSENSUS_STABLE=0`` (so the batch path also groups
 in arrival order) AND ``merge=False`` (so this path does too). Under the default the batch path
 seeds from the densest neighbourhood (glint#102) and the two can return DIFFERENT winners on the
@@ -61,7 +61,7 @@ are one lattice the arrival order split, so they are folded together. It is NOT 
 match cannot short-circuit the way first-match-wins did, so ``_candidates`` scans the whole group
 set. The scan is one vectorised numpy expression over parallel fingerprint arrays rather than a
 Python loop, which is what keeps the cost bounded -- 147 us/hypothesis against 121 for the
-short-circuit path at ~700 groups, most of the remaining gap being the ``reduced_params`` call both
+short-circuit path at ~700 groups, most of the remaining gap being the ``reduced_cell`` call both
 paths already pay (it was 328 us before the arrays). Memory is a 3x3 matrix plus a fingerprint per
 hypothesis (each group keeps its members -- see REPRESENTATIVE AFTER A MERGE), well under a megabyte
 for the few thousand hypotheses a run pools. It fixes the failure this path was losing to. Measured on a real
@@ -113,7 +113,7 @@ cxidb frames -> median 6 frames to lock, 0/400 false-locks over random streaming
 at sigma~=0.0015 needs gap 3, and sigma>=0.0020 correctly refuses.
 """
 import numpy as np
-from .lattice import reduced_params
+from .lattice import reduced_cell, same_angles
 
 DEF_RTOL, DEF_CTOL, DEF_VTOL = 0.05, 0.06, 0.10          # == consensus_cell defaults
 
@@ -169,16 +169,50 @@ def consensus_accept(win, runner, n_pool, min_support=3, min_frac=0.0, min_lead=
     buys is the bulk: r0016's locks sit at a MEDIAN pool of 2480. 48 is already too low (5 of 400
     clean orders diverge); 72 and 96 are both bit-identical.
     """
+    return not consensus_failed_tests(win, runner, n_pool, min_support, min_frac, min_lead, min_gap,
+                                      pool_switch)
+
+
+def consensus_failed_tests(win, runner, n_pool, min_support=3, min_frac=0.0, min_lead=1.0, min_gap=0,
+                           pool_switch=0):
+    """Names of the tests `consensus_accept` fails, in its order; empty means accepted.
+
+    This is the rule itself, so a log line built from it cannot disagree with the decision.
+    """
+    failed = []
     if win < min_support:
-        return False
+        failed.append("min_support")
     scale_tests = n_pool >= pool_switch if pool_switch > 0 else True
     if scale_tests and min_frac > 0.0 and win < min_frac * n_pool:
-        return False
+        failed.append("min_frac")
     if scale_tests and min_lead > 1.0 and runner > 0 and win < min_lead * runner:
-        return False
+        failed.append("min_lead")
     if min_gap > 0 and (win - runner) < min_gap:
-        return False
-    return True
+        failed.append("min_gap")
+    return failed
+
+
+def _fmt_cell(edges):
+    return "/".join(f"{x:.1f}" for x in edges) + " A"
+
+
+def refusal_reason(detail):
+    """One line saying which tests refused a cluster, from `consensus_cell(..., detail=)`."""
+    win, runner, n_pool = detail["support"], detail["runner"], detail["n_valid"]
+    parts = []
+    for name in detail["failed"]:
+        if name == "min_support":
+            parts.append(f"min_support: {win} < {detail['min_support']}")
+        elif name == "min_frac":
+            parts.append(f"min_frac: share {100 * win / n_pool:.1f}% < {100 * detail['min_frac']:.1f}%")
+        elif name == "min_lead":
+            parts.append(f"min_lead: lead {win / runner:.2f} < {detail['min_lead']:.2f}")
+        elif name == "min_gap":
+            parts.append(f"min_gap: gap {win - runner} < {detail['min_gap']}")
+    head = f"cluster at {_fmt_cell(detail['cell'])}; failed " + ", ".join(parts)
+    if detail.get("runner_cell") is None:
+        return head + "; no runner-up"
+    return head + f"; runner-up {runner} at {_fmt_cell(detail['runner_cell'])}"
 
 
 class RunningConsensus:
@@ -223,7 +257,7 @@ class RunningConsensus:
         lg, cg, dg = g[1], g[2], g[3]
         return (abs(d - dg) <= self.vtol * (0.5 * (d + dg))
                 and bool(np.all(np.abs(l - lg) <= self.rtol * (0.5 * (l + lg))))
-                and bool(np.all(np.abs(c - cg) <= self.ctol)))
+                and same_angles(l, c, lg, cg, self.rtol, self.ctol))
 
     def _grow(self):
         cap = self._dets.size
@@ -264,9 +298,9 @@ class RunningConsensus:
         if not n:
             return ()
         dv = self._dets[:n]; lv = self._lens[:n]; cv = self._cos[:n]
-        return np.nonzero((np.abs(d - dv) <= self.vtol * (0.5 * (d + dv)))
-                          & np.all(np.abs(l - lv) <= self.rtol * (0.5 * (l + lv)), axis=1)
-                          & np.all(np.abs(c - cv) <= self.ctol, axis=1))[0]
+        i = np.nonzero((np.abs(d - dv) <= self.vtol * (0.5 * (d + dv)))
+                       & np.all(np.abs(l - lv) <= self.rtol * (0.5 * (l + lv)), axis=1))[0]
+        return i[same_angles(l, c, lv[i], cv[i], self.rtol, self.ctol)] if len(i) else i
 
     @staticmethod
     def _member_arrays(members):
@@ -289,9 +323,9 @@ class RunningConsensus:
         ``_member_arrays``; the two are exactly equivalent, and the merge loop passes the triple."""
         lm, cm, dm = (members if isinstance(members, tuple) and len(members) == 3
                       else self._member_arrays(members))
-        return int(np.count_nonzero((np.abs(dm - d) <= self.vtol * (0.5 * (dm + d)))
-                                    & np.all(np.abs(lm - l) <= self.rtol * (0.5 * (lm + l)), axis=1)
-                                    & np.all(np.abs(cm - c) <= self.ctol, axis=1)))
+        i = np.nonzero((np.abs(dm - d) <= self.vtol * (0.5 * (dm + d)))
+                       & np.all(np.abs(lm - l) <= self.rtol * (0.5 * (lm + l)), axis=1))[0]
+        return int(np.count_nonzero(same_angles(l, c, lm[i], cm[i], self.rtol, self.ctol))) if len(i) else 0
 
     def add(self, M):
         """Add ONE candidate cell (3x3 basis, columns a,b,c) to the running histogram.
@@ -310,7 +344,7 @@ class RunningConsensus:
         scan cost. ``merge=False`` restores the pre-fix first-match-wins behaviour exactly.
         """
         M = np.asarray(M, float)
-        l, c = reduced_params(M); d = abs(np.linalg.det(M))
+        l, c = reduced_cell(M); d = abs(np.linalg.det(M))
         self.npool += 1                                   # the denominator min_frac needs
         if not self.merge:
             for g in self.groups:

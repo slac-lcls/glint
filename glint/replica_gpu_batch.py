@@ -18,8 +18,8 @@ os.environ.setdefault("OMP_NUM_THREADS", "1"); os.environ.setdefault("CDIRS", "1
 import numpy as np, torch
 from glint.replica_gpu import (DIRS, TRIML, TRIMH, DELTA, NC, NANG, AXIS0_DEDUP_COS, _axes_from_cell,
                                _third_axis, _fib_halfsphere, _azimuth_grid, _depth, _canonical_laue,
-                               _both_hands, _ref_setting, _ref_settings)
-from glint.multishot import same_lattice
+                               _both_hands, _ref_setting, _ref_settings, _setting_step)
+from glint.multishot import same_lattice_many
 from glint.geom import clean_frames
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -168,11 +168,32 @@ def _adaptive_dirs(Mc, qmax):
 
 
 def pad(frames, Pmax):
-    F = len(frames); Q = torch.zeros(F, Pmax, 3, dtype=FP, device=DEV)
-    m = torch.zeros(F, Pmax, dtype=torch.bool, device=DEV)
-    for i, f in enumerate(frames):
-        k = len(f); Q[i, :k] = torch.as_tensor(np.asarray(f, float), dtype=FP, device=DEV); m[i, :k] = True
-    return Q, m
+    """Stack frames into (F, Pmax, 3) + a validity mask, building the block on the HOST and copying once.
+
+    This was a Python loop with one host-to-device copy and two indexed device writes PER FRAME. At the
+    batch sizes _gpu_stage uses that loop dominated the stage: see experiments/bench_pad.py, which times
+    this function against the per-frame version it replaces and checks the two agree bit for bit.
+
+    Output is IDENTICAL to the per-frame loop, not merely close: the same float64 inputs are rounded to
+    FP once each, and float64 -> FP is round-to-nearest wherever it happens. bench_pad.py asserts that on
+    ragged, empty, zero-length and single-frame batches.
+
+    The staging block is allocated in FP rather than float64: no measurable difference in time, and it
+    halves the transient host buffer, which matters once B x Pmax is large."""
+    F = len(frames)
+    n = np.fromiter((len(f) for f in frames), dtype=np.int64, count=F)
+    np_fp = torch.empty(0, dtype=FP).numpy().dtype
+    Q = np.zeros((F, Pmax, 3), np_fp)
+    total = int(n.sum())
+    if total:
+        # scatter every frame's rows in one assignment: a row index per peak, and the peak's index
+        # within its own frame (a running offset subtracted from a flat arange).
+        rows = np.repeat(np.arange(F), n)
+        cols = np.arange(total) - np.repeat(np.cumsum(n) - n, n)
+        # no reshape: a frame that is not (k, 3) must still fail, as it did on the per-frame write
+        Q[rows, cols] = np.concatenate([np.asarray(f, float) for f in frames if len(f)])
+    m = np.arange(Pmax)[None, :] < n[:, None]
+    return torch.as_tensor(Q, dtype=FP, device=DEV), torch.as_tensor(m, device=DEV)
 
 
 def obj_b(V, Q, m):                                   # V:(F,K,3) Q:(F,P,3) m:(F,P)
@@ -307,15 +328,13 @@ def _gpu_stage(frames, Mc, topa=8, nc=None, full_grid=False, laue=None, qf=None)
 
 
 def _cpu_stage(best, pol, mp, mainb, Mc):
-    """Host tail: D2H copy + the per-frame same_lattice(Buerger) guard choosing polished vs
-    pre-polish cell. Pure host work (~25% of wall) that blocks nothing on the GPU."""
-    bn = best.cpu().numpy(); pn = pol.cpu().numpy(); mpv = mp.cpu().numpy(); mbv = mainb.cpu().numpy()
-    Mcn = np.asarray(Mc, float); out = []
-    for i in range(len(bn)):
-        if mpv[i] >= mbv[i] and same_lattice(pn[i], Mcn):
-            out.append(pn[i])
-        else:
-            out.append(bn[i])
+    """Host tail: D2H copy + the same_lattice (Buerger) guard choosing polished vs pre-polish cell per frame, on the
+    whole batch at once. Pure host work that blocks nothing on the GPU."""
+    bn = best.cpu().numpy(); pn = pol.cpu().numpy()
+    use = np.flatnonzero(mp.cpu().numpy() >= mainb.cpu().numpy())
+    out = list(bn)
+    for i in use[same_lattice_many(pn[use], np.asarray(Mc, float))]:
+        out[i] = pn[i]
     return out
 
 
@@ -345,10 +364,10 @@ def index_known_gpu_cell_batch(frames, Mc, topa=8, nc=None, full_grid=False, lau
 
 
 def _settle(res, Mc, laue=None):
-    """replica_gpu._ref_setting on every frame, for the cells that take the two-handed seed (s4-01). Applied
+    """replica_gpu._ref_setting on every frame, for the cells _setting_step names (s4-01). Applied
     after _cpu_stage, which the fused kernels replace with their own (fused_kernels.patch(cpu=True))."""
     L, c01, c02, c12, _ = _axes_from_cell(Mc)
-    return _ref_settings(res, Mc) if _both_hands(float(L[2]), c01, c02, c12, laue) else res
+    return _ref_settings(res, Mc) if _setting_step(float(L[2]), c01, c02, c12, laue) else res
 
 
 def index_known_deep_batch(frames, Mc, topa, nc, full_grid=True, budget=12000, return_errors=False, laue=None):

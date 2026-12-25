@@ -10,6 +10,7 @@ passed the research bar).
 PART 2 -- BENEFIT, on a synthetic sample change at the DENSE peak count that defeated the count gate:
 cell-B frames were collecting a median 84 chance inliers against cell A, clearing every count gate,
 so nothing missed and no relock could ever fire. Does the fraction restore detection?
+The driver starts locked to cell A, so only the miss and the relock are measured (see part2).
 
   python test_inlier_frac_gate.py
 """
@@ -109,9 +110,15 @@ def part2():
     tss.NPEAKS = 10 ** 6                      # DISABLE subsampling -> the dense regime that failed
     imgs = frames_for(CELL_A, 40, 11) + frames_for(CELL_B, 40, 22)
 
+    # The driver starts LOCKED to cell A, so this part measures only what it is about: whether a miss
+    # fires on the cell-B frames and a relock follows. It used to start blind and lock A by the vote.
+    # Since glint#268 the blind N-best of these dense frames carries both cell A and a 3x super-cell
+    # of it in every frame, the two tie in the vote, nothing ever locks, and every arm integrated
+    # nothing: the FAIL below said nothing about the gate and the PASS next to it held vacuously.
+    MA = cell_to_Ar(*CELL_A)
     out = {}
     for fr in (0.0, 0.10, 0.20):
-        drv = sd.StreamDriver(None, PAN, CLEN, LAM, (NPX, NPX), dtype=np.uint16, B=8, dmin=2.5,
+        drv = sd.StreamDriver(MA, PAN, CLEN, LAM, (NPX, NPX), dtype=np.uint16, B=8, dmin=2.5,
                               tol=0.004, adaptive_relock=True, min_inliers=30, min_inlier_frac=fr,
                               warmup_nbest=3)
         for f in imgs:
@@ -122,6 +129,10 @@ def part2():
         print(f"  min_inlier_frac={fr:.2f}: n_relock={out[fr][0]}  n_cells={out[fr][1]}  "
               f"integrated={out[fr][2]}")
 
+    # Without these, an arm that integrates nothing passes the count-gate check (n_cells stays 1
+    # because nothing happened) and the detection check fails for no reason the gate controls.
+    check("every arm integrates its cell-A frames", all((out[f][2] or 0) >= 30 for f in out),
+          f"integrated at 0.00/0.10/0.20 = {[out[f][2] for f in (0.0, 0.10, 0.20)]} of 80 frames")
     check("count gate alone MISSES the sample change", out[0.0][1] == 1,
           f"n_cells={out[0.0][1]} -- the documented failure, reproduced")
     check("fractional gate DETECTS the sample change", out[0.10][1] >= 2 and out[0.20][1] >= 2,

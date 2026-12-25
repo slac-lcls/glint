@@ -1,0 +1,181 @@
+=== PROVENANCE ===
+host sdfampere026  job 43534733  2026-11-06T10:08:56-08:00
+glint sha d7fce31c7e024c67933b32e5226415db09d35e01  dirty=0
+GPU 0: NVIDIA A100-SXM4-40GB (UUID: GPU-bb45db7f-c825-82e4-989a-da1085394684)
+SLURM_GPUS=1  SLURM_NTASKS=2  CUDA_VISIBLE_DEVICES(batch)=0
+torch 2.1.0.post302 mpi4py 3.1.5
+
+################ CASE (a): 1 rank, --gpus-per-task=1, REAL conda2 reader (expect RUN + worker on the rank's GPU)
+--------------------------------------------------------------------------
+A requested component was not found, or was unable to be opened.  This
+means that this component is either not installed or is unable to be
+used on your system (e.g., sometimes this means that shared libraries
+that the component requires are unable to be found/loaded).  Note that
+PMIX stopped checking at the first component that it did not find.
+Host:      sdfampere026
+Framework: psec
+Component: munge
+--------------------------------------------------------------------------
+--------------------------------------------------------------------------
+A requested component was not found, or was unable to be opened.  This
+means that this component is either not installed or is unable to be
+used on your system (e.g., sometimes this means that shared libraries
+that the component requires are unable to be found/loaded).  Note that
+PMIX stopped checking at the first component that it did not find.
+Host:      sdfampere026
+Framework: psec
+Component: munge
+--------------------------------------------------------------------------
+--------------------------------------------------------------------------
+No OpenFabrics connection schemes reported that they were able to be
+used on a specific port.  As such, the openib BTL (OpenFabrics
+support) will be disabled for this port.
+  Local host:           sdfampere026
+  Local device:         mlx5_0
+  Local port:           1
+  CPCs attempted:       rdmacm, udcm
+--------------------------------------------------------------------------
+ARGV []
+  sdfampere026 rank 0: CUDA_VISIBLE_DEVICES='0' -> PCI 0000:81:00.0
+VERDICT RUN
+RANK {"rank": 0, "host": "sdfampere026", "parent_cvd": "0", "parent_key": "PCI 0000:81:00.0", "parent_status": "ok", "parent_detail": "CuPy, 1 visible", "glint_left_mask_unchanged": true, "worker": {"pid": 3246320, "host": "sdfampere026", "cvd": "0", "ps_parallel_before_psana": null, "python": "3.11.14", "prefix": "/sdf/group/lcls/ds/ana/sw/conda2/inst/envs/xpp_drp_gpu_311", "cupy": "13.6.0", "n_dev": 1, "pci": "PCI 0000:81:00.0", "has_psana": true, "smi_compute_apps": "(none)", "smi_for_my_pid": "none"}, "worker_matches_parent": true}
+[exit 0]
+
+################ CASE (c): 2 ranks, ONE gpu, no --share-gpu (MUST STOP with the actionable error)
+--------------------------------------------------------------------------
+A requested component was not found, or was unable to be opened.  This
+means that this component is either not installed or is unable to be
+used on your system (e.g., sometimes this means that shared libraries
+that the component requires are unable to be found/loaded).  Note that
+PMIX stopped checking at the first component that it did not find.
+Host:      sdfampere026
+Framework: psec
+Component: munge
+--------------------------------------------------------------------------
+--------------------------------------------------------------------------
+A requested component was not found, or was unable to be opened.  This
+means that this component is either not installed or is unable to be
+used on your system (e.g., sometimes this means that shared libraries
+that the component requires are unable to be found/loaded).  Note that
+PMIX stopped checking at the first component that it did not find.
+Host:      sdfampere026
+Framework: psec
+Component: munge
+--------------------------------------------------------------------------
+--------------------------------------------------------------------------
+A requested component was not found, or was unable to be opened.  This
+means that this component is either not installed or is unable to be
+used on your system (e.g., sometimes this means that shared libraries
+that the component requires are unable to be found/loaded).  Note that
+PMIX stopped checking at the first component that it did not find.
+Host:      sdfampere026
+Framework: psec
+Component: munge
+--------------------------------------------------------------------------
+--------------------------------------------------------------------------
+A requested component was not found, or was unable to be opened.  This
+means that this component is either not installed or is unable to be
+used on your system (e.g., sometimes this means that shared libraries
+that the component requires are unable to be found/loaded).  Note that
+PMIX stopped checking at the first component that it did not find.
+Host:      sdfampere026
+Framework: psec
+Component: munge
+--------------------------------------------------------------------------
+--------------------------------------------------------------------------
+No OpenFabrics connection schemes reported that they were able to be
+used on a specific port.  As such, the openib BTL (OpenFabrics
+support) will be disabled for this port.
+  Local host:           sdfampere026
+  Local device:         mlx5_0
+  Local port:           1
+  CPCs attempted:       rdmacm, udcm
+--------------------------------------------------------------------------
+--------------------------------------------------------------------------
+No OpenFabrics connection schemes reported that they were able to be
+used on a specific port.  As such, the openib BTL (OpenFabrics
+support) will be disabled for this port.
+  Local host:           sdfampere026
+  Local device:         mlx5_0
+  Local port:           1
+  CPCs attempted:       rdmacm, udcm
+--------------------------------------------------------------------------
+ARGV []
+  sdfampere026 rank 0: CUDA_VISIBLE_DEVICES='0' -> PCI 0000:81:00.0
+  sdfampere026 rank 1: CUDA_VISIBLE_DEVICES='0' -> PCI 0000:81:00.0
+PROBLEM ranks 0, 1 on sdfampere026 would all use PCI 0000:81:00.0. To fix: give each rank its own GPU from the launcher (srun --gpus-per-task=1, or a per-rank CUDA_VISIBLE_DEVICES), or pass --share-gpu if these ranks should share one GPU.
+VERDICT STOP
+RANK {"rank": 0, "host": "sdfampere026", "parent_cvd": "0", "parent_key": "PCI 0000:81:00.0", "parent_status": "ok", "parent_detail": "CuPy, 1 visible", "glint_left_mask_unchanged": true, "worker": {"pid": 3248392, "host": "sdfampere026", "cvd": "0", "ps_parallel_before_psana": null, "python": "3.11.14", "prefix": "/sdf/group/lcls/ds/ana/sw/conda2/inst/envs/xpp_drp_gpu_311", "cupy": "13.6.0", "n_dev": 1, "pci": "PCI 0000:81:00.0", "has_psana": true, "smi_compute_apps": "(none)", "smi_for_my_pid": "none"}, "worker_matches_parent": true}
+RANK {"rank": 1, "host": "sdfampere026", "parent_cvd": "0", "parent_key": "PCI 0000:81:00.0", "parent_status": "ok", "parent_detail": "CuPy, 1 visible", "glint_left_mask_unchanged": true, "worker": {"pid": 3248391, "host": "sdfampere026", "cvd": "0", "ps_parallel_before_psana": null, "python": "3.11.14", "prefix": "/sdf/group/lcls/ds/ana/sw/conda2/inst/envs/xpp_drp_gpu_311", "cupy": "13.6.0", "n_dev": 1, "pci": "PCI 0000:81:00.0", "has_psana": true, "smi_compute_apps": "(none)", "smi_for_my_pid": "none"}, "worker_matches_parent": true}
+[exit 0]
+
+################ CONTROL: 2 ranks, ONE gpu, WITH --share-gpu (expect RUN)
+--------------------------------------------------------------------------
+A requested component was not found, or was unable to be opened.  This
+means that this component is either not installed or is unable to be
+used on your system (e.g., sometimes this means that shared libraries
+that the component requires are unable to be found/loaded).  Note that
+PMIX stopped checking at the first component that it did not find.
+Host:      sdfampere026
+Framework: psec
+Component: munge
+--------------------------------------------------------------------------
+--------------------------------------------------------------------------
+A requested component was not found, or was unable to be opened.  This
+means that this component is either not installed or is unable to be
+used on your system (e.g., sometimes this means that shared libraries
+that the component requires are unable to be found/loaded).  Note that
+PMIX stopped checking at the first component that it did not find.
+Host:      sdfampere026
+Framework: psec
+Component: munge
+--------------------------------------------------------------------------
+--------------------------------------------------------------------------
+A requested component was not found, or was unable to be opened.  This
+means that this component is either not installed or is unable to be
+used on your system (e.g., sometimes this means that shared libraries
+that the component requires are unable to be found/loaded).  Note that
+PMIX stopped checking at the first component that it did not find.
+Host:      sdfampere026
+Framework: psec
+Component: munge
+--------------------------------------------------------------------------
+--------------------------------------------------------------------------
+A requested component was not found, or was unable to be opened.  This
+means that this component is either not installed or is unable to be
+used on your system (e.g., sometimes this means that shared libraries
+that the component requires are unable to be found/loaded).  Note that
+PMIX stopped checking at the first component that it did not find.
+Host:      sdfampere026
+Framework: psec
+Component: munge
+--------------------------------------------------------------------------
+--------------------------------------------------------------------------
+No OpenFabrics connection schemes reported that they were able to be
+used on a specific port.  As such, the openib BTL (OpenFabrics
+support) will be disabled for this port.
+  Local host:           sdfampere026
+  Local device:         mlx5_0
+  Local port:           1
+  CPCs attempted:       rdmacm, udcm
+--------------------------------------------------------------------------
+--------------------------------------------------------------------------
+No OpenFabrics connection schemes reported that they were able to be
+used on a specific port.  As such, the openib BTL (OpenFabrics
+support) will be disabled for this port.
+  Local host:           sdfampere026
+  Local device:         mlx5_0
+  Local port:           1
+  CPCs attempted:       rdmacm, udcm
+--------------------------------------------------------------------------
+ARGV ['--share-gpu']
+  sdfampere026 rank 0: CUDA_VISIBLE_DEVICES='0' -> PCI 0000:81:00.0
+  sdfampere026 rank 1: CUDA_VISIBLE_DEVICES='0' -> PCI 0000:81:00.0
+VERDICT RUN
+RANK {"rank": 0, "host": "sdfampere026", "parent_cvd": "0", "parent_key": "PCI 0000:81:00.0", "parent_status": "ok", "parent_detail": "CuPy, 1 visible", "glint_left_mask_unchanged": true, "worker": {"pid": 3251829, "host": "sdfampere026", "cvd": "0", "ps_parallel_before_psana": null, "python": "3.11.14", "prefix": "/sdf/group/lcls/ds/ana/sw/conda2/inst/envs/xpp_drp_gpu_311", "cupy": "13.6.0", "n_dev": 1, "pci": "PCI 0000:81:00.0", "has_psana": true, "smi_compute_apps": "(none)", "smi_for_my_pid": "none"}, "worker_matches_parent": true}
+RANK {"rank": 1, "host": "sdfampere026", "parent_cvd": "0", "parent_key": "PCI 0000:81:00.0", "parent_status": "ok", "parent_detail": "CuPy, 1 visible", "glint_left_mask_unchanged": true, "worker": {"pid": 3251828, "host": "sdfampere026", "cvd": "0", "ps_parallel_before_psana": null, "python": "3.11.14", "prefix": "/sdf/group/lcls/ds/ana/sw/conda2/inst/envs/xpp_drp_gpu_311", "cupy": "13.6.0", "n_dev": 1, "pci": "PCI 0000:81:00.0", "has_psana": true, "smi_compute_apps": "(none)", "smi_for_my_pid": "none"}, "worker_matches_parent": true}
+[exit 0]
+
+=== reminder for the write-up ===
+A CPU reader (worker n_dev=0) is an OUTCOME, not a pass: report 'none' and say the
+placement question is unanswered for that configuration.

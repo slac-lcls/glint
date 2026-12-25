@@ -9,6 +9,9 @@ what is PUSHED rather than the working tree.
      repo): a stale COMMIT with a fixed working copy is blocked; a clean commit with a stale working
      copy is not; pushing a branch other than the checked-out one checks that branch; and
      GLINT_NUMCHECK=off still bypasses.
+  5. Round 2 (#304): a push from a WORKTREE of the papers repo reads its own files; a commit that
+     deletes a manuscript target is refused; a TMPDIR with a space is cleaned up; a checker from
+     before --block-only runs unscoped with a warning instead of blocking every push.
 
 CPU only, stdlib only, no network (the remote is a local bare repo).
     PYTHONPATH=. python experiments/test_numcheck_hook.py
@@ -110,7 +113,15 @@ def _hook_repo(tmp: Path):
     dest = repo / ".git" / "hooks" / "pre-push"
     dest.write_text(HOOK.read_text().replace("@MODE@", "strict"))
     dest.chmod(0o755)
+    # the papers repo carries its manuscript targets; under --block-only they are required (#304)
+    for name in PAPERS_FILES[:3]:                          # glint_r1.tex comes from _commit
+        (repo / name).write_text(CLEAN)
+    _git(repo, "add", *PAPERS_FILES[:3], env=env)
+    _git(repo, "commit", "-q", "-m", "manuscripts", env=env)
     return repo, env
+
+
+PAPERS_FILES = ("glint_rewrite_JAC_refined.tex", "glint_SI.tex", "cover_letter_JAC.tex", "glint_r1.tex")
 
 
 def _commit(repo, env, text, msg):
@@ -262,6 +273,77 @@ def test_hook_fails_loudly_when_the_export_fails():
         assert "could not export" in out, out
 
 
+
+# ---- round 2 of Copilot on #304 -----------------------------------------------------------------
+def test_hook_blocks_a_push_from_a_worktree_of_the_papers_repo():
+    """A worktree (papers/glint-consensus, the live R1 text) shares the hook. The checker read the
+    manuscript from ~/git/papers/glint, the MAIN working tree, so a stale commit pushed from the
+    worktree was never read and pushed with rc 0."""
+    with tempfile.TemporaryDirectory() as t:
+        repo, env = _hook_repo(Path(t))
+        wt = repo.parent / "glint-consensus"
+        _git(repo, "worktree", "add", "-q", "-b", "r1", str(wt), env=env)
+        _commit(wt, env, STALE, "stale in the worktree")
+        r = _push(wt, env, "r1")
+        out = r.stdout + r.stderr
+        assert r.returncode != 0 and "stream-4.16" in out and "BLOCKED" in out, out[-1500:]
+        r = _push(repo, env, "main")                         # control: the clean main checkout pushes
+        assert r.returncode == 0, (r.stdout + r.stderr)[-1500:]
+
+
+def test_hook_refuses_a_push_that_deletes_a_manuscript_target():
+    with tempfile.TemporaryDirectory() as t:
+        repo, env = _hook_repo(Path(t))
+        _git(repo, "rm", "-q", "glint_rewrite_JAC_refined.tex", env=env)
+        _git(repo, "commit", "-q", "-m", "drop the manuscript", env=env)
+        r = _push(repo, env, "main")
+        out = r.stdout + r.stderr
+        assert r.returncode != 0 and "MISSING" in out and "glint_rewrite_JAC_refined.tex" in out, out[-1500:]
+        _git(repo, "reset", "-q", "--hard", "HEAD~1", env=env)
+        _commit(repo, env, CLEAN, "r1")
+        _git(repo, "rm", "-q", "glint_r1.tex", env=env)    # glint_r1.tex is listed before it exists
+        _git(repo, "commit", "-q", "-m", "no r1 yet", env=env)
+        r = _push(repo, env, "main")
+        assert r.returncode == 0, (r.stdout + r.stderr)[-1500:]
+
+
+def test_hook_cleans_up_under_a_tmpdir_with_a_space():
+    with tempfile.TemporaryDirectory() as t:
+        repo, env = _hook_repo(Path(t))
+        sentinel = Path(t) / "tmp"
+        sentinel.mkdir()
+        (sentinel / "keep").write_text("x")
+        spaced = Path(t) / "tmp space"
+        spaced.mkdir()
+        r = _push(repo, dict(env, TMPDIR=str(spaced)), "main")
+        assert r.returncode == 0, (r.stdout + r.stderr)[-1500:]
+        assert (sentinel / "keep").exists(), "cleanup deleted a directory it did not create"
+        assert not list(spaced.iterdir()), list(spaced.iterdir())
+
+
+_OLD_CHECKER = """import sys
+from pathlib import Path
+# stands in for a check_numbers.py from before the scope flag: an unknown dash flag is ignored, any
+# other argument is a target, and a directory target is unreadable
+bad = [a for a in sys.argv[1:] if not a.startswith("--") and Path(a).is_dir()]
+for a in bad:
+    print(f"  UNREADABLE {a} (not a regular file -- counted as a failure)")
+print("FAIL" if bad else "OK: stand-in checker ran unscoped")
+sys.exit(1 if bad else 0)
+"""
+
+
+def test_hook_falls_back_when_the_checker_predates_block_only():
+    with tempfile.TemporaryDirectory() as t:
+        repo, env = _hook_repo(Path(t))
+        old = Path(t) / "old_check_numbers.py"
+        old.write_text(_OLD_CHECKER)
+        r = _push(repo, dict(env, GLINT_NUMCHECK_PATH=str(old)), "main")
+        out = r.stdout + r.stderr
+        assert r.returncode == 0 and "UNREADABLE" not in out, out[-1500:]
+        assert "--block-only" in out and "unscoped" in out, out[-1500:]
+
+
 TESTS = [
     test_latex_tie_and_roman_units_trip_the_ms_rules,
     test_block_only_scopes_the_exit_status,
@@ -272,6 +354,10 @@ TESTS = [
     test_hook_blocks_the_pushed_repo_when_the_commit_carries_the_checker,
     test_hook_handles_a_repo_path_with_a_space,
     test_hook_fails_loudly_when_the_export_fails,
+    test_hook_blocks_a_push_from_a_worktree_of_the_papers_repo,
+    test_hook_refuses_a_push_that_deletes_a_manuscript_target,
+    test_hook_cleans_up_under_a_tmpdir_with_a_space,
+    test_hook_falls_back_when_the_checker_predates_block_only,
 ]
 
 if __name__ == "__main__":

@@ -51,9 +51,17 @@ pick_checker() {   # $1 = exported tree, or "" for the working tree
 # warning (check_numbers.py --block-only). Warn mode never blocks, so it needs no scoping.
 # REPO_ROOT is passed quoted: unquoted, a checkout path with a space split into two arguments, the
 # second became an explicit target that replaced the default list, and the run checked 0 files.
+# A checker from before --block-only took the root as a TARGET and failed on it as "not a regular
+# file", so every strict push was blocked (the papers hook falls back to ~/git/glint's checked-out
+# checker, which can be older than this hook). Such a checker runs unscoped, as the strict hook did
+# before the flag existed, and the hook says so.
 checker() {        # $1 = checker; the scope flag only in strict mode, the root as ONE argument
-    if [ "$MODE" = "strict" ]; then
+    if [ "$MODE" = "strict" ] && grep -q -- "--block-only" "$1" 2>/dev/null; then
         python3 "$1" --pdf --block-only "$REPO_ROOT"
+    elif [ "$MODE" = "strict" ]; then
+        echo "pre-push: WARNING -- $1 predates --block-only: running it unscoped, so a failure in any" >&2
+        echo "pre-push: target blocks, and it may read the working tree, not the pushed commit. Update that checkout." >&2
+        python3 "$1" --pdf
     else
         python3 "$1" --pdf
     fi
@@ -74,9 +82,11 @@ run_check() {      # $1 = exported tree or "", $2 = label
     fi
 }
 
-ZERO=0000000000000000000000000000000000000000
-TMPS=""
-cleanup() { for t in $TMPS; do rm -rf "$t"; done; }
+# One temp parent per run, removed whole: the exports used to be listed in an unquoted string, so a
+# TMPDIR with a space split each path in two, the cleanup deleted a directory the hook did not
+# create, and the export was left behind.
+PARENT="$(mktemp -d "${TMPDIR:-/tmp}/glint-numcheck.XXXXXX" 2>/dev/null)" || PARENT=""
+cleanup() { [ -n "$PARENT" ] && rm -rf "$PARENT"; }
 trap cleanup EXIT INT TERM
 status=0
 nref=0
@@ -84,8 +94,12 @@ while read -r lref lsha rref rsha; do
     [ -n "${lsha:-}" ] || continue
     nref=$((nref + 1))
     case "$lsha" in *[!0]*) ;; *) continue ;; esac     # all zeros: a deletion
-    t="$(mktemp -d "${TMPDIR:-/tmp}/glint-numcheck.XXXXXX")" || { status=1; continue; }
-    TMPS="$TMPS $t"
+    t="$PARENT/ref$nref"
+    if [ -z "$PARENT" ] || ! mkdir "$t"; then
+        echo "pre-push: no temp directory to export $lsha ($lref) into -- refusing" >&2
+        status=1
+        continue
+    fi
     # Archive to a file, then extract: in a pipe the status was tar's, and bsdtar exits 0 on empty
     # input, so a failed archive checked an EMPTY tree. A push whose commit cannot be exported is
     # refused; checking the working tree instead would be checking something that is not pushed.

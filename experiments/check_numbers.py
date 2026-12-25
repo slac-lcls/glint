@@ -4030,6 +4030,35 @@ def check_arithmetic() -> list[str]:
     return bad, warn
 
 
+PAPERS_REL = "git/papers/glint"
+OPTIONAL_NAMES = {"glint_r1.tex"}          # a default target listed before the file exists
+
+
+def _under(p: Path, root: Path) -> bool:
+    try:
+        return p.resolve().is_relative_to(root)
+    except OSError:
+        return False
+
+
+def _same_repo(a: Path, b: Path) -> bool:
+    """a and b are checkouts of one repository: a worktree (same git common dir) or a clone (same
+    origin URL). False when either is not a git checkout."""
+    def q(root: Path, *args):
+        try:
+            r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+    if not (a.is_dir() and b.is_dir()):
+        return False
+    ca, cb = q(a, "rev-parse", "--git-common-dir"), q(b, "rev-parse", "--git-common-dir")
+    if ca and cb and (a / ca).resolve() == (b / cb).resolve():
+        return True
+    ua, ub = q(a, "remote", "get-url", "origin"), q(b, "remote", "get-url", "origin")
+    return bool(ua and ub and ua == ub)
+
+
 def main(argv: list[str]) -> int:
     if "--facts" in argv:
         width = max(len(k) for k in FACTS)
@@ -4094,6 +4123,19 @@ def main(argv: list[str]) -> int:
         if "--pdf" in argv:
             paths += PDF_TARGETS
             must_exist |= set(PDF_TARGETS)
+        if block_root is not None:
+            # A second checkout or worktree of the papers repo (papers/glint-consensus holds the live
+            # R1 text) shares the hook, but the targets name ~/git/papers/glint: the push from the
+            # worktree was checked against the MAIN working tree and its own files were never read
+            # (Copilot round 2 on #304). Read the papers targets from the checkout being pushed.
+            papers = (HOME / PAPERS_REL).resolve()
+            if block_root != papers and _same_repo(block_root, papers):
+                paths = [block_root / p.resolve().relative_to(papers) if _under(p, papers) else p
+                         for p in paths]
+            # Under --block-only, a default target in the pushed checkout must exist: a commit that
+            # deletes the manuscript printed SKIP and pushed. glint_r1.tex is listed before it
+            # exists, so it stays optional.
+            must_exist |= {p for p in paths if _under(p, block_root) and p.name not in OPTIONAL_NAMES}
 
     fails, advisories = check_arithmetic()
     if fails:

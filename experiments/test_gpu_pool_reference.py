@@ -186,6 +186,48 @@ def test_spurious_sweep_scores_each_frame_on_its_own_orientation():
     assert r['z_min'] > 3.0 and r['wall_fraction'] == 0.0, r
     assert all(not np.allclose(M, Mc) for M in seen), "a frame was scored against the bare cell"
 
+def test_sweep_reuses_the_rescue_bases():
+    """With n_gpus > 2 the rescue and the sweep both ran blind_indexer on every buffered frame, so each
+    frame was indexed twice. The sweep now scores on the rescue's bases: one call per frame, threaded
+    or not."""
+    frames = [_reference_frame(seed=s) for s in range(20, 24)]
+    Mc = frames[0][1]
+    oriented = {id(q): M for q, _, M in frames}
+    miss = [(q, k) for k, (q, _, _) in enumerate(frames)]
+    for threading_on in (False, True):
+        calls = []
+
+        def blind(qs):
+            calls.extend(qs)
+            return [oriented.get(id(q)) for q in qs]
+        pool = GPUPool(n_gpus=3, use_threading=threading_on)
+        out = pool.activate_on_new_cell(7, miss, Mc, blind_indexer=blind, spurious_meter=_meter([]))
+        if threading_on:
+            out = [f.result(timeout=30) for f in out]
+        sweep = [r for r in out if r is not None and 'z_median' in r]
+        assert len(sweep) == 1 and sweep[0]['n_scored'] == 4, out
+        assert len(calls) == len(miss), (threading_on, len(calls))
+
+
+def test_sweep_indexes_itself_when_the_rescue_fails():
+    """If the rescue raises, the sweep does not wait forever and indexes the frames itself."""
+    frames = [_reference_frame(seed=s) for s in range(30, 33)]
+    Mc = frames[0][1]
+    oriented = {id(q): M for q, _, M in frames}
+    miss = [(q, k) for k, (q, _, _) in enumerate(frames)]
+    state = {'n': 0}
+
+    def blind(qs):
+        state['n'] += 1
+        if state['n'] == 1:
+            raise RuntimeError("rescue chunk failed")
+        return [oriented.get(id(q)) for q in qs]
+    pool = GPUPool(n_gpus=3, use_threading=False)
+    out = pool.activate_on_new_cell(7, miss, Mc, blind_indexer=blind, spurious_meter=_meter([]))
+    sweep = [r for r in out if r is not None and 'z_median' in r]
+    assert len(sweep) == 1 and sweep[0]['n_scored'] == 3, out
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):

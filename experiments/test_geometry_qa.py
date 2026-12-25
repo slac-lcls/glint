@@ -243,6 +243,29 @@ def test_profile_corr_handles_empty_bins():
     assert _profile_corr(np.full(5, np.nan), a) == 0.0
 
 
+def test_profile_corr_does_not_bridge_unresolved_bins():
+    """NaN bins (an unresolved ring) are not filled by interpolation: an unchanged geometry stays 1.0.
+    np.interp used to bridge the gap with a straight line, giving 0.69, which reads as drift."""
+    q = np.linspace(0.05, 1.0, 100)
+    I = np.exp(-((q - 0.4) / 0.02) ** 2) + np.exp(-((q - 0.7) / 0.02) ** 2) + 0.05
+    J = I.copy()
+    J[(q > 0.33) & (q < 0.47)] = np.nan
+    c = _profile_corr(J, I, q, q)
+    assert abs(c - 1.0) < 1e-9, c
+
+
+def test_profile_corr_coverage_counts_finite_bins():
+    """Coverage counts finite resampled bins, not the span between the end points: 5 finite bins of
+    100, spread over the range, are under half the baseline and read inconsistent (0.0)."""
+    q = np.linspace(0.05, 1.0, 100)
+    I = np.exp(-((q - 0.4) / 0.02) ** 2) + np.exp(-((q - 0.7) / 0.02) ** 2) + 0.05
+    K = np.full_like(I, np.nan)
+    K[::20] = I[::20]
+    assert _profile_corr(K, I, q, q) == 0.0
+    shifted = _profile_corr(I, I, q * 1.001, q)       # a resampled, fully covered profile still scores
+    assert shifted > 0.9, shifted
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):

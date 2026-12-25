@@ -91,15 +91,22 @@ def _profile_corr(profile, baseline, q=None, q_base=None):
         q_base = np.asarray(q_base, dtype=float).ravel()
         if q.shape != profile.shape or q_base.shape != baseline.shape:
             raise ValueError("each profile needs one |q| per bin")
-        live = np.isfinite(profile) & np.isfinite(q)
-        if live.sum() < 3:
+        qok = np.isfinite(q)
+        if (qok & np.isfinite(profile)).sum() < 3:
             return 0.0
-        order = np.argsort(q[live])
-        qs, ps = q[live][order], profile[live][order]
+        order = np.argsort(q[qok])
+        qs, ps = q[qok][order], profile[qok][order]
+        fin = np.isfinite(ps)
         inside = np.isfinite(q_base) & (q_base >= qs[0]) & (q_base <= qs[-1])
         resampled = np.full_like(baseline, np.nan)
-        resampled[inside] = np.interp(q_base[inside], qs, ps)
-        if (inside & np.isfinite(baseline)).sum() < 0.5 * np.isfinite(baseline).sum():
+        # A resampled bin is kept only when both source neighbours are finite: interpolating the
+        # finite mask gives 1 exactly there. Without it np.interp bridged a NaN gap (an unresolved
+        # ring) with a straight line and an unchanged geometry read as drift.
+        both = np.interp(q_base[inside], qs, fin.astype(float)) >= 1.0 - 1e-12
+        vals = np.interp(q_base[inside], qs, np.where(fin, ps, 0.0))
+        resampled[inside] = np.where(both, vals, np.nan)
+        # coverage counts resampled bins that are actually finite, not the span between the end points
+        if (np.isfinite(resampled) & np.isfinite(baseline)).sum() < 0.5 * np.isfinite(baseline).sum():
             return 0.0
         profile = resampled
     elif profile.shape != baseline.shape:
@@ -390,16 +397,23 @@ class GPUPool:
             return []
 
         results = []
+        # The rescue publishes each frame's blind basis here and the sweep scores on them, so a frame
+        # is blind-indexed once (the sweep used to index every frame again, contending with the fast
+        # path). The rescue is submitted first, so a worker takes it before the sweep that waits on it.
+        shared = {'bases': None, 'done': threading.Event()}
 
         # Task 1: Blind re-index miss-buffer in parallel
         if miss_buffer and self.n_gpus > 1:
             qs = [q for q, _ in miss_buffer]
-            task = self._spawn_blind_rescue(frame_id, qs, Mn, blind_indexer)
+            task = self._spawn_blind_rescue(frame_id, qs, Mn, blind_indexer, shared=shared)
             results.append(task)
+        else:
+            shared['done'].set()
 
         # Task 2: Gather spurious meter on rejected frames (if spurious_meter is wired)
         if miss_buffer and spurious_meter and self.n_gpus > 2:
-            task = self._spawn_spurious_sweep(frame_id, miss_buffer, Mn, spurious_meter, blind_indexer)
+            task = self._spawn_spurious_sweep(frame_id, miss_buffer, Mn, spurious_meter, blind_indexer,
+                                              shared=shared)
             results.append(task)
 
         # Store for later collection
@@ -408,9 +422,10 @@ class GPUPool:
 
         return results
 
-    def _spawn_blind_rescue(self, frame_id, qs, Mn, blind_indexer):
-        """Blind re-index buffered misses in parallel."""
+    def _spawn_blind_rescue(self, frame_id, qs, Mn, blind_indexer, shared=None):
+        """Blind re-index buffered misses in parallel. With `shared`, publish the per-frame bases."""
         def task():
+            bases = []
             try:
                 # The chunks run one after another inside this one task, on whatever device
                 # blind_indexer uses -- no per-GPU placement happens here (module docstring).
@@ -421,7 +436,11 @@ class GPUPool:
                     Ms = blind_indexer(chunk)  # returns list[M or None]
                     if len(Ms) != len(chunk):
                         raise ValueError(f"blind_indexer returned {len(Ms)} results for {len(chunk)} frames")
-                    rescued += sum(1 for M in Ms if _basis(M, 'blind_indexer') is not None)
+                    Bs = [_basis(M, 'blind_indexer') for M in Ms]
+                    bases.extend(Bs)
+                    rescued += sum(1 for B in Bs if B is not None)
+                if shared is not None:
+                    shared['bases'] = bases
 
                 result = {
                     'qs_count': len(qs),
@@ -433,13 +452,16 @@ class GPUPool:
             except Exception as e:
                 self.diag.append(frame_id, 0, 'blind_rescue', {'error': str(e)})
                 return None
+            finally:
+                if shared is not None:
+                    shared['done'].set()
 
         if self.use_threading:
             return self.executor.submit(task)
         else:
             return task()
 
-    def _spawn_spurious_sweep(self, frame_id, miss_buffer, Mn, spurious_meter, blind_indexer):
+    def _spawn_spurious_sweep(self, frame_id, miss_buffer, Mn, spurious_meter, blind_indexer, shared=None):
         """Gather spurious meter diagnostics on rejected frames.
 
         The meter asks how many peaks sit on a basis against random orientations of it, so each
@@ -455,9 +477,18 @@ class GPUPool:
                 blank_count = 0
                 not_scored = 0
 
-                for q, old_frame_id in miss_buffer:
-                    out = blind_indexer([q])
-                    M = _basis(out[0], 'blind_indexer') if out else None
+                bases = None
+                if shared is not None:
+                    shared['done'].wait()
+                    bases = shared['bases']
+                if bases is not None and len(bases) != len(miss_buffer):
+                    bases = None
+                for idx, (q, old_frame_id) in enumerate(miss_buffer):
+                    if bases is not None:
+                        M = bases[idx]
+                    else:                    # no rescue ran, or it failed: index this frame here
+                        out = blind_indexer([q])
+                        M = _basis(out[0], 'blind_indexer') if out else None
                     if M is None or not same_lattice(M, np.asarray(_to_host(Mn), float)):
                         not_scored += 1
                         continue

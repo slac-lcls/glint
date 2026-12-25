@@ -120,7 +120,10 @@ def main():
                         print(f"    Blind rescue: {r['rescued']}/{r['qs_count']} frames")
                         rescued_count += r['rescued']
                     elif r and 'z_median' in r:
-                        print(f"    Spurious z: median={r['z_median']:.2f}, wall={r['wall_fraction']:.1%}")
+                        if r['z_median'] is None:
+                            print(f"    Spurious z: not scored (0/{r.get('n_not_scored', 0)} on the new lattice)")
+                        else:
+                            print(f"    Spurious z: median={r['z_median']:.2f}, wall={r['wall_fraction']:.1%}")
 
     # Final collect
     print(f"\n[Frame {n}] Final collect...")

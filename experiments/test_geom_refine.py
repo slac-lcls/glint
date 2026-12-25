@@ -79,12 +79,31 @@ def test_drift_tracking():
     return dict(mean_beam_px=round(mfs, 4), mean_dist_frac=round(mcl, 6))
 
 
+def test_drift_tracking_legacy_update():
+    """legacy_update=True keeps the pre-#305 update (b not moved after a solve): faster tracking at gamma 0.8."""
+    panels, clen, lam = _synth()
+    drift = lambda f: (clen * (1 + 8e-5 * f), 4.0 * np.sin(2 * np.pi * f / 80.0), 0.0)
+    frames, truth = _frames(panels, lam, drift, nfr=150)
+    out = {}
+    for leg in (True, False):
+        gr = GeomRefiner(panels, clen, lam, gamma=0.8, update_every=1, min_frames=3, gate=30.0, legacy_update=leg)
+        e = []
+        for i, (R, obs) in enumerate(frames):
+            gr.add_frame(R, obs)
+            if i >= 20:
+                e.append(abs(gr.dfs - truth[i][1]))
+        out[leg] = float(np.mean(e))
+    assert out[True] < 0.15, out                                       # old behavior: ~0.07 px
+    assert out[False] > 0.5, out                                       # exact fit lags: ~0.71 px, so the flag matters
+    return dict(legacy_px=round(out[True], 4), exact_px=round(out[False], 4))
+
+
 if __name__ == "__main__":
     ok = 0
-    for t in (test_static_recovery, test_drift_tracking):
+    for t in (test_static_recovery, test_drift_tracking, test_drift_tracking_legacy_update):
         try:
             r = t(); ok += 1; print(f"PASS  {t.__name__}: {r}")
         except AssertionError as e:
             print(f"FAIL  {t.__name__}: {e}")
-    print(f"{ok}/2 passed")
-    raise SystemExit(0 if ok == 2 else 1)
+    print(f"{ok}/3 passed")
+    raise SystemExit(0 if ok == 3 else 1)

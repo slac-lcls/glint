@@ -110,6 +110,28 @@ def test_clen_routes_agree(d):
     check("bare HDF5 clen read as mm on every event, -8 / 4.5 / 120 -> -0.008 / 0.0045 / 0.12 m",
           np.allclose(got, [-0.008, 0.0045, 0.12], rtol=0, atol=1e-15), got)
     check("an HDF5 clen with the unit m is metres", np.allclose(mm_m, [-8.0, 4.5, 120.0]), mm_m)
+    # ...so a dataset that holds METRES would read 1000x short. With the panels known, a bare HDF5 clen
+    # whose clen + coffset lands under 10 mm is refused and the message says how to write the unit.
+    with h5py.File(cxi, "r") as f:
+        short = [raises(lambda i=i: LB.resolve_clen_m("/LCLS/enc", f, i, geom_path=g, panels=panels))
+                 for i in range(3)]
+        far = [dict(p, coffset=0.1) for p in panels]                   # coffset carries the distance
+        enc = [raises(lambda i=i: LB.resolve_clen_m("/LCLS/enc", f, i, geom_path=g, panels=far))
+               for i in range(3)]
+        stated = [raises(lambda i=i, u=u: LB.resolve_clen_m(f"/LCLS/enc {u}", f, i, geom_path=g, panels=panels))
+                  for i in range(1, 3) for u in ("m", "mm")]
+    check("bare HDF5 clen at 4.5 mm (and -8 mm) with coffset 0 is refused; 120 mm is read",
+          short[0][0] and short[1][0] and not short[2][0], [r[1][:80] for r in short])
+    check("the refusal names both ways to write the unit",
+          "`clen = /LCLS/enc m`" in short[1][1] and "`clen = /LCLS/enc mm`" in short[1][1], short[1][1][:240])
+    check("an encoder near 0 with coffset 0.1 m is not refused", not any(r[0] for r in enc), [r[1] for r in enc])
+    check("a stated unit is taken as written, even at 4.5 mm", not stated[1][0] and not stated[0][0],
+          [r[1][:80] for r in stated])
+    check("a tab separates the unit too", abs((LB.literal_clen_m("120\tmm") or 0.0) - 0.12) < 1e-15,
+          raises(lambda: LB.literal_clen_m("120\tmm")))
+    check("a numeric clen keeps full precision (no 6-digit rounding)",
+          G.clen_literal_m(0.10297349) == 0.10297349, G.clen_literal_m(0.10297349))
+    check("10.000001 m without a unit is refused, not rounded to 10", raises(lambda: G.clen_literal_m(10.000001))[0])
     check("clen_scale= still overrides, bare number included",
           abs(LB.literal_clen_m("1200", clen_scale=1e-4) - 0.12) < 1e-15)
 
@@ -175,6 +197,19 @@ def test_geomrefiner_forgetting():
         err = max(abs(abs(t) - 5.0) for t in trace)
         check(f"gamma {gamma}: every solve within 0.3 px of the 5 px offset (worst {err:.2f})",
               len(trace) >= 5 and err < 0.3, [round(t, 2) for t in trace[:8]])
+    for gamma in (1.0, 0.97):                               # legacy_update keeps the old overshoot (opt-in)
+        gr = GeomRefiner(nominal, clen, lam, gamma=gamma, update_every=12, min_frames=8, gate=30.0, dmin=4.0,
+                         legacy_update=True)
+        trace = []
+        for R, obs in fr:
+            s0 = gr.n_solves
+            gr.add_frame(R, obs)
+            if gr.n_solves > s0:
+                trace.append(gr.dfs)
+        err = max(abs(abs(t) - 5.0) for t in trace)
+        want = err < 0.3 if gamma >= 1.0 else err > 1.0
+        check(f"legacy_update, gamma {gamma}: {'no effect' if gamma >= 1.0 else 'the old overshoot'} (worst {err:.2f})",
+              len(trace) >= 5 and want, [round(t, 2) for t in trace[:8]])
 
 
 def test_geomrefiner_rotated_quadrants():

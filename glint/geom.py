@@ -353,6 +353,12 @@ CLEN_PATH_DEFAULT_M = 1e-3            # metres per unit of an HDF5 clen value wr
 # pick one of the two readings without a message, such a clen is refused and the message says how to
 # write it. A value with a unit is taken as written.
 BARE_CLEN_MAX_M = 10.0
+# An HDF5 clen with no unit is mm (above), so a dataset that holds METRES reads 1000x short with no
+# other sign. An encoder value can be small or negative when coffset carries the rest, so the test is
+# on the panel distance clen + coffset: under 10 mm no detector is that close, and the value read as
+# metres is the likely intent. Only the default mm reading is tested; a stated unit or clen_scale= is
+# taken as written.
+PATH_CLEN_MIN_Z_M = 0.01
 
 
 def split_clen(spec):
@@ -361,7 +367,7 @@ def split_clen(spec):
     CrystFEL separates the unit at the first space (separate_value_and_units), so `0.12 m`, `120 mm`
     and `/LCLS/enc mm` have one; a unit other than m or mm is a ValueError, as in CrystFEL."""
     text = str(spec).strip()
-    if " " not in text:
+    if len(text.split(None, 1)) < 2:                 # any whitespace separates the unit (a tab too)
         return text, None
     value, unit = text.split(None, 1)
     unit = unit.strip()
@@ -379,13 +385,14 @@ def clen_literal_m(spec, clen_scale=None):
     if spec is None:
         return None
     if isinstance(spec, (int, float, np.floating)):
-        text, unit = f"{float(spec):g}", None
+        value, unit = float(spec), None              # full precision: `:g` kept 6 digits
+        text = f"{value:.15g}"                       # for messages only
     else:
         text, unit = split_clen(spec)
-    try:
-        value = float(text)
-    except ValueError:
-        return None
+        try:
+            value = float(text)
+        except ValueError:
+            return None
     if clen_scale is not None:
         return value * clen_scale
     if unit is None and np.isfinite(value) and abs(value) > BARE_CLEN_MAX_M:

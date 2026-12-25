@@ -27,6 +27,10 @@ again: a static 5 px offset read 6.5 px and rang for ~300 frames at gamma 0.99. 
 exact exponentially weighted fit, with a window of ~1/(1-gamma) frames and a lag of ~gamma/(1-gamma) frames
 behind a drifting detector: choose gamma for the drift rate (0.5 follows a +-4 px, 80-frame wander to
 0.2 px). The old update tracked such a wander faster because the re-applied step acted as extra gain.
+``legacy_update=True`` keeps that old update (b left as it was after a solve) for anyone who relied on its
+faster tracking: at gamma 0.8 it follows the same wander to 0.07 px (0.71 px with the exact fit), but a static
+5 px offset overshoots to 7.0 px at gamma 0.99 and 6.4 px at gamma 0.97 (update_every 12) and rings before
+settling. It has no effect at gamma 1.
 
 ``dfs``/``dss`` in correction() are the lab-frame shift expressed in PANEL 0's data-array pixels (what
 StreamDriver turns into det_shift with panel 0's basis); ``dx_mm``/``dy_mm`` are the same shift in lab mm.
@@ -48,11 +52,13 @@ class GeomRefiner:
     """
 
     def __init__(self, panels, clen_m, wavelength_A, *, gamma=1.0, update_every=32,
-                 gate=8.0, huber=3.0, fd_clen=1e-4, min_frames=8, dmin=2.0, tol=0.006):
+                 gate=8.0, huber=3.0, fd_clen=1e-4, min_frames=8, dmin=2.0, tol=0.006,
+                 legacy_update=False):
         self.panels = panels
         self.clen0 = float(clen_m)
         self.lam = float(wavelength_A)
         self.gamma = float(gamma)
+        self.legacy_update = bool(legacy_update)   # pre-#305 forgetting update (see module docstring)
         self.update_every = int(update_every)
         self.gate = float(gate)
         self.huber = float(huber)
@@ -161,8 +167,9 @@ class GeomRefiner:
         if self.gamma >= 1.0:                # static calibration: re-linearise at the new estimate
             self.N[:] = 0.0
             self.b[:] = 0.0
-        else:                                # forgetting: keep N, move b to the new estimate (r -> r - J d)
+        elif not self.legacy_update:         # forgetting: keep N, move b to the new estimate (r -> r - J d)
             self.b -= self.N @ d
+        # legacy_update: keep b as it was, so the next solve re-applies most of this step (extra gain)
         return d
 
 

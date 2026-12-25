@@ -22,7 +22,7 @@ import numpy as np
 
 from glint.geom import Q_FLOOR, _q_from_panels, clean_q   # one geometry core, two panel schemas -- see geom.py
 from glint.geom import _vec             # ...and one fs/ss direction parser, so the routes agree
-from glint.geom import (CLEN_UNIT_M, _check_basis, check_panel_z, clen_literal_m, clen_path_scale, is_bad_region,
+from glint.geom import (CLEN_UNIT_M, PATH_CLEN_MIN_Z_M, _check_basis, check_panel_z, clen_literal_m, clen_path_scale, is_bad_region,
                         split_clen, warn_bad_regions)
 
 HC_EV_A = 12398.419843320026     # h*c in eV*Angstrom -> lambda[A] = HC/E[eV]
@@ -203,7 +203,10 @@ def clen_spec_of(panels, glob, geom_path="", clen_scale=None):
     def key(s):                                                    # 0.12 == 120 mm; a path by its name and unit
         if metres[s] is not None:
             return round(metres[s], 9)
-        return s if s is None else _split_clen(s) if clen_scale is None else _split_clen(s)[0]
+        if s is None:
+            return s
+        name, unit = _split_clen(s)
+        return (name, clen_path_scale(unit, clen_scale))           # `/x` and `/x mm` are one reading (mm)
     distinct = {key(s) for s in specs}
     if len(distinct) > 1:
         raise ValueError(
@@ -225,6 +228,17 @@ def resolve_clen_m(spec, h5, i, clen_scale=None, geom_path="", panels=()):
             check_panel_z(p["name"], clen + p["coffset"])
         except ValueError as e:
             raise ValueError(f"{geom_path}: `clen = {spec}`, event {i}: {e}") from None
+    if panels and clen_scale is None and literal_clen_m(spec, None) is None:
+        text, unit = _split_clen(spec)
+        if unit is None:                                           # the default mm reading of an HDF5 value
+            near = min(panels, key=lambda p: abs(clen + p["coffset"]))
+            z = clen + near["coffset"]
+            if abs(z) < PATH_CLEN_MIN_Z_M:
+                raise ValueError(
+                    f"{geom_path}: `clen = {spec}`, event {i}: the HDF5 value {clen * 1e3:g} has no unit, so it "
+                    f"is read as mm (as CrystFEL reads it), and panel {near['name']} ends at clen + coffset = "
+                    f"{z * 1e3:g} mm. No detector is that close. If the dataset holds metres, write "
+                    f"`clen = {text} m`; if it really is mm, write `clen = {text} mm`.")
     return clen
 
 

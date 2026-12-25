@@ -253,7 +253,10 @@ def test_explicit_scale_compares_panels(d, cxi):
         check(f"{name}: clen_scale= makes 120 m and 120 mm one distance", not refused(lambda: fn(put(d, **same), 1e-3))[0])
         path = dict(p0="p0/clen = /LCLS/enc_mm mm", p1="p1/clen = /LCLS/enc_mm")  # one dataset, read two ways
         check(f"{name}: clen_scale= replaces the unit after an HDF5 path", not refused(lambda: fn(put(d, **path), 1e-3))[0])
-        check(f"{name}: without it that unit counts, refused", *refused(lambda: fn(put(d, **path), None)))
+        check(f"{name}: without it, a bare HDF5 path is mm too, so `/x mm` and `/x` are one",
+              not refused(lambda: fn(put(d, **path), None))[0])
+        path_m = dict(p0="p0/clen = /LCLS/enc_mm m", p1="p1/clen = /LCLS/enc_mm")  # m against the mm default
+        check(f"{name}: `/x m` and `/x` are two readings, refused", *refused(lambda: fn(put(d, **path_m), None)))
 
 
 def test_ring_focus_follows_the_distance(d, cxi):

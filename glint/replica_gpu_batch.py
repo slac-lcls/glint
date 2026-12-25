@@ -187,7 +187,7 @@ def pad(frames, Pmax):
     F = len(frames)
     arrs = [np.asarray(f, float) for f in frames]
     for a in arrs:
-        if len(a) and (a.ndim != 2 or a.shape[1] != 3):
+        if a.ndim == 0 or (len(a) and (a.ndim != 2 or a.shape[1] != 3)):   # 0-d: len() would raise TypeError
             raise ValueError("pad: each frame must be (k, 3), got shape %s" % (a.shape,))
     n = np.fromiter((len(a) for a in arrs), dtype=np.int64, count=F)
     np_fp = torch.empty(0, dtype=FP).numpy().dtype

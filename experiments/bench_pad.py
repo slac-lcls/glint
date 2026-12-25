@@ -128,10 +128,12 @@ def main():
         # main's scatter also accepted this, as it did one 1-D frame: a concatenate-based staging would pass the
         # mixed case above and still let this one through
         "a lone (k, 1) column": [rng.normal(size=(5, 1))],
+        # a 0-d frame has no len(); main raised TypeError here, not ValueError
+        "a scalar frame": [np.array(1.0)],
     }
     for lab, fr in bad.items():
         try:
-            rgb.pad(fr, max(len(f) for f in fr))
+            rgb.pad(fr, max(np.shape(f)[0] if np.ndim(f) else 1 for f in fr))
         except ValueError:
             print("  %-22s refused (ValueError)" % lab)
         else:

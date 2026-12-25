@@ -112,6 +112,8 @@ STEPS = [
     "experiments/test_lattice_match_ties.py",
     "experiments/test_gate_project.py",
     "experiments/test_axis_standardizer.py",
+    "experiments/test_gpu_pool_reference.py",
+    "experiments/test_geometry_qa.py",
     "experiments/test_refine_bravais_setting.py",
 
     "experiments/test_import_alias.py",              # also in the torch-CPU job; its child processes are

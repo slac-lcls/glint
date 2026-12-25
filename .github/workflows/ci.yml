@@ -580,6 +580,22 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_axis_standardizer.py
 
+      # glint.gpu_pool, the idle-GPU pool's reference validation: the spurious meter scores the frame's
+      # ORIENTED basis (not the bare reference cell, which read a perfect frame as noise), collect_results()
+      # never raises on a running task, a CPU host is not handed a silent [], and an N-best list is not
+      # counted as a rescue. numpy-only.
+      - name: experiments/test_gpu_pool_reference.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_gpu_pool_reference.py
+
+      # The pool's geometry check: fires, drops on a shifted detector, fails validation on drift or error,
+      # reports which baseline it used (first injection = change only), catches a wrong initial calibration
+      # given a trusted baseline, and reads 'error' when asked for without an integrator. Uses a numpy
+      # radial binning when drp-benchmarks' RadialIntegrator is absent, as it is here.
+      - name: experiments/test_geometry_qa.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_geometry_qa.py
+
       # refine_sym.refine_bravais (integrate_cxi's sym_refine) from a start that is NOT the conventional
       # cell -- the Buerger-reduced primitive cells the blind indexer emits, hexagonal gamma 60, mixed
       # rhombohedral angles, every centred lattice -- used to return a different lattice that fit a few

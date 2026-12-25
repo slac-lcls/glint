@@ -67,7 +67,9 @@ def main():
                     index_blind_nbest(q, 1)[0][0] if index_blind_nbest(q, 1) else None
                     for q in qs
                 ],
-                known_indexer=lambda qs, Mc: [Mc for _ in qs],  # stub: always "hit" reference cell
+                # stub: always "hit" the UNORIENTED reference cell -- so the spurious z (scored
+                # against the known-cell basis) is not meaningful in this simulation
+                known_indexer=lambda qs, Mc: [Mc for _ in qs],
                 spurious_meter=lambda q, M: null_margin(q, M, n_null=256, K=70400, rng=rng),
                 same_lattice_fn=lambda M1, M2: True  # stub: always same
             )

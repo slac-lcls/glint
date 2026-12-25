@@ -12,18 +12,17 @@ Additionally, periodically inject ground-truth reference frames (e.g., lysozyme)
 - Monitor detector geometry stability via fast radial integration
 
 Non-blocking: results land asynchronously in a diagnostics queue.
+
+Device placement: GPUPool runs tasks on `n_gpus - 1` worker threads and selects NO CUDA device.
+The callbacks (blind_indexer, spurious_meter, ...) run on whatever device they pick themselves --
+by default the current device, i.e. the fast path's GPU 0. A blind rescue is one task that runs
+its chunks one after another. To use GPUs 2..N, the callbacks must place their own work (e.g.
+wrap it in `cupy.cuda.Device(k)` / `torch.cuda.device(k)`); nothing here does it for them.
 """
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as _FuturesTimeout
 from collections import deque
 import numpy as np
-
-try:
-    import cupy as cp
-    import torch
-    _HAVE_TORCH = True
-except Exception:
-    _HAVE_TORCH = False
 
 try:
     # Import fast radial integrator from drp-benchmarks if available
@@ -50,6 +49,24 @@ except Exception:
 def _to_host(a):
     """cupy array -> numpy; anything else passes through."""
     return a.get() if hasattr(a, 'get') else a
+
+
+def _basis(M, who):
+    """A callback's per-frame answer as a 3x3 float basis, or None for 'not indexed'.
+
+    Anything else is a contract error, raised rather than guessed at: index_blind_nbest returns
+    an N-best list [(cell, score), ...] (or [] on failure), and counting that as a basis made an
+    empty [] look like a rescue. Unwrap it in the callback (`nb[0][0] if nb else None`)."""
+    if M is None:
+        return None
+    try:
+        A = np.asarray(M, dtype=float)
+    except (TypeError, ValueError):
+        A = None                                   # e.g. a list of (cell, score) pairs
+    if A is None or A.shape != (3, 3):
+        raise TypeError(f"{who} must return a 3x3 basis or None per frame, got {type(M).__name__}"
+                        f"{'' if A is None else ' of shape ' + str(A.shape)}")
+    return A
 
 
 def _profile_corr(profile, baseline):
@@ -106,16 +123,25 @@ class GPUPool:
     """Manage idle GPUs for parallel tasks during streaming."""
 
     def __init__(self, n_gpus=None, use_threading=True, diagnostics_queue=None,
-                 reference_cell=None, reference_every=100, detector_geometry=None):
+                 reference_cell=None, reference_every=100, detector_geometry=None,
+                 integrator=None, reference_profile=None):
         """
         Args:
-            n_gpus: number of idle GPUs available (None = auto-detect or default to 1)
+            n_gpus: GPU count the caller budgets for (None = 1). It sets the worker-thread count
+                    (n_gpus - 1) and which tasks run; no CUDA device is selected (module docstring).
             use_threading: if True, spawn tasks in threads; else run synchronously
             diagnostics_queue: optional GPUPoolDiagnostics queue to collect results
             reference_cell: 3x3 matrix of reference cell (e.g., lysozyme) for ground-truth validation
             reference_every: inject reference validation every N frames (default 100)
             detector_geometry: optional detector geometry (q_per_pixel array or geometry object)
-                               for fast radial integration validation
+                               for fast radial integration validation (needs drp-benchmarks'
+                               RadialIntegrator; asked for without it, the check reports 'error')
+            integrator: optional prebuilt radial integrator with integrate(image) -> (q, I);
+                        overrides detector_geometry
+            reference_profile: optional baseline radial profile from a TRUSTED calibration.
+                        Without it the first injection becomes the baseline, and the check then
+                        measures only change since that injection: a geometry that is wrong from
+                        the start reads 'stable'.
         """
         if n_gpus is None:
             n_gpus = 1  # Conservative default
@@ -132,10 +158,15 @@ class GPUPool:
         self.reference_validations = deque(maxlen=1000)
 
         # Geometry validation (fast radial integration if available)
-        self._integrator = None
-        self._reference_profile = None
+        self._integrator = integrator
+        self._reference_profile = (None if reference_profile is None
+                                   else np.asarray(_to_host(reference_profile), float).ravel())
+        self._baseline = 'supplied' if reference_profile is not None else 'first_injection'
         self._geom_init_error = None
-        if detector_geometry is not None and _drp_radial is not None:
+        if integrator is None and detector_geometry is not None and _drp_radial is None:
+            self._geom_init_error = ("detector_geometry was given but drp-benchmarks' RadialIntegrator "
+                                     "is not importable, so the geometry check cannot run")
+        elif integrator is None and detector_geometry is not None:
             try:
                 # Assume geometry is either q_per_pixel array or has a q_per_pixel attribute
                 q_per_pixel = getattr(detector_geometry, 'q_per_pixel', detector_geometry)
@@ -189,10 +220,12 @@ class GPUPool:
                 }
 
                 # Test 1: Blind indexing
+                M_blind = M_known = None
                 if blind_indexer:
                     nb = blind_indexer([q])
-                    if nb and nb[0] is not None:
-                        M = np.asarray(nb[0], float)
+                    M = _basis(nb[0], 'blind_indexer') if nb else None
+                    if M is not None:
+                        M_blind = M
                         result['blind']['found'] = True
                         result['blind']['score'] = float(np.mean(np.abs(q @ M - np.round(q @ M))))
                         if same_lattice_fn:
@@ -204,20 +237,36 @@ class GPUPool:
                 # Test 2: Known-cell indexing (should hit reference cell)
                 if known_indexer:
                     Ms = known_indexer([q], self.reference_cell)
-                    if Ms and Ms[0] is not None:
+                    M_known = _basis(Ms[0], 'known_indexer') if Ms else None
+                    if M_known is not None:
                         result['known_cell']['hit'] = True
-                        hf = q @ Ms[0]
+                        hf = q @ M_known
                         result['known_cell']['inliers'] = int((np.abs(hf - np.round(hf)).max(1) < 0.15).sum())
                     else:
                         result['known_cell']['hit'] = False
                         result['known_cell']['inliers'] = 0
 
-                # Test 3: Spurious meter (reference should be very clean signal)
+                # Test 3: Spurious meter (reference should be very clean signal). The meter asks
+                # how many peaks sit on M against random orientations of M, so it needs the
+                # frame's ORIENTED basis: the bare reference cell is effectively one more random
+                # orientation and scores a perfect frame as noise. Use the known-cell hit, else a
+                # blind basis that matches the reference; with neither, the test is not run.
                 if spurious_meter:
-                    meter = spurious_meter(q, self.reference_cell)
-                    result['spurious']['z'] = meter.get('z', None)
-                    result['spurious']['wall'] = meter.get('wall', False)  # should be False
-                    result['spurious']['blank'] = meter.get('blank', False)  # should be False
+                    if M_known is not None:
+                        M_sp, src = M_known, 'known_cell'
+                    elif M_blind is not None and result['blind'].get('matches_ref', False):
+                        M_sp, src = M_blind, 'blind'
+                    else:
+                        M_sp, src = None, None
+                    if M_sp is None:
+                        result['spurious'] = {'run': False,
+                                              'reason': 'no oriented basis: known-cell and blind both missed the reference'}
+                    else:
+                        meter = spurious_meter(q, M_sp)
+                        result['spurious']['basis'] = src
+                        result['spurious']['z'] = meter.get('z', None)
+                        result['spurious']['wall'] = meter.get('wall', False)  # should be False
+                        result['spurious']['blank'] = meter.get('blank', False)  # should be False
 
                 # Test 4: Geometry validation via fast radial integration
                 result['geometry'] = {}
@@ -230,8 +279,10 @@ class GPUPool:
                         # returns (q_centres, I) -- we compare profiles, not the q axis.
                         _, I_q = self._integrator.integrate(image)
                         I_q = np.asarray(_to_host(I_q), dtype=float).ravel()
+                        result['geometry']['baseline'] = self._baseline
                         if self._reference_profile is None:
-                            # Seed reference profile on first injection
+                            # Seed reference profile on first injection. From here on the check
+                            # measures CHANGE since this frame, not whether the geometry is right.
                             self._reference_profile = I_q
                             result['geometry']['profile_correlation'] = 1.0
                             result['geometry']['stability'] = 'seeded'
@@ -290,7 +341,9 @@ class GPUPool:
         Returns:
             List of future objects (if threading) or results (if sync)
         """
-        if not _HAVE_TORCH or not blind_indexer:
+        # No cupy/torch gate: the work is done by the caller's callbacks, which carry their own
+        # dependencies (a CPU host used to get a silent [] here).
+        if not blind_indexer:
             return []
 
         results = []
@@ -316,13 +369,16 @@ class GPUPool:
         """Blind re-index buffered misses in parallel."""
         def task():
             try:
-                # Batch the blind indexing across GPUs (each GPU gets a chunk)
+                # The chunks run one after another inside this one task, on whatever device
+                # blind_indexer uses -- no per-GPU placement happens here (module docstring).
                 chunk_size = max(1, len(qs) // self.n_gpus)
                 rescued = 0
                 for i in range(0, len(qs), chunk_size):
                     chunk = qs[i:i+chunk_size]
                     Ms = blind_indexer(chunk)  # returns list[M or None]
-                    rescued += sum(1 for M in Ms if M is not None)
+                    if len(Ms) != len(chunk):
+                        raise ValueError(f"blind_indexer returned {len(Ms)} results for {len(chunk)} frames")
+                    rescued += sum(1 for M in Ms if _basis(M, 'blind_indexer') is not None)
 
                 result = {
                     'qs_count': len(qs),
@@ -380,8 +436,11 @@ class GPUPool:
         """
         Non-blocking collect of completed async tasks.
 
+        Waits at most `timeout` seconds in total, then returns what has finished; tasks still
+        running stay in active_tasks and are counted in 'tasks_pending' (never raised).
+
         Args:
-            timeout: max wait time in seconds for any single task
+            timeout: max total wait in seconds
 
         Returns:
             dict summarizing results collected
@@ -389,15 +448,19 @@ class GPUPool:
         if not self.use_threading:
             return {'tasks_run': 0}
 
-        completed = []
-        for future in as_completed(self.active_tasks, timeout=timeout):
-            try:
-                completed.append(future.result())
-            except Exception as e:
-                completed.append({'error': str(e)})
+        completed, collected = [], set()
+        try:
+            for future in as_completed(self.active_tasks, timeout=timeout):
+                collected.add(future)
+                try:
+                    completed.append(future.result())
+                except Exception as e:
+                    completed.append({'error': str(e)})
+        except _FuturesTimeout:
+            pass                       # the rest are still running: report them as pending
 
-        # Remove completed from active list
-        self.active_tasks = [f for f in self.active_tasks if not f.done()]
+        # Remove what was collected; a task that finished after the wait is collected next poll.
+        self.active_tasks = [f for f in self.active_tasks if f not in collected]
 
         return {
             'tasks_completed': len(completed),

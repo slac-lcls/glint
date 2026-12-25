@@ -10,14 +10,17 @@ and swallowed the resulting exception -- so it reported nothing and passed every
 Hence the assertions below: the check must FIRE (produce a correlation), must DROP on a
 shifted geometry, and a check that errors must NOT read as healthy.
 
-CPU-only (numpy + the drp-benchmarks RadialIntegrator); no GPU or torch required.
+CPU-only; no GPU or torch required. Uses the drp-benchmarks RadialIntegrator when it is importable
+and otherwise a plain numpy radial binning with the same integrate(image) -> (q, I) contract, so the
+check's logic is exercised on a bare CI runner too (the integrator itself is drp-benchmarks' to test).
 """
 import os
 import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.expanduser('~/git/glint-claude'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+import glint.gpu_pool as gpu_pool  # noqa: E402
 from glint.gpu_pool import GPUPool, _profile_corr  # noqa: E402
 
 H = W = 96
@@ -41,11 +44,32 @@ def _rings(cx, cy, radii=(12.0, 21.0, 33.0, 44.0), width=1.6, seed=0):
     return img
 
 
-def _pool(cx=W / 2, cy=H / 2):
+class _NumpyRadial:
+    """Mean intensity in NBIN equal-width |q| bins; NaN where a bin is empty (as the CSR one)."""
+
+    def __init__(self, q_per_pixel, nbin=NBIN):
+        q = np.asarray(q_per_pixel, float).ravel()
+        edges = np.linspace(q.min(), q.max(), nbin + 1)
+        self.idx = np.clip(np.searchsorted(edges, q, side='right') - 1, 0, nbin - 1)
+        self.n = np.bincount(self.idx, minlength=nbin).astype(float)
+        self.qc = 0.5 * (edges[1:] + edges[:-1])
+        self.nbin = nbin
+
+    def integrate(self, image):
+        s = np.bincount(self.idx, weights=np.asarray(image, float).ravel(), minlength=self.nbin)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            return self.qc, np.where(self.n > 0, s / self.n, np.nan)
+
+
+def _integrator(qmap):
+    return gpu_pool._drp_radial(qmap, nbin=NBIN) if gpu_pool._drp_radial is not None else _NumpyRadial(qmap)
+
+
+def _pool(cx=W / 2, cy=H / 2, **kw):
     """A pool whose integrator is built on the geometry centred at (cx, cy)."""
     pool = GPUPool(n_gpus=1, use_threading=False,
-                   reference_cell=np.eye(3), detector_geometry=_qmap(cx, cy))
-    assert pool._integrator is not None, "RadialIntegrator unavailable -- is drp-benchmarks present?"
+                   reference_cell=np.eye(3), integrator=_integrator(_qmap(cx, cy)), **kw)
+    assert pool._integrator is not None
     return pool
 
 
@@ -121,6 +145,45 @@ def test_stats_report_drift():
     assert s['geometry_drift_count'] == 1, s
     assert s['geometry_stable_count'] == 1, s
     assert s['geometry_profile_correlation_min'] < 0.90, s
+
+
+def test_first_injection_baseline_measures_change_only():
+    """With no supplied baseline the first injection IS the baseline: a geometry that is wrong
+    from the start reads 'seeded' then 'stable'. The result says which baseline it used, so a
+    'stable' here is not read as 'the calibration is right'."""
+    pool = _pool(W / 2 + 9.0, H / 2 - 6.0)                  # mis-centred from the start
+    first = _validate(pool, _rings(W / 2, H / 2, seed=1))
+    later = _validate(pool, _rings(W / 2, H / 2, seed=2))
+    assert first['stability'] == 'seeded' and first['baseline'] == 'first_injection', first
+    assert later['stability'] == 'stable' and later['baseline'] == 'first_injection', later
+
+
+def test_supplied_baseline_catches_a_wrong_initial_calibration():
+    """A baseline profile from a trusted calibration lets injection 1 already read 'drift'."""
+    good = _integrator(_qmap(W / 2, H / 2))
+    _, baseline = good.integrate(_rings(W / 2, H / 2, seed=0))
+    pool = _pool(W / 2 + 9.0, H / 2 - 6.0, reference_profile=baseline)   # wrong geometry
+    r = _validate(pool, _rings(W / 2, H / 2, seed=1))
+    assert r['baseline'] == 'supplied', r
+    assert r['stability'] == 'drift' and r['profile_correlation'] < 0.90, r
+    ok = _pool(reference_profile=baseline)                                  # right geometry
+    assert _validate(ok, _rings(W / 2, H / 2, seed=1))['stability'] == 'stable'
+
+
+def test_geometry_asked_for_without_an_integrator_is_an_error():
+    """detector_geometry given but the drp-benchmarks integrator not importable: the check the
+    caller asked for cannot run, which must read 'error', not an empty (healthy-looking) {}."""
+    saved = gpu_pool._drp_radial
+    gpu_pool._drp_radial = None
+    try:
+        pool = GPUPool(n_gpus=1, use_threading=False, reference_cell=np.eye(3),
+                       detector_geometry=_qmap(W / 2, H / 2))
+    finally:
+        gpu_pool._drp_radial = saved
+    res = pool.validate_reference(np.zeros((0, 3)), image=_rings(W / 2, H / 2))
+    assert res['geometry'].get('stability') == 'error', res['geometry']
+    assert 'RadialIntegrator' in res['geometry']['error'], res['geometry']
+    assert res['validation']['all_agree'] is False
 
 
 def test_profile_corr_handles_empty_bins():

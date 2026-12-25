@@ -129,14 +129,14 @@ def stats(hkldir, cell, dmin, nshell, outer, cut):
 
 def task(arm, size, rep, ids, arm_files, header, spans, a):
     tag = f"{arm}_n{size}_r{rep}"
-    od = f"{a.out}/merges/{tag}"
+    od = os.path.abspath(f"{a.out}/merges/{tag}")      # absolute: partialator runs with cwd=od
     res = f"{a.out}/results/{tag}.json"
     if os.path.exists(res):
         return tag, "cached"
     os.makedirs(od, exist_ok=True)
     t0 = time.time()
     if not os.path.exists(f"{od}/merged.hkl2"):
-        st = f"{a.tmp}/{tag}.stream"
+        st = os.path.abspath(f"{a.tmp}/{tag}.stream")
         write_subset(arm_files, header, spans, ids, st)
         with open(f"{od}/partialator.log", "w") as lg:
             rc = subprocess.run([CRYSTFEL, "-i", st, "-o", f"{od}/merged.hkl", "-y", os.environ.get("PG", "422"), "--model=unity",

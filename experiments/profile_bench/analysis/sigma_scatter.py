@@ -125,7 +125,8 @@ for arm in args.arms.split(","):
     out[arm] = analyse(x, sg, cell, args.dmin, args.min_mult, args.nbin)
     out[arm]["n_runs"] = len(files)
     em = out[arm]["error_model"]
-    print(f"{arm}: {out[arm]['n_obs']} obs, {out[arm]['n_unique']} unique, a={em['a']:.3f} b={em['b']:.3f}")
+    fmt = lambda v: "undefined" if v is None else f"{v:.3f}"   # b is None when the fit gives a^2 <= 0
+    print(f"{arm}: {out[arm]['n_obs']} obs, {out[arm]['n_unique']} unique, a={fmt(em['a'])} b={fmt(em['b'])}")
     for r in out[arm]["bins"]:
         print(f"   <I>/sig {r['snr_lo']:8.2f}..{r['snr_hi']:8.2f}  n={r['n']:8d}  rms(delta)={r['rms_delta']:6.3f}"
               f"  mad(delta)={r['mad_delta']:6.3f}")

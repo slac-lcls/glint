@@ -291,6 +291,13 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_streamdriver_laue.py
 
+      # StreamDriver merge fixes from an adversarial review of merged PRs: zero-intensity in-frame
+      # reflections merged (sig > 0 is the off-frame test), a double-hit rate on the null's denominator,
+      # and a refined reference's own symmetry not refused as ambiguous.
+      - name: experiments/test_streamdriver_merge_fixes.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_streamdriver_merge_fixes.py
+
       # ...and that the class derived from the header reads the CENTERING: hexagonal + H/R (a
       # rhombohedral lattice on hexagonal axes) is -3m1, not 6/mmm, whose extra operators merge
       # allowed reflections with absent ones. Every other input is pinned against a verbatim copy

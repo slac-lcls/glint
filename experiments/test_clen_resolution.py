@@ -415,7 +415,9 @@ def test_a_panel_at_no_distance_is_refused(d, cxi):
 
     g = G.parse_geom(put(d, clen="clen = -0.12"))
     stopped, why = refused(lambda: (panels_from_geom(g), G.peaks_to_q(peaks, g, WL)))
-    check("a negative distance is still accepted", why == "no error raised", why)
+    # #291 pinned this as accepted; #305 refuses it: a .geom puts the detector at +z, and an LCLS encoder of -1
+    # (PV not recorded) gives z < 0 that indexed without a message (geom.check_panel_z)
+    check("a negative distance is refused", stopped and "behind the sample" in why, why)
     blank = os.path.join(d, "blank.stream")                                       # no peaks, so peaks_to_q checks nothing
     with open(blank, "w") as f:
         f.write(f"----- Begin chunk -----\nImage filename: {h5}\nEvent: //0\nPeaks from peak search\n"

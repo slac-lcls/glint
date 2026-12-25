@@ -329,13 +329,18 @@ Z_FLOOR = 1e-6                                            # m; a panel nearer th
 
 
 def check_panel_z(name, z):
-    """z [m] of a panel, or a ValueError when it is 0 or not finite: the .geom or the encoder gave no distance.
+    """z [m] of a panel, or a ValueError when it is not above 0 or not finite: the .geom or the encoder gave no distance.
 
     At z = 0 every |q| is sqrt(2)/lambda and every predicted spot falls on the beam centre, so indexing finds
-    nothing and integration reads one pixel for all reflections, both without a message."""
-    if not (np.isfinite(z) and abs(z) > Z_FLOOR):
-        raise ValueError(f"panel {name}: clen + coffset = {z:g} m, so the detector distance is unknown. "
-                         f"Write it in the .geom, e.g. `clen = 0.12`.")
+    nothing and integration reads one pixel for all reflections, both without a message. A negative z puts the
+    panel behind the sample, so every q points backwards; no detector of this pipeline is there. LCLS CXI files
+    write EncoderValue = -1 when the detector PV was not recorded (120 mfxx49820 CXI files on S3DF do), and with
+    coffset -0.1376 m that read as z = -0.139 m and was indexed without a message."""
+    if not (np.isfinite(z) and z > Z_FLOOR):
+        why = (" puts the panel behind the sample (an encoder that reads -1 often means its PV was not recorded)"
+               if np.isfinite(z) and z < -Z_FLOOR else ", so the detector distance is unknown")
+        raise ValueError(f"panel {name}: clen + coffset = {z:g} m{why}. "
+                         f"Write the distance in the .geom, e.g. `clen = 0.12`.")
     return z
 
 

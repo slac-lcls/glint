@@ -177,10 +177,35 @@ def test_mixed_spelling_panels(d):
             check(f"{label}: reads 4.5 mm ({z})", isinstance(z, float) and abs(z - 0.0045) < 1e-12)
 
 
+def test_missing_encoder_sentinel(d):
+    print("\n[clen] EncoderValue = -1 (PV not recorded) with coffset -0.1376 m: z < 0 is refused, z > 0 is read")
+    # The numbers of nclaret's mfxx49820 r0016.geom: 120 CXI files on S3DF hold -1 on every event, the
+    # LUTE peakfinding ones 240.573. -1 mm + -0.1376 m = -0.1386 m passed the |z| tests before.
+    h5p = os.path.join(d, "sentinel.h5")
+    with h5py.File(h5p, "w") as f:
+        f["/LCLS/detector_1/EncoderValue"] = np.array([-1.0, 240.573])
+    g = os.path.join(d, "sentinel.geom")
+    Path(g).write_text("clen = /LCLS/detector_1/EncoderValue\ncoffset = -0.1376\n"
+                       "p0/min_fs = 0\np0/max_fs = 9\np0/min_ss = 0\np0/max_ss = 9\np0/fs = +1.0x\n"
+                       "p0/ss = +1.0y\np0/corner_x = 0\np0/corner_y = 0\np0/res = 10000\n")
+    panels, glob = LB.parse_geom(g)
+    spec = LB.clen_spec_of(panels, glob, g)
+    with h5py.File(h5p, "r") as h5:
+        ok, msg = raises(lambda: LB.resolve_clen_m(spec, h5, 0, None, g, panels))
+        check("event 0 (-1): refused", ok and "behind the sample" in msg, msg)
+        z = LB.resolve_clen_m(spec, h5, 1, None, g, panels)
+        check(f"event 1 (240.573): clen 0.240573 m, z 0.103 m ({z:.6f})", abs(z - 0.240573) < 1e-12)
+    ok, msg = raises(lambda: G.check_panel_z("p0", -0.5))
+    check("a literal negative z is refused too", ok and "behind the sample" in msg, msg)
+    ok, msg = raises(lambda: G.check_panel_z("p0", 0.0))
+    check("z = 0 keeps its own message", ok and "unknown" in msg, msg)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as d:
         test_clen_routes_agree(d)
         test_geom_coords_bare_axis(d)
         test_mixed_spelling_panels(d)
+        test_missing_encoder_sentinel(d)
     print(f"\n{'ALL PASS' if not FAILS else 'FAILED: ' + '; '.join(FAILS)}")
     sys.exit(1 if FAILS else 0)

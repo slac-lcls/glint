@@ -55,7 +55,21 @@ def test_pearson_r_excludes_the_falsifier():
     assert 'nm != "inverse"' in block, "the recorded r = +0.997 excludes the `inverse` falsifier arm"
 
 
+def test_sweep_refuses_a_scale_sensitive_refiner():
+    """Mean-one intensity factors change the per-frame weight total. Only the normalised-gradient
+    refiner is blind to that, so the sweep must refuse any other REFINER before it runs an arm
+    (Copilot on glint#301)."""
+    src = open(os.path.join(ROOT, "experiments/weight_sweep.py"), encoding="utf-8").read()
+    assert 'SCALE_FREE_REFINERS = ("grad",)' in src, "no scale-free refiner allow-list"
+    i = src.index("if gf.REFINER not in SCALE_FREE_REFINERS:")
+    assert "sys.exit(" in src[i:i + 200], "the refiner check does not stop the sweep"
+    assert i < src.index("QTXT, QI, OUT = sys.argv"), "the refiner check runs after the sweep starts"
+    gf = open(os.path.join(ROOT, "glint/glint_fast.py"), encoding="utf-8").read()
+    assert 'REFINER = os.environ.get("REFINER", "grad")' in gf, "the default refiner is no longer grad"
+
+
 if __name__ == "__main__":
     test_weight_patch_reaches_the_blind_indexers()
     test_pearson_r_excludes_the_falsifier()
+    test_sweep_refuses_a_scale_sensitive_refiner()
     print("ALL PASS")

@@ -2126,14 +2126,16 @@ class StreamDriver:
                     pi = cp.asnumpy(pi)
             q = None
             pkq = None
+            npk = int(fs.size)
             if fs.size >= self.min_peaks:
                 q = peaks_to_q(fs, ss, self.panels, self.clen_m, self.wavelength_A)
                 ok = q_rows_ok(q)
                 q = q[ok]
+                npk = len(q)                                     # the cleaned count, once q exists
                 if self.stream_peaks and len(q) >= self.min_peaks:
                     pkq = np.stack([fs[ok], ss[ok], pi[ok]], 1)
                 q = q if len(q) >= self.min_peaks else None
-            counts.append(int(fs.size))                          # what push() reports on a blank
+            counts.append(npk)                                   # what the per-frame warm-up (_ingest_blind_q) reports
             qmap.append(q)
             if pkqmap is not None:
                 pkqmap.append(pkq)

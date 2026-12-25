@@ -52,6 +52,16 @@ import glint.glint_fast as gf
 import glint.hybrid_stream as hs
 from glint.glint_fast import matched
 from glint.multishot import same_lattice
+
+# The arms rescale each frame's weights by a mean-one intensity factor, which changes the weight
+# TOTAL as well as its shape whenever intensity correlates with |q|. The default M3 refiner (grad,
+# and its fused twin) steps along the normalised gradient, so a per-frame constant factor cannot
+# move it, and the strict gate counts peaks, not weight. A refiner with fixed damping (newton) or
+# an absolute step would see the scale change too, and the sweep would no longer vary shape alone.
+SCALE_FREE_REFINERS = ("grad",)
+if gf.REFINER not in SCALE_FREE_REFINERS:
+    sys.exit(f"weight_sweep: REFINER={gf.REFINER!r} is not scale-free; the intensity arms would change "
+             f"the weight total as well as its shape. Run with REFINER unset (grad).")
 LYSO = gf.LYSO
 
 QTXT, QI, OUT = sys.argv[1], sys.argv[2], sys.argv[3]

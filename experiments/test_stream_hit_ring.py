@@ -322,6 +322,28 @@ def test_warmup_batch_keeps_stream_peaks_for_rescued_picks():
             assert len(chunks[k]["peaks"]) > 0, (k, chunks[k])
 
 
+def test_warmup_batch_blank_reports_the_cleaned_peak_count():
+    """An unpicked warm-up frame reports the count the per-frame warm-up would: rows q_rows_ok
+    keeps, once q exists (Copilot on glint#301: warmup_batch reported the raw finder count, so 40
+    detections with 3 usable rows read 40 here and 3 through push())."""
+    rng = np.random.default_rng(SEED + 43)
+    stack = np.stack([_frame("A", rng) for _ in range(5)])
+    probe, _ = _drv(Mc=None)
+    raw = [int(np.asarray(probe.finder.find(f)["x"]).size) for f in stack]
+    real_ok = sd.q_rows_ok
+    sd.q_rows_ok = lambda q: np.r_[np.zeros(2, bool), real_ok(q)[2:]]   # two unusable rows per frame
+    try:
+        drv, _ = _drv(Mc=None, events=True, B=8, warm_topk=2, warm_floor=0, warmup_nbest=1,
+                      lock_support=2, lock_gap=1)
+        drv.warmup_batch(stack)
+    finally:
+        sd.q_rows_ok = real_ok
+    blanks = [e for e in drv.events if e["outcome"] == "blank"]
+    assert len(blanks) == 3, [e["outcome"] for e in drv.events]
+    for e in blanks:
+        assert e["n_peaks"] == raw[e["ev"]] - 2, (e, raw)
+
+
 # ------------------------------------------------------------------ options -------------------------
 def test_options_are_validated_and_off_by_default():
     d, _ = _drv()
@@ -347,6 +369,7 @@ def test_options_are_validated_and_off_by_default():
 
 
 TESTS = [test_hits_only_batches_count_hits_and_nothing_else_changes,
+         test_warmup_batch_blank_reports_the_cleaned_peak_count,
          test_hits_only_on_the_peaks_in_path,
          test_relock_rescue_integrates_the_kept_frames,
          test_a_small_store_evicts_the_oldest_and_those_stay_index_only,

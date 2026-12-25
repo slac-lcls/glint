@@ -276,6 +276,43 @@ def main():
     stacked = profile_integrate_frames(fr, pr, PANELS, np.stack([dense[2], sp_mask]), device="cpu", batch=2)
     d = max(max(rel(x[0], y[0]), rel(x[1], y[1])) for x, y in zip(stacked, as_list))
     check(d == 0.0, f"an (F, H, W) mask array is one mask per frame, as a list is: max rel |d| = {d:.1e}")
+    print("G the CLI routes give the profile fit the .geom mask")
+    from glint.predict import _ProfileQueue, _geom_mask
+    q = _ProfileQueue(PANELS, dict(batch=2))
+    ra, rb = {}, {}
+    q.add(ra, dense[0], dense[1], dense[2]); q.add(rb, sp_img, sp_pred, sp_mask)
+    direct = profile_integrate_frames(fr, pr, PANELS, [dense[2], sp_mask], device="cpu", batch=2)
+    keep = (direct[1][1] > 0) & np.isfinite(direct[1][0])
+    check(len(rb["I"]) == int(keep.sum()) and rel(rb["I"], direct[1][0][keep]) == 0.0,
+          "_ProfileQueue passes each frame's mask to the fit")
+    try:
+        import h5py, tempfile
+    except ImportError:
+        h5py = None
+        print("  SKIPPED the .geom mask reader: no h5py")
+    if h5py is not None:
+        with tempfile.TemporaryDirectory() as d:
+            img_f, mask_f = os.path.join(d, "img.h5"), os.path.join(d, "mask.h5")
+            bad = (~sp_mask).astype(np.uint8)                      # 0 = good, the .geom default
+            with h5py.File(img_f, "w") as f:
+                f["/m2"] = bad; f["/m3"] = np.stack([np.zeros_like(bad), bad])
+            with h5py.File(mask_f, "w") as f:
+                f["/m"] = bad * 7
+            sh = sp_img.shape
+            check(_geom_mask({}, None, img_f, 0, sh) is None, "no mask key: no mask")
+            check(np.array_equal(_geom_mask({"mask": "/m2"}, None, img_f, 0, sh), sp_mask),
+                  "a mask in the image file")
+            check(np.array_equal(_geom_mask({"mask": "/m3"}, None, img_f, 1, sh), sp_mask)
+                  and bool(_geom_mask({"mask": "/m3"}, None, img_f, 0, sh).all()), "a per-event mask")
+            g = {"mask": "/m", "mask_file": mask_f, "mask_good": "0"}
+            check(np.array_equal(_geom_mask(g, None, img_f, 0, sh), sp_mask), "a mask from mask_file")
+            for bad_g, what in (({"mask": "/nope"}, "a missing mask"),
+                                ({"mask": "/m2"}, "a mask that does not fit the frame")):
+                try:
+                    _geom_mask(bad_g, None, img_f, 0, (sh[0] + 1, sh[1]) if "fit" in what else sh)
+                    check(False, f"{what} is refused")
+                except ValueError:
+                    check(True, f"{what} is refused")
     if ld is None:
         print("SKIPPED the laue-dials reference checks: set LAUE_DIALS_INTEGRATION to laue-dials' "
               "src/laue_dials/algorithms/integration.py")

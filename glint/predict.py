@@ -1106,6 +1106,41 @@ def _check_gain(adu_per_photon):
         raise ValueError(f"adu_per_photon must be a finite positive number, got {adu_per_photon!r}")
 
 
+def _geom_mask(glob, h5_of, image_path, ev, shape):
+    """The good-pixel mask for one frame, read the way ``lute_bridge.frames_from_cxi`` reads it for
+    peak finding: the .geom's global ``mask`` dataset, good where it equals ``mask_good`` (default 0).
+    It comes from ``mask_file`` when the .geom names one, else from the image file itself. A mask with
+    one more axis than the frame is per event (``[ev]``, or ``[0]`` for a singleton axis); a slab stack
+    may share one (ss, fs) mask. None when
+    the .geom names no mask. A named mask that is missing or does not fit the frame is refused,
+    since integrating on the bad pixels it was meant to remove is the silent alternative."""
+    key = glob.get("mask")
+    if not key:
+        return None
+    src = str(glob.get("mask_file") or image_path)
+    if h5_of is None:                                 # no open handles to reuse: read and close
+        import h5py
+        with h5py.File(src, "r") as f:
+            return _geom_mask(glob, lambda _p: f, image_path, ev, shape)
+    f = h5_of(src)
+    if key not in f:
+        raise ValueError(f"the .geom names mask {key!r}"
+                         + (f" in mask_file {src}" if glob.get("mask_file") else "")
+                         + f", which is not in {src}")
+    m = f[key]
+    if m.ndim == len(shape) + 1:
+        m = m[0] if m.shape[0] == 1 else m[ev]
+    m = np.asarray(m)
+    if len(shape) == 3 and m.ndim == 3 and m.shape[0] == 1:
+        m = m[0]
+    if len(shape) == 3 and m.ndim == 2:               # one (ss, fs) mask for every slab, as frames_from_cxi
+        m = np.broadcast_to(m, tuple(shape))
+    if m.shape != tuple(shape):
+        raise ValueError(f"{src}:{key} mask shape {m.shape} does not fit the {tuple(shape)} frame of "
+                         f"{image_path} event {ev}")
+    return m == int(str(glob.get("mask_good", "0")), 0)
+
+
 class _ProfileQueue:
     """Frames waiting for the batched profile fit. ``add`` queues one result's frame and prediction
     and fits a full batch when there is one; ``flush`` fits the rest. Each returns (n_frames,
@@ -1119,17 +1154,19 @@ class _ProfileQueue:
             raise ValueError("profile batch must be a positive integer, got %r" % self.kw.get("batch"))
         self.items = []
 
-    def add(self, r, frame, pred):
-        self.items.append((r, np.asarray(frame), pred))
+    def add(self, r, frame, pred, mask=None):
+        self.items.append((r, np.asarray(frame), pred, mask))
         return self.flush() if len(self.items) >= self.batch else (0, 0)
 
     def flush(self):
         from glint.profile_integrate import profile_integrate_frames
         if not self.items:
             return 0, 0
-        rs, frames, preds = zip(*self.items)
+        rs, frames, preds, masks = zip(*self.items)
         self.items = []
-        out = profile_integrate_frames(list(frames), list(preds), self.panels, **self.kw)
+        masks = (None if all(m is None for m in masks) else
+                 [np.ones(f.shape, bool) if m is None else m for f, m in zip(frames, masks)])
+        out = profile_integrate_frames(list(frames), list(preds), self.panels, masks, **self.kw)
         n = tot = 0
         for r, pred, (I, sig, peak, bg) in zip(rs, preds, out):
             keep = np.isfinite(I) & np.isfinite(sig) & (sig > 0)   # non-positive I kept: glint#130
@@ -1164,6 +1201,8 @@ def integrate_frames(results, geom, image_dir=".", data_path=None, dmin=2.0, tol
     ``integrator`` is ``"box"`` (``integrate_spots``, the default) or ``"profile"``, the laue-dials
     profile fit (``glint.profile_integrate``). The profile fit queues frames and fits them in
     device batches, with ``profile_kw`` passed to ``profile_integrate_frames``.
+    The profile fit is given the .geom's ``mask`` (``mask_good``, ``mask_file``; ``_geom_mask``), so
+    masked pixels stay out of the fit and its neighbour profiles. The box sum takes no mask.
 
     ``adu_per_photon`` divides each frame by the detector gain before it is integrated, so I and
     sigma come out in photons. Both integrators put a Poisson variance on the counts they are given;
@@ -1191,14 +1230,16 @@ def integrate_frames(results, geom, image_dir=".", data_path=None, dmin=2.0, tol
         M = r.get("M")
         if M is None:
             continue
-        img = _load_image(os.path.join(image_dir, os.path.basename(str(r.get("image", "")))),
+        img_path = os.path.join(image_dir, os.path.basename(str(r.get("image", ""))))
+        img = _load_image(img_path,
                           data_path, r.get("event", 0),       # THIS result's event, not frame 0 (glint#136)
                           n_panels=len(panels), event_axis=event_axis, panel_slabs=panel_slabs)
         pred = predict_spots(M, panels, clen, lam, dmin=dmin, tol=tol)
         if adu_per_photon:
             img = np.asarray(img, np.float32) / np.float32(adu_per_photon)
         if pending is not None:
-            n_, t_ = pending.add(r, img, pred)
+            mask = _geom_mask(geom.get("global", {}), None, img_path, r.get("event", 0), np.shape(img))
+            n_, t_ = pending.add(r, img, pred, mask)
             n += n_; tot += t_
             continue
         if img.ndim == 3:                             # un-assembled panel stack -> slab-local (glint#148)
@@ -1359,7 +1400,8 @@ def integrate_cxi(results, geom_path, wavelength_A=None, dmin=2.0, tol=0.006, ha
                 frame = frame / np.float32(adu_per_photon)
             r["M"] = M                    # canonical M, so the stream cell matches the hkl
             if pending is not None:
-                n_, t_ = pending.add(r, frame, pred)
+                mask = _geom_mask(glob, _h5, str(r.get("image")), ev, frame.shape)
+                n_, t_ = pending.add(r, frame, pred, mask)
                 n += n_; tot += t_
             else:
                 I, sig, peak, bg = integrate_spots(frame, pred, half=half, bg_mode=bg_mode)

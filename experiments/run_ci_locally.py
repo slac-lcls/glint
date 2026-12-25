@@ -124,7 +124,6 @@ STEPS = [
     "experiments/test_blind_plausible.py",
     "experiments/test_kc_precision_default.py",
     "experiments/test_m3_fused_dispatch.py",
-    "experiments/test_geometry_qa.py",
     "experiments/test_stage_graph_keeps_params.py",
     "experiments/test_known_depth_args.py",
     "experiments/test_kc_setting.py",

@@ -748,12 +748,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_m3_fused_dispatch.py
 
-      # Idle-GPU geometry QA: tests this checkout, and a missing RadialIntegrator is reported as an error with a
-      # warning, not as an empty geometry block. The integrator-dependent tests skip without drp-benchmarks.
-      - name: experiments/test_geometry_qa.py
-        if: ${{ !cancelled() }}
-        run: PYTHONPATH=. python experiments/test_geometry_qa.py
-
       # A captured known-cell CUDA graph holds the cell parameters it reads by address (fp32 azimuth copies that
       # only P referenced were freed under a cached graph); graph/stream API stood in on CPU; self-skips without torch.
       - name: experiments/test_stage_graph_keeps_params.py

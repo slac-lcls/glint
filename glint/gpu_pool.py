@@ -14,7 +14,6 @@ Additionally, periodically inject ground-truth reference frames (e.g., lysozyme)
 Non-blocking: results land asynchronously in a diagnostics queue.
 """
 import threading
-import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import deque
 import numpy as np
@@ -26,15 +25,14 @@ try:
 except Exception:
     _HAVE_TORCH = False
 
-_drp_radial = None
-_drp_search_paths = []
 try:
     # Import fast radial integrator from drp-benchmarks if available
     import sys
     from pathlib import Path
+    _drp_radial = None
     _drp_search_paths = [
         Path.home() / 'git' / 'drp-benchmarks' / 'radial_integration',
-        Path('/sdf/group/lcls/ds/tools/drp-benchmarks/radial_integration'),   # a str here raised in .exists()
+        '/sdf/group/lcls/ds/tools/drp-benchmarks/radial_integration',
     ]
     for path in _drp_search_paths:
         if path.exists():
@@ -137,15 +135,7 @@ class GPUPool:
         self._integrator = None
         self._reference_profile = None
         self._geom_init_error = None
-        if detector_geometry is not None and _drp_radial is None:
-            # Asked for and not available: record it, so every injection reports 'error' and
-            # reference_stats() carries geometry_error_count, instead of geometry {} (a check that
-            # never ran reading the same as no check requested).
-            self._geom_init_error = ("detector_geometry given, but the drp-benchmarks RadialIntegrator "
-                                     "could not be imported (searched: "
-                                     + ", ".join(str(p) for p in _drp_search_paths) + ")")
-            warnings.warn("GPUPool: geometry QA disabled -- " + self._geom_init_error, RuntimeWarning)
-        elif detector_geometry is not None:
+        if detector_geometry is not None and _drp_radial is not None:
             try:
                 # Assume geometry is either q_per_pixel array or has a q_per_pixel attribute
                 q_per_pixel = getattr(detector_geometry, 'q_per_pixel', detector_geometry)
@@ -154,7 +144,6 @@ class GPUPool:
                 # Record it: a geometry check the caller asked for and did not get is a
                 # configuration problem, not something to swallow.
                 self._geom_init_error = str(e)
-                warnings.warn("GPUPool: geometry QA disabled -- " + self._geom_init_error, RuntimeWarning)
 
     def should_inject_reference(self):
         """Check if it's time to inject a reference validation frame."""

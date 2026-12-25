@@ -31,6 +31,12 @@ import sys
 import numpy as np
 from scipy.ndimage import distance_transform_edt
 
+try:
+    import torch  # noqa: F401  (glint.profile_integrate needs it)
+except ImportError:
+    print(f"SKIP {os.path.basename(__file__)} -- no torch")
+    sys.exit(0)
+
 from glint.profile_integrate import profile_integrate_frames
 
 FAIL = []
@@ -215,7 +221,7 @@ def main():
             same = all(np.array_equal(a[1] > 0, b[1] > 0) for a, b in zip(g64, g32))
             dI = max(float(np.max(np.abs(a[0] - b[0]) / np.maximum(a[1], 1e-9), initial=0))
                      for a, b in zip(g64, g32))
-            check(dI < 1e-3, f"cuda float32 vs float64: same kept set={same}, max |dI|/sigma = {dI:.1e}")
+            check(same and dI < 1e-3, f"cuda float32 vs float64: same kept set={same}, max |dI|/sigma = {dI:.1e}")
     print("D one prediction")
     img, pred, mask = make_frame(9)
     one = profile_integrate_frames([img], [pred[:1]], PANELS, [mask], device=devs[-1])[0]

@@ -4,11 +4,15 @@
   * merge-free accuracy: per resolution shell, the Pearson CC between each arm's single-shot
     (partial) intensities and |Fcalc|^2 from the reference model. Partiality spreads both arms
     the same way, so the difference between arms is the integrator's;
-  * the arms against each other on the observations both kept: CC of I, median sigma ratio;
+  * the arms against each other on the observations both kept: CC of I, median sigma ratio. The
+    GLINT arms write photons; CrystFEL integrates the raw frames in ADU, so --adu-per-photon converts
+    the crystfel arm to photons first (without it the crystfel arm stays in ADU, and summary.json
+    says so under "units");
   * I/sigma per shell;
   * torchref final Rwork/Rfree (refine_torchref.py) and the anomalous peak heights (anom_peaks.py).
 
-    python report.py --work WORK --integrators box,profile --runs r1 r2 ... --pdb 4YOP.pdb -o summary.json
+    python report.py --work WORK --integrators box,profile,crystfel --adu-per-photon 10 --runs r1 r2 ... \
+        --pdb 4YOP.pdb -o summary.json
 """
 import argparse
 import glob
@@ -93,11 +97,19 @@ def main():
     ap.add_argument("--dmin", type=float, default=1.9)
     ap.add_argument("--reindex", default="h,k,l", help="stream indices -> the --cell/--sg (model) setting")
     ap.add_argument("--max-chunks", type=int, default=0, help="per run, for the per-observation stats")
+    ap.add_argument("--adu-per-photon", type=float, default=None,
+                    help="detector gain: the ADU arms' I and sigma are divided by it, to GLINT's photons")
+    ap.add_argument("--adu-arms", default="crystfel", help="arms whose streams are in ADU")
     ap.add_argument("-o", "--out", required=True)
     a = ap.parse_args()
     integs = a.integrators.split(",")
     cell, sg = gemmi.UnitCell(*a.cell), gemmi.SpaceGroup(a.sg)
-    out = {"runs": a.runs, "integrators": integs}
+    adu_arms = [i for i in integs if i in a.adu_arms.split(",")]
+    if adu_arms and a.adu_per_photon is None:
+        print(f"warning: no --adu-per-photon, so {','.join(adu_arms)} stay in ADU and the cross-arm I and sigma "
+              "ratios include the detector gain")
+    units = {i: "ADU" if i in adu_arms and a.adu_per_photon is None else "photons" for i in integs}
+    out = {"runs": a.runs, "integrators": integs, "units": units, "adu_per_photon": a.adu_per_photon}
 
     # --- throughput -------------------------------------------------------------------------
     tot = {"t_peakfind_s": 0.0, "t_index_s": 0.0, "n_hits_with_peaks": 0, "n_indexed": 0}
@@ -125,6 +137,8 @@ def main():
             x = read_stream(f"{a.work}/streams/{i}/{r}.stream", a.max_chunks or None)
             if not len(x):
                 continue
+            if i in adu_arms and a.adu_per_photon is not None:
+                x[:, 4:6] /= a.adu_per_photon      # ADU -> photons, like the GLINT arms
             hkl = reindex(x[:, 1:4], a.reindex).astype(np.int16)
             H = rs.utils.hkl_to_asu(hkl.astype(int), sg)[0]
             cols["run"].append(np.full(len(x), ri, np.int16))

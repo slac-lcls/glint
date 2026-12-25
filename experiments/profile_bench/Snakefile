@@ -271,5 +271,5 @@ rule report:
         runtime=60,
         mem_mb=config["report_mem_mb"],      # ~5 GB a arm per 41 M observations
     shell:
-        "{PY} {HERE}/report.py --work {W} --refine-dir {PM}/refine --integrators {params.integ} "
+        "{PY} {HERE}/report.py --work {W} --refine-dir {PM}/refine --integrators {params.integ} --adu-per-photon {config[adu_per_photon]} "
         "--cell {MCELL} --sg '{config[space_group]}' --reindex {REINDEX} --dmin {config[dmin]} --runs {RUNS} --pdb {DATA}/{config[reference_pdb]} -o {output} > {log} 2>&1"

@@ -477,6 +477,39 @@ def case_nonzero_coffset(tmp):
     check(code == 0, f"glint_xtc.main exits 0 (got {code})")
     check(sorted(chunks) == want, f"one integrated chunk per indexed event (events {sorted(chunks)}, want {want})")
     frame_checks(chunks, want)
+    # The header must describe the plane the rows were predicted on (clen = --zdist, coffset 0), as the
+    # orientation-only route's stream_geometry() does. It was the raw .geom, so a CrystFEL reader put the
+    # detector at clen + coffset from the source file (adversarial review of #88 / #233).
+    geo = geom_block(os.path.join(tmp, "coffset.stream"))
+    clens = [float(v) for k, v in geo if k.rsplit("/", 1)[-1] == "clen"]
+    coffs = [float(v) for k, v in geo if k.rsplit("/", 1)[-1] == "coffset"]
+    check(clens and all(abs(c - ZDIST) < 1e-12 for c in clens) and all(c == 0.0 for c in coffs),
+          f"--integrate header geometry: clen {clens} (want {ZDIST}), coffset {coffs} (want 0)")
+    # the same for a run in which nothing indexes: the header-only stream
+    empty = os.path.join(tmp, "coffset_empty.stream")
+    args = glint_xtc.build_parser().parse_args(
+        ["--exp", "synthx", "--run", "1", "--zdist", str(ZDIST), "--geom", os.path.join(tmp, "quad_coff.geom"),
+         "--integrate", "-o", empty])
+    with contextlib.redirect_stdout(io.StringIO()):
+        glint_xtc.integrate_and_write([], args, empty, report=False)
+    geo = geom_block(empty)
+    check([float(v) for k, v in geo if k == "clen"] == [ZDIST] and
+          all(float(v) == 0.0 for k, v in geo if k.rsplit("/", 1)[-1] == "coffset"),
+          f"--integrate header with no indexed frame: {[(k, v) for k, v in geo if 'clen' in k or 'coffset' in k]}")
+
+
+def geom_block(path):
+    """(key, value) pairs of a stream's geometry block."""
+    out, inside = [], False
+    for line in open(path):
+        if line.startswith("----- Begin geometry file"):
+            inside = True
+        elif line.startswith("----- End geometry file"):
+            break
+        elif inside and "=" in line.split(";")[0]:
+            k, v = line.split(";")[0].split("=", 1)
+            out.append((k.strip(), v.strip()))
+    return out
 
 
 def case_refusals(tmp):
@@ -533,6 +566,17 @@ def case_predict_guard():
           "predict_spots at 1.3 A still predicts")
 
 
+def case_spaced_z_sign():
+    """A z term with a space after its sign (`- 0.2z`) is zeroed whole. The regex took the bare sign as
+    not part of the term and wrote `+1x -  +0z`, which no reader parses (Copilot on #305)."""
+    for d in ("+1x - 0.2z", "1x - 0.2 z", "+1.0x +0.0y -0.1z"):
+        out = glint_xtc.stream_geometry(f"clen = 0.1\np0/fs = {d}\n", 0.12)
+        line = next(l for l in out.splitlines() if l.startswith("p0/fs"))
+        rhs = line.split("=", 1)[1]
+        check(re.search(r"[+-]\s*[+-]", rhs) is None and rhs.count("z") == 1 and "+0z" in rhs and "x" in rhs,
+              f"stream_geometry({d!r}) -> {rhs!r}")
+
+
 def main():
     global COORDS
     with tempfile.TemporaryDirectory() as tmp:
@@ -546,6 +590,7 @@ def main():
         case_nonzero_coffset(tmp)
         case_refusals(tmp)
         case_predict_guard()
+        case_spaced_z_sign()
     print()
     if FAILS:
         print(f"{len(FAILS)} FAILED")

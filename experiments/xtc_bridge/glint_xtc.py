@@ -211,7 +211,7 @@ def stream_geometry(geom_text, zdist):
             elif prop in ("fs", "ss"):
                 prefix, direction = line.split("=", 1)
                 direction = re.sub(
-                    r"[+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)?\s*z",
+                    r"[+-]?\s*(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)?\s*z",
                     " +0z", direction)
                 line = prefix + "=" + direction
         lines.append(line + (sep + comment if sep else ""))
@@ -287,8 +287,9 @@ def index_and_write(out, args, out_path, report=True, vote=None):
     if not frames:
         if vote is not None and not args.cell:
             vote([], 0)
-        if not getattr(args, "integrate", False):
-            geom_text = stream_geometry(geom_text, args.zdist)
+        # Both passes put the detector on one plane at --zdist (integrate_and_write, DISTANCE), so the
+        # header says so on either route: the raw .geom's clen/coffset describe a different plane.
+        geom_text = stream_geometry(geom_text, args.zdist)
         n_idx = write_stream([], out_path, geom_text=geom_text)   # header-only, valid empty stream
         return None, None, n_idx
     from glint.hybrid_stream import hybrid_index, _report
@@ -369,7 +370,7 @@ def integrate_and_write(results, args, out_path, report=True, lam_by_event=None)
     panels = [dict(p, coffset=0.0) for p in panels]    # one plane at --zdist, as pass 1 (DISTANCE)
     by_event = {int(r["event"]): r for r in results if r.get("M") is not None}
     if not by_event:
-        return write_stream_integrated([], out_path, geom_text=open(args.geom).read())
+        return write_stream_integrated([], out_path, geom_text=stream_geometry(open(args.geom).read(), args.zdist))
 
     # The same precedence pass 1 used (xtc_qreader_psana1: `wavelength or per-event`), checked for
     # every indexed event BEFORE the re-read, so a missing one costs nothing and is never a 0.0.
@@ -408,7 +409,10 @@ def integrate_and_write(results, args, out_path, report=True, lam_by_event=None)
     lam_run = args.wavelength or float(np.median(list(lams.values())))
     # predict_spots tags each reflection with its index into `panels`; the writer names the row by it
     # (partialator keys per-panel geometry off that column). Without the map every row says 'p0'.
-    n = write_stream_integrated(out, out_path, geom_text=open(args.geom).read(),
+    # The header is the plane pass 2 predicted on: clen = --zdist, coffset 0, no z in fs/ss. The raw .geom
+    # (r0016.geom: coffset -0.1376 m) put a reader's detector at clen + coffset, not where the rows were
+    # predicted and integrated; the orientation-only route already exported stream_geometry.
+    n = write_stream_integrated(out, out_path, geom_text=stream_geometry(open(args.geom).read(), args.zdist),
                                 clen_m=args.zdist, photon_eV=xtc_core.HC_EV_A / lam_run,
                                 panel_names=[p["name"] for p in panels])
     if report:

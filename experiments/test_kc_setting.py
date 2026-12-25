@@ -78,8 +78,8 @@ def driver_bases(Mc, shots, laue):
         cur["ev"] = int(d._idx[i])
         return real_int(i, M, grid, acc, *a, **kw)
 
-    def spy_std(M, ref=None):
-        out = real_std(M, ref=ref)
+    def spy_std(M, ref=None, k=0):
+        out = real_std(M, ref=ref, k=k)
         if "ev" in cur:
             cap[cur.pop("ev")] = np.array(out, float)
         return out

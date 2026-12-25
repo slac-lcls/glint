@@ -71,6 +71,7 @@ STEPS = [
     "experiments/test_laue_ops.py",
     "experiments/test_streamdriver_laue.py",
     "experiments/test_streamdriver_merge_fixes.py",
+    "experiments/test_streamdriver_review_fixes.py",
     "experiments/test_laue_centering.py",
     "experiments/test_merge_frame_gate.py",
     "experiments/test_multilattice.py",

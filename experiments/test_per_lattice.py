@@ -244,7 +244,7 @@ def test_swapped_rescue_rechecks_claims_after_rebasing():
     drv._rej[0] = (ref, 0, 5)
     drv._pl_n = 1
     verdict = dict(accepted=True, M2=candidate, misorientation=40.0)
-    drv._second_lattice = lambda q, M: (verdict, residual)
+    drv._second_lattice = lambda q, M, k=0: (verdict, residual)
     assert drv._per_lattice_rescue([0]) == [0]
     rec = drv._pl[0]
     assert (rec["m2"], rec["dominant"], rec["kept"]) == (0, "first", None), rec
@@ -266,7 +266,7 @@ def test_swap_refuses_an_ambiguous_setting():
     drv._rej[0] = (ref, 0, 5)
     drv._pl_n = 1
     verdict = dict(accepted=True, M2=candidate, misorientation=40.0)
-    drv._second_lattice = lambda q, M: (verdict, residual)
+    drv._second_lattice = lambda q, M, k=0: (verdict, residual)
     assert drv._per_lattice_rescue([0]) == [0]
     assert drv.n_setting_ambiguous == 1 and drv.n_indexed == 0
     assert drv.stats()["n_per_lattice_rescued"] == 0
@@ -294,7 +294,7 @@ def test_scrambled_control_rechecks_setting_and_claims_after_rebasing():
             drv._q[0] = q
             drv._rej[0] = (ref, 0, 5)
             drv._sl_index = lambda: None
-            drv._second_lattice = lambda q, M, r=residual: (
+            drv._second_lattice = lambda q, M, k=0, r=residual: (
                 dict(accepted=False, M2=candidate, misorientation=40.0), r)
             ml.scramble_azimuth = lambda resid, rng: resid
             ml.second_lattice_verdict = lambda *args, M2=candidate, **kwargs: (

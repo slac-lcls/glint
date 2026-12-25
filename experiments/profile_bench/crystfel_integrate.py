@@ -29,7 +29,8 @@ BEGIN = "----- Begin chunk -----\n"
 
 
 def write_solutions(stream, tags, raw, lattice, sol, lst):
-    """One solution line a lattice. Returns the events, in the stream's order, and the lattice count."""
+    """One solution line a lattice. Returns {event: lattices on it}, in the stream's order, and the
+    lattice count."""
     ev = None
     star = {}
     events = {}
@@ -42,33 +43,49 @@ def write_solutions(stream, tags, raw, lattice, sol, lst):
                 star[ln[0]] = ln.split("=")[1].split()[:3]
                 if len(star) == 3:
                     s.write(f"{raw} {ev} {' '.join(star['a'] + star['b'] + star['c'])} 0 0 {lattice}\n")
-                    events[ev] = None
+                    events[ev] = events.get(ev, 0) + 1
                     star = {}
                     n += 1
     with open(lst, "w") as f:
         for ev in events:
             f.write(f"{raw} {ev}\n")
-    return list(events), n
+    return events, n
 
 
 def reorder(path, events, out):
-    """Rewrite the stream with its chunks in `events` order. Returns (frames, reflections)."""
+    """Rewrite the stream with its chunks in `events` order. Returns (frames, reflections).
+
+    `events` maps each event to the number of crystals its chunk must hold (a list means one each).
+    report.py pairs the arms by lattice ordinal, so a requested event that came back unindexed, or
+    with a different lattice count, would shift every later lattice: that is an error, not a skip."""
+    if not isinstance(events, dict):
+        events = dict.fromkeys(events, 1)
     head = cur = []
-    chunks = {}
+    chunks, ncryst = {}, {}
     n_refl = 0
+    ev = None
     with open(path) as f:
         for ln in f:
             if ln == BEGIN:
-                cur = [ln]
+                cur, ev = [ln], None
                 continue
             cur.append(ln)
             if ln.startswith("Event: "):
-                chunks[ln.split(": ", 1)[1].strip()] = cur
+                ev = ln.split(": ", 1)[1].strip()
+                chunks[ev] = cur
+                ncryst[ev] = 0
+            elif ln.startswith("--- Begin crystal") and ev is not None:
+                ncryst[ev] += 1
             elif ln.startswith("num_reflections = "):
                 n_refl += int(ln.split("=")[1])
     missing = [e for e in events if e not in chunks]
     if missing:
         raise SystemExit(f"{path}: {len(missing)} of {len(events)} frames have no chunk, e.g. {missing[0]}")
+    wrong = [e for e in events if ncryst[e] != events[e]]
+    if wrong:
+        e = wrong[0]
+        raise SystemExit(f"{path}: {len(wrong)} of {len(events)} frames did not index as requested, "
+                         f"e.g. {e} has {ncryst[e]} crystal(s), expected {events[e]}")
     with open(out + ".part", "w") as f:
         f.writelines(head)
         for e in events:

@@ -15,10 +15,13 @@ the device timing, on CPU it still checks identity.
     python experiments/bench_pad.py --pmax 2048 --fill 1.0     # every frame at Pmax: no padding at all
 
 The timing depends on the fill fraction sum(k) / (F * Pmax) as well as on Pmax, and the script prints
-it. The default ragged batch draws k uniformly from 6..Pmax, so it is about half full at every Pmax. Real
-batches are closer to uniform: both callers of _gpu_stage (index_fused's batch() and _unfused) sort frames
-by peak count before chunking. --fill gives every frame the same count, so a sweep over --pmax at fixed
---fill, or over --fill at fixed --pmax, separates the two.
+it. The default ragged batch draws k uniformly from 6..Pmax, so it is about half full at every Pmax.
+How full a real batch is depends on the path that reaches pad. index_fused, index_all_graph on a GPU,
+index_known_deep_batch and _unfused off the shipped depth sort frames by peak count before chunking, so
+their chunks are close to uniform. index_all_graph on CPU (which is also index_fused's CPU fallback at the
+shipped depth), fused_kernels.run_fused and hybrid_stream.index_known_fast chunk frames in the order
+given, so their batches are as ragged as the input. --fill gives every frame the same count, so a sweep
+over --pmax at fixed --fill, or over --fill at fixed --pmax, separates the two.
 """
 import argparse
 import time
@@ -44,9 +47,9 @@ def pad_per_frame(frames, Pmax):
 def make_frames(F, pmax, seed=0, fill=None):
     """Synthetic frames for a batch padded to `pmax`.
 
-    fill=None: ragged, k uniform on 6..pmax, so the batch is about half full whatever pmax is. This is not
-    the typical real batch: _gpu_stage itself does not sort, but its callers sort frames by peak count
-    before chunking, so a real chunk is close to uniform.
+    fill=None: ragged, k uniform on 6..pmax, so the batch is about half full whatever pmax is. A real
+    chunk is close to uniform on the paths that sort by peak count, and ragged on those that do not (see
+    the top of this file).
     fill=f (0 < f <= 1): every frame carries round(f * pmax) peaks, so the fill fraction is f up to
     rounding, independent of pmax. A fill that rounds to zero peaks is rejected, not bumped to one."""
     rng = np.random.default_rng(seed)

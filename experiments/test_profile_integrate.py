@@ -31,6 +31,12 @@ import sys
 import numpy as np
 from scipy.ndimage import distance_transform_edt
 
+try:
+    import torch  # noqa: F401  (glint.profile_integrate needs it)
+except ImportError:
+    print(f"SKIP {os.path.basename(__file__)} -- no torch")
+    sys.exit(0)
+
 from glint.profile_integrate import profile_integrate_frames
 
 FAIL = []
@@ -215,7 +221,7 @@ def main():
             same = all(np.array_equal(a[1] > 0, b[1] > 0) for a, b in zip(g64, g32))
             dI = max(float(np.max(np.abs(a[0] - b[0]) / np.maximum(a[1], 1e-9), initial=0))
                      for a, b in zip(g64, g32))
-            check(dI < 1e-3, f"cuda float32 vs float64: same kept set={same}, max |dI|/sigma = {dI:.1e}")
+            check(same and dI < 1e-3, f"cuda float32 vs float64: same kept set={same}, max |dI|/sigma = {dI:.1e}")
     print("D one prediction")
     img, pred, mask = make_frame(9)
     one = profile_integrate_frames([img], [pred[:1]], PANELS, [mask], device=devs[-1])[0]
@@ -245,6 +251,68 @@ def main():
                     ref = reference(ld, img, pred, mask, radius, 5, 3.0, 4)
                     d = max(rel(got[0], ref[0]), rel(got[1], ref[1]))
                     check(d < 1e-8, f"{dev} {tag}: vs laue-dials, max rel |d| = {d:.1e}")
+    print("F non-finite masked pixels, argument checks, stacked masks")
+    img, pred, mask = make_frame(9)
+    assert (~mask).any()
+    zero, bad = img.astype(float), img.astype(float)
+    zero[~mask], bad[~mask] = 0.0, np.nan              # a masked pixel's value must not matter
+    for dm in (False, True):
+        for dev in devs:
+            a = profile_integrate_frames([zero, dense[0]], [pred, dense[1]], PANELS, [mask, dense[2]],
+                                         device=dev, batch=2, drop_masked=dm)[0]
+            b = profile_integrate_frames([bad, dense[0]], [pred, dense[1]], PANELS, [mask, dense[2]],
+                                         device=dev, batch=2, drop_masked=dm)[0]
+            ok = bool(np.all(np.isfinite(b[0]))) and max(rel(b[0], a[0]), rel(b[1], a[1])) < 1e-12
+            check(ok, f"{dev} drop_masked={dm}: NaN in masked pixels gives the zero-filled answer")
+    for name, v in (("batch", 0), ("batch", -1), ("k", 0), ("maxiter", 0), ("radius", -2), ("radius", 2.7)):
+        try:
+            profile_integrate_frames([img], [pred], PANELS, [mask], device="cpu", **{name: v})
+            check(False, f"{name}={v!r} is refused")
+        except ValueError:
+            check(True, f"{name}={v!r} is refused")
+    sp_img, sp_pred, sp_mask, _ = make_sparse_frame(25, 5)
+    fr, pr = [dense[0], sp_img], [dense[1], sp_pred]
+    as_list = profile_integrate_frames(fr, pr, PANELS, [dense[2], sp_mask], device="cpu", batch=2)
+    stacked = profile_integrate_frames(fr, pr, PANELS, np.stack([dense[2], sp_mask]), device="cpu", batch=2)
+    d = max(max(rel(x[0], y[0]), rel(x[1], y[1])) for x, y in zip(stacked, as_list))
+    check(d == 0.0, f"an (F, H, W) mask array is one mask per frame, as a list is: max rel |d| = {d:.1e}")
+    print("G the CLI routes give the profile fit the .geom mask")
+    from glint.predict import _ProfileQueue, _geom_mask
+    q = _ProfileQueue(PANELS, dict(batch=2))
+    ra, rb = {}, {}
+    q.add(ra, dense[0], dense[1], dense[2]); q.add(rb, sp_img, sp_pred, sp_mask)
+    direct = profile_integrate_frames(fr, pr, PANELS, [dense[2], sp_mask], device="cpu", batch=2)
+    keep = (direct[1][1] > 0) & np.isfinite(direct[1][0])
+    check(len(rb["I"]) == int(keep.sum()) and rel(rb["I"], direct[1][0][keep]) == 0.0,
+          "_ProfileQueue passes each frame's mask to the fit")
+    try:
+        import h5py, tempfile
+    except ImportError:
+        h5py = None
+        print("  SKIPPED the .geom mask reader: no h5py")
+    if h5py is not None:
+        with tempfile.TemporaryDirectory() as d:
+            img_f, mask_f = os.path.join(d, "img.h5"), os.path.join(d, "mask.h5")
+            bad = (~sp_mask).astype(np.uint8)                      # 0 = good, the .geom default
+            with h5py.File(img_f, "w") as f:
+                f["/m2"] = bad; f["/m3"] = np.stack([np.zeros_like(bad), bad])
+            with h5py.File(mask_f, "w") as f:
+                f["/m"] = bad * 7
+            sh = sp_img.shape
+            check(_geom_mask({}, None, img_f, 0, sh) is None, "no mask key: no mask")
+            check(np.array_equal(_geom_mask({"mask": "/m2"}, None, img_f, 0, sh), sp_mask),
+                  "a mask in the image file")
+            check(np.array_equal(_geom_mask({"mask": "/m3"}, None, img_f, 1, sh), sp_mask)
+                  and bool(_geom_mask({"mask": "/m3"}, None, img_f, 0, sh).all()), "a per-event mask")
+            g = {"mask": "/m", "mask_file": mask_f, "mask_good": "0"}
+            check(np.array_equal(_geom_mask(g, None, img_f, 0, sh), sp_mask), "a mask from mask_file")
+            for bad_g, what in (({"mask": "/nope"}, "a missing mask"),
+                                ({"mask": "/m2"}, "a mask that does not fit the frame")):
+                try:
+                    _geom_mask(bad_g, None, img_f, 0, (sh[0] + 1, sh[1]) if "fit" in what else sh)
+                    check(False, f"{what} is refused")
+                except ValueError:
+                    check(True, f"{what} is refused")
     if ld is None:
         print("SKIPPED the laue-dials reference checks: set LAUE_DIALS_INTEGRATION to laue-dials' "
               "src/laue_dials/algorithms/integration.py")

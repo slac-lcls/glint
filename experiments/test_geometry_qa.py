@@ -186,6 +186,16 @@ def test_geometry_asked_for_without_an_integrator_is_an_error():
     assert res['validation']['all_agree'] is False
 
 
+def test_integrator_search_paths_are_all_searchable():
+    """Every search path must support .exists(): a bare str raised AttributeError, the blanket except
+    ended the search, and a host without ~/git/drp-benchmarks (S3DF included) never found the
+    integrator under /sdf/group."""
+    import glint.gpu_pool as gp
+    assert gp._drp_search_paths, "no search paths"
+    for p in gp._drp_search_paths:
+        p.exists()                                   # raises on a str
+
+
 def test_profile_corr_handles_empty_bins():
     """Integrator returns NaN for unpopulated bins; compare only where both are finite."""
     a = np.array([1.0, 2.0, 3.0, np.nan, 5.0])

@@ -31,7 +31,7 @@ try:
     _drp_radial = None
     _drp_search_paths = [
         Path.home() / 'git' / 'drp-benchmarks' / 'radial_integration',
-        '/sdf/group/lcls/ds/tools/drp-benchmarks/radial_integration',
+        Path('/sdf/group/lcls/ds/tools/drp-benchmarks/radial_integration'),   # a str here raised in .exists()
     ]
     for path in _drp_search_paths:
         if path.exists():

@@ -24,27 +24,73 @@ set -u
 # repos that do not carry the checker at all (papers/glint, where the hook runs strict).
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"
 [ -n "$REPO_ROOT" ] || REPO_ROOT="$PWD"          # hooks run from the top of the working tree
-if [ -n "${GLINT_NUMCHECK_PATH:-}" ]; then
-    CHECKER="$GLINT_NUMCHECK_PATH"
-elif [ -f "$REPO_ROOT/experiments/check_numbers.py" ]; then
-    CHECKER="$REPO_ROOT/experiments/check_numbers.py"
-else
-    CHECKER="$HOME/git/glint/experiments/check_numbers.py"
-fi
 MODE="${GLINT_NUMCHECK:-@MODE@}"
 
 [ "$MODE" = "off" ] && exit 0
 
-if [ ! -f "$CHECKER" ]; then
-    echo "pre-push: check_numbers.py not found at $CHECKER -- skipping (set GLINT_NUMCHECK_PATH)" >&2
-    exit 0
-fi
+# Check the COMMITS BEING PUSHED, not the working tree. git hands the hook one line per ref on
+# stdin: "<local ref> <local sha> <remote ref> <remote sha>". The hook used to ignore them and scan
+# the checkout, so a stale commit with a fixed-but-uncommitted working copy printed OK and went to
+# Overleaf, and `git push origin other-branch` was checked against whatever was checked out. Each
+# pushed tip is exported to a temp dir and the checker reads this repo's targets from there
+# (GLINT_NUMCHECK_TREE). If the pushed commit carries the checker, THAT copy runs, so a FACTS edit
+# is checked as pushed (the #97 stale-checker failure). Deletions push no content and are skipped.
+pick_checker() {   # $1 = exported tree, or "" for the working tree
+    if [ -n "${GLINT_NUMCHECK_PATH:-}" ]; then
+        echo "$GLINT_NUMCHECK_PATH"
+    elif [ -n "$1" ] && [ -f "$1/experiments/check_numbers.py" ]; then
+        echo "$1/experiments/check_numbers.py"
+    elif [ -f "$REPO_ROOT/experiments/check_numbers.py" ]; then
+        echo "$REPO_ROOT/experiments/check_numbers.py"
+    else
+        echo "$HOME/git/glint/experiments/check_numbers.py"
+    fi
+}
 
-# Say WHICH checker ran. The failure above was silent precisely because it did not.
-echo "pre-push: checking deliverable numbers ($CHECKER) ..."
-if python3 "$CHECKER" --pdf; then
-    exit 0
+# Strict mode blocks only on this repo's own files; the rest of the scan still prints, as a
+# warning (check_numbers.py --block-only). Warn mode never blocks, so it needs no scoping.
+SCOPE=""
+[ "$MODE" = "strict" ] && SCOPE="--block-only $REPO_ROOT"
+
+run_check() {      # $1 = exported tree or "", $2 = label
+    CHECKER="$(pick_checker "$1")"
+    if [ ! -f "$CHECKER" ]; then
+        echo "pre-push: check_numbers.py not found at $CHECKER -- skipping (set GLINT_NUMCHECK_PATH)" >&2
+        return 0
+    fi
+    # Say WHICH checker ran, and on WHAT. The original failure was silent precisely because it did not.
+    echo "pre-push: checking deliverable numbers in $2 ($CHECKER) ..."
+    if [ -n "$1" ]; then
+        GLINT_NUMCHECK_TREE="$REPO_ROOT=$1" python3 "$CHECKER" --pdf $SCOPE
+    else
+        python3 "$CHECKER" --pdf $SCOPE
+    fi
+}
+
+ZERO=0000000000000000000000000000000000000000
+TMPS=""
+cleanup() { for t in $TMPS; do rm -rf "$t"; done; }
+trap cleanup EXIT INT TERM
+status=0
+nref=0
+while read -r lref lsha rref rsha; do
+    [ -n "${lsha:-}" ] || continue
+    nref=$((nref + 1))
+    case "$lsha" in *[!0]*) ;; *) continue ;; esac     # all zeros: a deletion
+    t="$(mktemp -d "${TMPDIR:-/tmp}/glint-numcheck.XXXXXX")" || { status=1; continue; }
+    TMPS="$TMPS $t"
+    if ! git archive "$lsha" | tar -x -C "$t"; then
+        echo "pre-push: could not export $lsha -- checking the working tree instead" >&2
+        run_check "" "the working tree" || status=1
+        continue
+    fi
+    run_check "$t" "$lref @ $(git rev-parse --short "$lsha")" || status=1
+done
+if [ "$nref" -eq 0 ]; then
+    # Run by hand (no refs on stdin): fall back to the working tree, and say so.
+    run_check "" "the working tree (no refs on stdin)" || status=1
 fi
+[ "$status" -eq 0 ] && exit 0
 
 if [ "$MODE" = "strict" ]; then
     cat >&2 <<'MSG'

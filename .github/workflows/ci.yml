@@ -487,6 +487,11 @@ jobs:
       - name: experiments/test_check_numbers_ci.py
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_check_numbers_ci.py
+      # ...and the guard's reach: LaTeX unit forms ("34~ms"), and the pre-push hook checking the
+      # commits it is handed rather than the working tree (a throwaway repo under a fake $HOME).
+      - name: experiments/test_numcheck_hook.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_numcheck_hook.py
       - name: experiments/test_fp32_b32_033_rule.py
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_fp32_b32_033_rule.py

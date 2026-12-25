@@ -1,0 +1,186 @@
+"""Regression tests for the number guard's reach: LaTeX unit forms, and the pre-push hook checking
+what is PUSHED rather than the working tree.
+
+  1. "<value>~ms" (a LaTeX tie) and "\\mathrm{ms}" must trip the same RETIRED rules as "<value> ms".
+     Every `\\s*ms` rule missed the tie, which is how the guarded manuscripts write units (~180 sites).
+  2. --block-only <root> blocks only on targets under <root>; everything else prints as a warning.
+  3. GLINT_NUMCHECK_TREE="<root>=<dir>" reads targets under <root> from <dir> (the pushed commit).
+  4. The installed hook, in a throwaway repo under a fake $HOME (so ~/git/papers/glint is the temp
+     repo): a stale COMMIT with a fixed working copy is blocked; a clean commit with a stale working
+     copy is not; pushing a branch other than the checked-out one checks that branch; and
+     GLINT_NUMCHECK=off still bypasses.
+
+CPU only, stdlib only, no network (the remote is a local bare repo).
+    PYTHONPATH=. python experiments/test_numcheck_hook.py
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import check_numbers as cn  # noqa: E402
+
+CHECKER = HERE / "check_numbers.py"
+HOOK = Path(os.environ.get("NUMCHECK_HOOK_SRC", HERE / "hooks" / "pre-push"))
+INSTALL = HERE / "hooks" / "install.sh"
+STALE = "The streaming wall is $4.16$~ms per frame.\n"
+CLEAN = "The streaming wall is reported in the text.\n"
+
+
+def _hits(text: str) -> list[str]:
+    return [f.split("]")[0].split("[")[1] for f in cn.scan(Path("p.tex"), text)]
+
+
+def test_latex_tie_and_roman_units_trip_the_ms_rules():
+    cases = {
+        "the blind pipeline runs at 34~ms per frame": "RETIRED/blind-34ms",
+        STALE: "RETIRED/stream-4.16",
+        "predict was 1.11~ms.": "RETIRED/predict-1.11",
+        "a 2.38~ms peakfind": "RETIRED/peakfind-2.38",
+        "blind at $34\\mathrm{ms}$ per frame": "RETIRED/blind-34ms",
+        "predict 1.11{\\rm ms}": "RETIRED/predict-1.11",
+        "the legacy 4.42\\,ms wall": "RETIRED/stream-4.42",       # was already caught; must stay
+    }
+    for text, rule in cases.items():
+        assert rule in _hits(text), (text, _hits(text))
+    # the separator widening must not reach a decimal that merely CONTAINS the value
+    assert "RETIRED/stream-4.16" not in _hits("a 14.16~ms wall")
+
+
+def _run_checker(args, env_extra=None, cwd=None):
+    env = dict(os.environ, **(env_extra or {}))
+    return subprocess.run([sys.executable, str(CHECKER), *args], capture_output=True, text=True,
+                          env=env, cwd=cwd)
+
+
+def test_block_only_scopes_the_exit_status():
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "inside").mkdir(); (d / "outside").mkdir()
+        bad = d / "outside" / "x.tex"
+        bad.write_text(STALE)
+        r = _run_checker([str(bad), "--block-only", str(d / "inside")])
+        assert r.returncode == 0, r.stdout
+        assert "stream-4.16" in r.stdout and "not blocking" in r.stdout, r.stdout
+        r = _run_checker([str(bad), "--block-only", str(d / "outside")])
+        assert r.returncode == 1, r.stdout
+        r = _run_checker([str(bad)])                  # unscoped: unchanged behaviour
+        assert r.returncode == 1, r.stdout
+
+
+def test_tree_env_reads_the_pushed_copy():
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        work, pushed = d / "work", d / "pushed"
+        work.mkdir(); pushed.mkdir()
+        (work / "x.tex").write_text(CLEAN)            # fixed in the working tree...
+        (pushed / "x.tex").write_text(STALE)          # ...but the commit still says 4.16
+        r = _run_checker([str(work / "x.tex")])
+        assert r.returncode == 0, r.stdout
+        r = _run_checker([str(work / "x.tex")], {"GLINT_NUMCHECK_TREE": f"{work}={pushed}"})
+        assert r.returncode == 1 and "stream-4.16" in r.stdout and "(as pushed)" in r.stdout, r.stdout
+
+
+def _git(repo, *a, env=None, check=True, stdin=None):
+    return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, env=env,
+                          check=check, input=stdin)
+
+
+def _hook_repo(tmp: Path):
+    """A fake $HOME whose ~/git/papers/glint is a fresh repo with the hook installed, strict."""
+    home = tmp / "home"
+    repo = home / "git" / "papers" / "glint"
+    repo.mkdir(parents=True)
+    bare = tmp / "remote.git"
+    env = dict(os.environ, HOME=str(home), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+               GLINT_NUMCHECK_PATH=str(CHECKER))
+    env.pop("GLINT_NUMCHECK", None)
+    env.pop("GLINT_NUMCHECK_TREE", None)
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, env=env)
+    _git(repo, "init", "-q", "-b", "main", env=env)
+    _git(repo, "config", "user.email", "t@example.invalid", env=env)
+    _git(repo, "config", "user.name", "t", env=env)
+    _git(repo, "remote", "add", "origin", str(bare), env=env)
+    dest = repo / ".git" / "hooks" / "pre-push"
+    dest.write_text(HOOK.read_text().replace("@MODE@", "strict"))
+    dest.chmod(0o755)
+    return repo, env
+
+
+def _commit(repo, env, text, msg):
+    (repo / "glint_r1.tex").write_text(text)
+    _git(repo, "add", "glint_r1.tex", env=env)
+    _git(repo, "commit", "-q", "-m", msg, env=env)
+
+
+def _push(repo, env, *refs):
+    return subprocess.run(["git", "-C", str(repo), "push", "-q", "origin", *refs],
+                          capture_output=True, text=True, env=env)
+
+
+def test_hook_checks_the_pushed_commit_not_the_working_tree():
+    with tempfile.TemporaryDirectory() as t:
+        repo, env = _hook_repo(Path(t))
+        _commit(repo, env, STALE, "stale")
+        (repo / "glint_r1.tex").write_text(CLEAN)          # fixed, NOT committed
+        r = _push(repo, env, "main")
+        out = r.stdout + r.stderr
+        assert r.returncode != 0, out                       # the stale commit must not leave
+        assert "stream-4.16" in out, out
+
+
+def test_hook_ignores_uncommitted_drift_and_out_of_repo_failures():
+    with tempfile.TemporaryDirectory() as t:
+        repo, env = _hook_repo(Path(t))
+        _commit(repo, env, CLEAN, "clean")
+        (repo / "glint_r1.tex").write_text(STALE)          # stale edit, NOT committed
+        r = _push(repo, env, "main")
+        out = r.stdout + r.stderr
+        # the fake HOME has no deck PDFs: --pdf reports them MISSING, outside this repo -> warn only
+        assert r.returncode == 0, out
+        assert "stream-4.16" not in out, out
+
+
+def test_hook_checks_the_branch_pushed_not_the_one_checked_out():
+    with tempfile.TemporaryDirectory() as t:
+        repo, env = _hook_repo(Path(t))
+        _commit(repo, env, CLEAN, "clean")
+        _git(repo, "checkout", "-q", "-b", "stale", env=env)
+        _commit(repo, env, STALE, "stale")
+        _git(repo, "checkout", "-q", "main", env=env)
+        r = _push(repo, env, "stale")
+        out = r.stdout + r.stderr
+        assert r.returncode != 0 and "stream-4.16" in out, out
+        env_off = dict(env, GLINT_NUMCHECK="off")
+        r = _push(repo, env_off, "stale")
+        assert r.returncode == 0, r.stdout + r.stderr
+
+
+TESTS = [
+    test_latex_tie_and_roman_units_trip_the_ms_rules,
+    test_block_only_scopes_the_exit_status,
+    test_tree_env_reads_the_pushed_copy,
+    test_hook_checks_the_pushed_commit_not_the_working_tree,
+    test_hook_ignores_uncommitted_drift_and_out_of_repo_failures,
+    test_hook_checks_the_branch_pushed_not_the_one_checked_out,
+]
+
+if __name__ == "__main__":
+    if shutil.which("git") is None:
+        print("SKIP: git not available"); sys.exit(0)
+    failed = 0
+    for t in TESTS:
+        try:
+            t()
+            print(f"PASS {t.__name__}")
+        except AssertionError as e:
+            failed += 1
+            print(f"FAIL {t.__name__}: {str(e)[:600]}")
+    print(f"{len(TESTS) - failed}/{len(TESTS)} passed")
+    sys.exit(1 if failed else 0)

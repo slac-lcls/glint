@@ -9,6 +9,7 @@ peaks in shared memory, per-candidate state in registers.  Launch on torch's CUR
 stream (cupy ExternalStream) -> correct ordering, no host sync.  Precision follows KC_FP (rgb.FP)."""
 import numpy as np, torch, cupy as cp
 import glint.replica_gpu_batch as rgb
+from glint.lattice import SETTING_FLIPS, SETTING_TRIPLES, SETTING_VECS
 from glint.replica_gpu import TRIML, TRIMH, DELTA
 
 IS32 = rgb.FP == torch.float32
@@ -254,14 +255,14 @@ def refine_fused(V, Q, m, steps=30, block=128):
 # fr, precision-independent).  buerger_reduce is fully batchable: M@_BN.T over 342 integer combos +
 # two "first vector satisfying a condition" picks (argmax-first-true).  Do it ON GPU over the batch
 # (pol/best already on device) and D2H only the final F*3*3 -> the CPU tail ~vanishes.  Bit-faithful
-# to lattice.buerger_reduce / reduced_params / multishot.same_lattice.
+# to lattice.buerger_reduce / reduced_cell / same_angles / multishot.same_lattice.
 _BR = torch.arange(-3, 4, device=rgb.DEV)
 _BN = torch.stack(torch.meshgrid(_BR, _BR, _BR, indexing="ij"), -1).reshape(-1, 3)
 _BN = _BN[(_BN != 0).any(1)].to(rgb.FP)                         # (342,3)
 
 
 def _buerger_batch(M):
-    """Batched buerger_reduce: M (F,3,3) -> reduced (sorted lens (F,3), sorted |cos| (F,3), ok (F,))."""
+    """Batched buerger_reduce: M (F,3,3) -> reduced (ascending lens (F,3), signed cos (F,3) of those axes, ok (F,))."""
     F = M.shape[0]; ar = torch.arange(F, device=M.device)
     V = torch.einsum('fcd,nd->fnc', M, _BN.to(M.dtype))        # integer combos of the columns
     L = V.norm(dim=2)
@@ -276,10 +277,52 @@ def _buerger_batch(M):
     ok = cond2.any(1) & cond3.any(1)
     lens = torch.stack([v1.norm(dim=1), v2.norm(dim=1), v3.norm(dim=1)], 1)
     l = lens
-    cs = torch.stack([(v1 * v2).sum(1).abs() / (l[:, 0] * l[:, 1]),
-                      (v1 * v3).sum(1).abs() / (l[:, 0] * l[:, 2]),
-                      (v2 * v3).sum(1).abs() / (l[:, 1] * l[:, 2])], 1)
-    return lens.sort(1).values, cs.sort(1).values, ok
+    cs = torch.stack([(v1 * v2).sum(1) / (l[:, 0] * l[:, 1]),
+                      (v1 * v3).sum(1) / (l[:, 0] * l[:, 2]),
+                      (v2 * v3).sum(1) / (l[:, 1] * l[:, 2])], 1)
+    return lens, cs, ok                                        # v1, v2, v3 come out in length order
+
+
+_SV = torch.as_tensor(SETTING_VECS, dtype=torch.float64, device=rgb.DEV)
+_ST = torch.as_tensor(SETTING_TRIPLES, device=rgb.DEV)
+_SF = torch.as_tensor(SETTING_FLIPS, dtype=torch.float64, device=rgb.DEV)
+
+
+def _settings_t(l, c):
+    """lattice._settings in torch: lengths and cosines (K, n, 3) of every {-1,0,1} basis of the cells (l, c)."""
+    C = torch.eye(3, dtype=l.dtype, device=l.device).repeat(len(l), 1, 1)
+    for k, (i, j) in enumerate(((0, 1), (0, 2), (1, 2))):
+        C[:, i, j] = C[:, j, i] = c[:, k]
+    V = _SV.to(l.dtype)
+    G = V @ (C * l[:, :, None] * l[:, None, :]) @ V.T
+    s = torch.diagonal(G, dim1=1, dim2=2).clamp_min(0.0).sqrt()
+    G = G / (s[:, :, None] * s[:, None, :])
+    i, j, k = _ST.T
+    return s[:, _ST], torch.stack([G[:, i, j], G[:, i, k], G[:, j, k]], 2)
+
+
+def _own_gap_t(c1, c2):
+    """Largest signed-cosine difference (F,) between the cells and the reference as they stand, up to axis signs."""
+    return (_SF.to(c1.dtype) * c1[:, None] - c2).abs().amax(2).amin(1)
+
+
+def _same_angles_t(l1, c1, l2, c2, rtol, ctol):
+    """lattice.same_angles in torch: cells (F, 3) against ONE reference (3,) -> bool (F,)."""
+    F_ = _SF.to(l1.dtype); own = _own_gap_t(c1, c2)
+    pairs = []
+    for (L, C), l, c in ((_settings_t(l1, c1), l2, c2), (_settings_t(l2[None], c2[None]), l1[:, None], c1[:, None])):
+        pairs.append(((L - l).abs() / (0.5 * (L + l)),
+                      (F_ * C[:, :, None] - c[..., None, :]).abs().amax(3).amin(2),
+                      ((C.abs() - c.abs()).abs() <= ctol).all(2)))
+    own_abs = ((c1.abs() - c2.abs()).abs() <= ctol).all(1)
+
+    def gap_ok(f):                                             # past the plain tolerances each |cos| still has to fit its own
+        ok = (own <= f * ctol) & (own_abs | (f == 1))
+        for dl, d, a in pairs:
+            ok = ok | ((dl <= rtol).all(2) & (d <= f * ctol) & (a | (f == 1))).any(1)
+        return ok
+    sorted_ok = ((c1.abs().sort(1).values - c2.abs().sort().values).abs() <= ctol).all(1)
+    return gap_ok(1) | (sorted_ok & gap_ok(2))
 
 
 def _cpu_stage_gpu(best, pol, mp, mainb, Mc, rtol=0.05, ctol=0.06, vtol=0.10):
@@ -292,9 +335,12 @@ def _cpu_stage_gpu(best, pol, mp, mainb, Mc, rtol=0.05, ctol=0.06, vtol=0.10):
     detp = rgb.det3(pol).abs()
     vol_ok = (detp - dett).abs() <= vtol * (0.5 * (detp + dett))
     len_ok = ((l1 - l2).abs() <= rtol * (0.5 * (l1 + l2))).all(1)
-    ang_ok = ((c1 - c2).abs() <= ctol).all(1)
-    lattice_ok = ok & vol_ok & len_ok & ang_ok
-    use_pol = (mp >= mainb) & lattice_ok
+    use_pol = (mp >= mainb) & ok & vol_ok & len_ok
+    ang_ok = _own_gap_t(c1, c2) <= ctol                        # settles nearly every frame of most lattices
+    left = torch.nonzero(use_pol & ~ang_ok)[:, 0]              # one sync a batch; the D2H below waits for the same work
+    if len(left):                                              # the other bases, for the frames that need them
+        ang_ok[left] = _same_angles_t(l1[left], c1[left], l2, c2, rtol, ctol)
+    use_pol = use_pol & ang_ok
     out = torch.where(use_pol[:, None, None], pol, best)
     return [m for m in out.cpu().numpy()]
 

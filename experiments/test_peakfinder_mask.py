@@ -19,6 +19,8 @@ The checks, in order:
   D  on a finite frame the new v4/pf9 ring background equals the pre-fix `I * goodf` arithmetic.
   E  the CUDA stats kernels (v4 fp64, v4 fp32, pf9), compiled as plain C++ and run on the CPU: the
      same invariances, and the seed beside a masked hot pixel. Skips if there is no C++ compiler.
+  F  (inside E) the same kernels with a constant pedestal of 500, 2000 and 8000 added: sigma^2, SNR and both
+     flag masks unchanged.
      Not a GPU run -- it checks the kernel SOURCE, which is what the fix changed.
 
 Plain script: prints ok/FAIL lines, exits 1 on any failure. numpy + scipy; a C++ compiler for E.
@@ -237,6 +239,24 @@ def part_e():
                 ref2 = run(CLEAN, m2)
                 img = CLEAN.copy(); img[GOOD_PX] = np.nan
                 check(f"E {label}: NaN on a GOOD pixel == that pixel masked", eq(run(img, np.ones((H, W), bool)), ref2, m2))
+                # F: a constant pedestal must not change the ring statistics. CLEAN is integer-valued and every
+                # pedestal below is an integer, so I + P is exact in float32 and any change is the kernel's own
+                # arithmetic. Squaring the float-rounded mean broke this: ~2*P*ulp(P) of variance on a ring
+                # whose variance is ~10 (review 2026-12). sub keeps only mu's own rounding, ~P*6e-8.
+                for P in (500.0, 2000.0, 8000.0):
+                    out = run(np.where(MASK, CLEAN + np.float32(P), 0.0), MASK)
+                    dv = float(np.max(np.abs(out[2] - ref[2])))
+                    check(f"F {label}: pedestal {P:g} leaves sigma^2 unchanged", dv < 1e-3, f"max |d var| {dv:.3g}")
+                    ds = float(np.max(np.abs(out[0] - ref[0])))
+                    check(f"F {label}: pedestal {P:g} leaves the SNR unchanged", ds < 2e-3, f"max |d snr| {ds:.3g}")
+                    check(f"F {label}: pedestal {P:g} leaves both flag masks unchanged",
+                          np.array_equal(out[3], ref[3]) and np.array_equal(out[4], ref[4]),
+                          f"{int((out[3] != ref[3]).sum())} / {int((out[4] != ref[4]).sum())} pixels differ")
+                # an +inf on a good pixel is not a candidate, and its sub must not be +inf either
+                img = CLEAN.copy(); img[GOOD_PX] = np.inf
+                o = run(img, np.ones((H, W), bool))
+                check(f"E {label}: +inf on a GOOD pixel leaves every output finite",
+                      all(bool(np.isfinite(o[i]).all()) for i in (0, 1, 2)))
             section(f"E {label}", one)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

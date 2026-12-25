@@ -35,6 +35,7 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 # needs pytest+pydantic and is likewise CI's business.
 STEPS = [
     "experiments/test_alias_gate.py",
+    "experiments/test_alias_fold.py",                # hybrid wiring tests SKIP here (no torch)
     "experiments/test_pf8_thr_adu.py",
     "experiments/test_asic_seam_mask.py",
     "experiments/test_peakfinder_mask.py",
@@ -49,10 +50,13 @@ STEPS = [
     "experiments/test_xtc_help.py",
     "experiments/test_integrate_event.py",
     "experiments/test_device_selection.py",
+    "experiments/test_gpu_binding.py",
+    "experiments/test_mpi_one_cell.py",
     "experiments/test_panel_stack_integrate.py",
     "experiments/test_integrate_cxi_layout.py",
     "experiments/test_images_unassembled_cxi.py",
     "experiments/test_stream_header_energy.py",
+    "experiments/test_clen_resolution.py",
     "experiments/test_global_coffset.py",
     "experiments/test_geom_data_key.py",
     "experiments/test_integrate_wavelength.py",
@@ -62,6 +66,8 @@ STEPS = [
     "experiments/test_lock_probe.py",
     "experiments/test_running_consensus.py",
     "experiments/test_lock_gate_wiring.py",
+    "experiments/test_recurrence.py",
+    "experiments/test_recurrence_lock_wiring.py",
     "experiments/test_laue_ops.py",
     "experiments/test_streamdriver_laue.py",
     "experiments/test_laue_centering.py",
@@ -99,9 +105,11 @@ STEPS = [
     "experiments/test_fp32_b32_033_rule.py",
     "experiments/test_gate_constants_dedup.py",
     "experiments/test_consensus_gate_constants.py",
+    "experiments/test_consensus_refusal_log.py",     # also in the torch-CPU job, where its _report half runs
     "experiments/test_seqstop_replay.py",
     "experiments/test_consensus_voter_set.py",
     "experiments/test_same_lattice_symmetry.py",
+    "experiments/test_lattice_match_ties.py",
     "experiments/test_gate_project.py",
     "experiments/test_axis_standardizer.py",
     "experiments/test_refine_bravais_setting.py",
@@ -112,6 +120,7 @@ STEPS = [
     "experiments/bench_integrate_fused.py",
     # torch-CPU job: runs for real there (CPU torch), SKIPs here with torch blocked.
     "experiments/test_nbest_prefix.py",
+    "experiments/test_batch_rescue.py",
     "experiments/test_blind_plausible.py",
     "experiments/test_kc_precision_default.py",
     "experiments/test_stage_graph_keeps_params.py",

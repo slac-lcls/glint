@@ -239,7 +239,7 @@ StreamDriver passes its class for its own cell, `hybrid_index` takes one), and o
 tilts more than `MIRROR_TOL_DEG` = 1° from the (v0, v1) plane's normal. The winner is negated back to the
 reference hand (−M indexes the same spots as hkl → −hkl), and `_ref_setting` moves a basis that annealed into
 another setting of the right lattice to the reference's: the {−1, 0, 1} change of basis with the closest metric
-when the metric is more than 1 % off, then the 2-fold sign flip (±a, ±b, ±c) whose cosines are closest to the
+when the metric is more than 0.5 % off (each entry relative to its own two axis lengths), then the 2-fold sign flip (±a, ±b, ±c) whose cosines are closest to the
 reference's, among the flips the reference itself can resolve (an angle at least `KC_FLIP_MIN_DEG` = 0.1° from
 90°). The second step is what places near-orthogonal triclinic and monoclinic frames, whose settings differ only
 by the sign of a cosine, in the reference setting; comparing cosines only, it cannot be pulled by a length error
@@ -391,7 +391,8 @@ accepted only against the frame's own scrambled copies; glint#208) · `--gate no
 crystal only if it passes the paper's scoring bar, glint#216; `floor` adds a per-peak-count chance floor
 fitted on scrambled frames, named or given with `--floor`, dataset-specific) · `--select first|matched` (which
 consensus-consistent candidate a frame keeps; `matched` runs the known-cell search on every frame and keeps the
-candidate matching the most peaks, glint#215) · `--cascade <driver>` (external fallback) ·
+candidate matching the most peaks, glint#215) · `--rescue frame|batch` (`batch` searches the missed frames in GPU
+batches) · `--cascade <driver>` (external fallback) ·
 `--integrate` (real I/σ) · `--tofile <sol>` (hand orientations to CrystFEL for the refined merge) ·
 `--device cpu|auto`. `--images raw.cxi --geom detector.geom` runs GLINT's own peak finder on the pixels
 instead of reading a peak stream; `--per-panel-finder` runs it per panel of a multi-panel slab (glint#232);
@@ -445,9 +446,13 @@ instead of reading a peak stream; `--per-panel-finder` runs it per panel of a mu
   so two species on one detector would be new evidence for the cell registry.
 
 **GPU / algorithms**
-- Throughput: the *known-cell* engine is batched and fused down to sub-ms (`index_fused`, PR #16) and now
-  beats ffbidx; the *blind* front end is not — the same treatment on M1/M3 (and trimming the 70,400-seed
-  start grid) is the open lever.
+- Throughput: the *known-cell* engine is batched and fused down to sub-ms (`index_fused`, PR #16). On one A100 it is
+  about 1.9× faster per frame than ffbidx v1.1.3 on 8 CPU threads, at a lower strict yield (308 against 373 of 480),
+  and makes more chance fits on sparse frames. At ffbidx's yield (the deep search, 379) it is 3.3× slower
+  ([results](results.md#known-cell-rescue--2-faster-than-ffbidx-per-frame-at-a-lower-yield-slower-at-the-same-yield)).
+  Closing that is an open lever. The *blind*
+  front end is not batched that way; the same treatment on M1/M3 (and trimming the 70,400-seed start grid) is the
+  open lever.
 - A symmetry-constrained (Bravais) GPU orientation refiner, or the learned CNN peakfinder on the FFT volume.
 - ~~**Open question** — the rescue's half-turn azimuth sweep on oblique cells.~~ **RESOLVED 2026-07-19:
   it was a bug, and it cost a lot.** `replica_gpu.py` built the second axis over `TH = linspace(0, π, 360)`,

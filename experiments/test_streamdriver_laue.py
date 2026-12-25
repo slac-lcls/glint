@@ -468,9 +468,10 @@ def test_identity_classes_relabel_the_frame_into_the_reference_order():
         d._integrate_one(0, shortest_first, d.grid, d.acc, known_cell=True)
         assert _same_M(seen["M"], ref), (laue, np.linalg.norm(seen["M"], axis=0))
 
-    # a BLIND candidate is not relabelled: it comes through primitivize(buerger_reduce(...)) and can
-    # differ from the reference by a general integer change of basis, not a permutation, so undoing a
-    # length sort would be a guess (glint#186 review, glint#188).
+    # _standardize itself never relabels without a reference: a BLIND candidate can differ from the
+    # reference by a general integer change of basis, not a permutation, so undoing a length sort
+    # would be a guess (glint#186 review). _integrate_one rebases blind candidates by the metric
+    # instead (_rebase_like, glint#188; tested below).
     d_blind = _driver(ref, laue="2/m_uab")
     assert _same_M(d_blind._standardize(shortest_first), shortest_first), "no ref -> no relabel"
 
@@ -483,6 +484,200 @@ def test_identity_classes_relabel_the_frame_into_the_reference_order():
     d4 = _driver(TET, laue="4/mmm")
     M = cell_to_Ar(25.0, 40.0, 40.0, 90, 90, 90)
     assert _same_M(d4._standardize(M), d4._standardize(M, ref=d4.Mc))
+
+
+def _rot(rng):
+    Q, R = np.linalg.qr(rng.normal(size=(3, 3)))
+    Q = Q * np.sign(np.diag(R))
+    return Q if np.linalg.det(Q) > 0 else -Q
+
+
+def _metric(M):
+    L = np.linalg.norm(M, axis=0)
+    return L, (M.T @ M) / np.outer(L, L)
+
+
+def _same_metric(A, B, tol=1e-6):
+    (La, Ca), (Lb, Cb) = _metric(A), _metric(B)
+    return np.allclose(La, Lb, atol=tol) and np.allclose(Ca, Cb, atol=tol)
+
+
+def _is_lattice_basis_of(B, M):
+    """B = M @ T with T integral and |det T| = 1."""
+    T = np.linalg.solve(M, B)
+    return np.allclose(T, np.round(T), atol=1e-6) and round(abs(np.linalg.det(np.round(T)))) == 1
+
+
+SHEARS = [np.array(t, float) for t in (
+    [[1, 1, 0], [0, 1, 0], [0, 0, 1]],          # a' = a, b' = a + b: not a permutation
+    [[0, 1, 0], [1, 0, 1], [0, 0, 1]],          # permutation + shear, det -1
+    [[1, 0, -1], [0, -1, 0], [0, 0, 1]],
+    [[1, 0, 0], [0, 1, 0], [0, 0, 1]],          # identity: already in the setting
+)]
+
+
+def test_rebase_like_recovers_the_reference_setting_from_a_general_integer_basis():
+    """_rebase_like (glint#188): a blind basis that is the reference's lattice in another orientation
+    AND another integer basis comes back with the reference's metric and handedness, as a lattice
+    basis of the frame's own lattice."""
+    rng = np.random.default_rng(188)
+    refs = (cell_to_Ar(50.0, 30.0, 32.0, 90, 100.0, 90),            # monoclinic, b unique, out of order
+            cell_to_Ar(31.0, 37.0, 44.0, 81.0, 97.0, 103.0),        # triclinic
+            cell_to_Ar(40.0, 40.0, 40.0, 75.0, 75.0, 75.0))         # rhombohedral setting
+    for ref in refs:
+        for T0 in SHEARS:
+            M = _rot(rng) @ ref @ T0                                # the frame: rotated, other basis
+            B = sd._rebase_like(M, ref)
+            assert B is not None, (np.linalg.norm(ref, axis=0), T0)
+            assert _same_metric(B, ref), (_metric(B)[0], _metric(ref)[0])
+            assert np.linalg.det(B) * np.linalg.det(ref) > 0, "handedness of the reference"
+            assert _is_lattice_basis_of(B, M), "must stay a basis of the frame's own lattice"
+    # A reduced monoclinic basis can require a coefficient larger than two to recover the
+    # reference setting (here c is replaced by c + 3a).
+    ref_large = cell_to_Ar(10.0, 30.0, 100.0, 90.0, 110.0, 90.0)
+    shear_large = np.array([[1, 0, 3], [0, 1, 0], [0, 0, 1]], float)
+    M = ref_large @ shear_large
+    B = sd._rebase_like(M, ref_large)
+    assert B is not None and _same_metric(B, ref_large) and _is_lattice_basis_of(B, M)
+    # An approximate signed permutation must not hide an exact basis match farther into the search.
+    ref_near_orthogonal = cell_to_Ar(10.0, 30.0, 1000.0, 90.0, 90.6, 90.0)
+    M = ref_near_orthogonal @ np.array([[1, 0, 1], [0, 1, 0], [0, 0, 1]], float)
+    B = sd._rebase_like(M, ref_near_orthogonal)
+    assert B is not None and _same_metric(B, ref_near_orthogonal) and _is_lattice_basis_of(B, M)
+    ref_elongated = cell_to_Ar(10.0, 10.0, 5000.0, 90.0, 90.0, 90.0)
+    B = sd._rebase_like(ref_elongated, ref_elongated)
+    assert B is not None and _same_metric(B, ref_elongated)
+    # Pair-angle and determinant pruning keep the long-axis search practical for large shears.
+    ref_very_elongated = cell_to_Ar(10.0, 10.0, 5000.0, 90.0, 110.0, 90.0)
+    M = ref_very_elongated @ np.array([[1, 0, 171], [0, 1, 0], [0, 0, 1]], float)
+    B = sd._rebase_like(M, ref_very_elongated)
+    assert B is not None and _same_metric(B, ref_very_elongated) and _is_lattice_basis_of(B, M)
+    # not the reference's lattice: a 6% longer axis, or a different volume, has no basis -> None
+    assert sd._rebase_like(_rot(rng) @ cell_to_Ar(53.0, 30.0, 32.0, 90, 100.0, 90), refs[0]) is None
+    assert sd._rebase_like(_rot(rng) @ cell_to_Ar(50.0, 30.0, 32.0, 90, 110.0, 90), refs[0]) is None
+
+
+def _spy_integrate(d, M, **kw):
+    seen = {}
+    real = d.grid.predict
+
+    def spy(Mx, *a, _real=real, **k):
+        seen["M"] = np.array(Mx, float)
+        return _real(Mx, *a, **k)
+
+    d.grid.predict = spy
+    d._q[0] = np.zeros((0, 3)); d._ring[0] = np.zeros((N, N), np.uint16); d._pk[0] = None
+    ok = d._integrate_one(0, M, d.grid, d.acc, **kw)
+    return ok, seen.get("M")
+
+
+def test_blind_candidates_are_rebased_into_the_reference_setting():
+    """The call site (glint#188): a BLIND candidate (known_cell=False) in a class with no canonical
+    setting reaches the grid with the reference's metric -- before this it was integrated in whatever
+    basis primitivize(buerger_reduce(...)) left it. A candidate no integer basis can put there is
+    refused (returns False, counted in n_setting_refused, nothing integrated or counted as indexed)."""
+    rng = np.random.default_rng(1880)
+    ref = cell_to_Ar(50.0, 30.0, 32.0, 90, 100.0, 90)
+    for laue in ("2/m_uab", "-1"):
+        d = _driver(ref, laue=laue)
+        M = _rot(rng) @ ref @ SHEARS[0]
+        assert not _same_metric(M, ref), "fixture must actually be in another basis"
+        ok, got = _spy_integrate(d, M)
+        assert ok and got is not None and _same_metric(got, ref), (laue, _metric(got)[0] if got is not None else None)
+        assert _is_lattice_basis_of(got, M)
+
+    d = _driver(ref, laue="2/m_uab")
+    n0 = d.n_indexed
+    ok, got = _spy_integrate(d, _rot(rng) @ cell_to_Ar(53.0, 30.0, 32.0, 90, 100.0, 90))
+    assert ok is False and got is None and d.n_setting_refused == 1 and d.n_indexed == n0
+    assert d.stats().get("n_setting_refused") == 1
+
+    # classes with a canonical setting are untouched: the standardizer imposes it, no rebase
+    d4 = _driver(TET, laue="4/mmm")
+    M = cell_to_Ar(25.0, 40.0, 40.0, 90, 90, 90)
+    ok, got = _spy_integrate(d4, M)
+    assert ok and _same_M(got, d4._standardize(M)) and d4.n_setting_refused == 0
+    # ...and the known-cell path keeps the exact relabel (no metric search)
+    d = _driver(ref, laue="2/m_uab")
+    order = np.argsort(np.linalg.norm(ref, axis=0), kind="stable")
+    ok, got = _spy_integrate(d, ref[:, order], known_cell=True)
+    assert ok and _same_M(got, ref)
+    # A per-lattice candidate already rebased into reference order must not be relabelled as
+    # shortest-first known-cell output a second time.
+    d = _driver(ref, laue="2/m_uab")
+    M = sd._rebase_like(_rot(rng) @ ref, ref)
+    assert M is not None and _same_metric(M, ref)
+    ok, got = _spy_integrate(d, M, known_cell=True, reference_setting=True)
+    assert ok and np.allclose(got.T @ got, ref.T @ ref), (np.linalg.norm(got, axis=0), np.linalg.norm(ref, axis=0))
+
+
+def test_rebase_refuses_a_setting_only_the_frames_noise_can_choose():
+    """Near-symmetric cells (glint#188 review): when two inequivalent settings fit a frame about
+    equally, the smallest residual is a coin flip that relabels the reflections, so the candidate is
+    refused. A clear winner, and an exact symmetry of the reference's own metric, are not refused."""
+    rng = np.random.default_rng(1881)
+    near_90 = cell_to_Ar(50.0, 30.0, 32.0, 90, 90.5, 90)
+    # beta = 90 is midway between the reference's 90.5 and its other setting's 89.5
+    midway, why = cell_to_Ar(50.0, 30.0, 32.0, 90, 90.0, 90), {}
+    assert sd._rebase_like(midway, near_90, why=why) is None and why["reason"] == "ambiguous"
+    assert sd._rebase_like(midway, near_90, ambiguous_ratio=1.0) is not None, "the rule is what refuses it"
+    # the same for two nearly equal axes
+    axes = cell_to_Ar(50.0, 30.0, 50.5, 90, 100.0, 90)
+    assert sd._rebase_like(cell_to_Ar(50.25, 30.0, 50.25, 90, 100.0, 90), axes) is None
+    # another volume or lattice is not "ambiguous": no reason is given
+    why = {}
+    assert sd._rebase_like(cell_to_Ar(53.0, 30.0, 32.0, 90, 100.0, 90),
+                           cell_to_Ar(50.0, 30.0, 32.0, 90, 100.0, 90), why=why) is None and not why
+    # a clear winner is kept, in the reference's setting
+    B = sd._rebase_like(_rot(rng) @ cell_to_Ar(50.0, 30.0, 32.0, 90, 90.45, 90) @ SHEARS[0], near_90)
+    assert B is not None and _metric(B)[1][0, 2] < 0, "cos(beta) keeps the reference's sign"
+    # an exact symmetry of the reference is the indexing ambiguity, not a refusal: a = c
+    equal_axes = cell_to_Ar(50.0, 30.0, 50.0, 90, 100.0, 90)
+    assert sd._rebase_like(cell_to_Ar(50.1, 30.0, 49.9, 90, 100.0, 90), equal_axes) is not None
+    cubic = cell_to_Ar(40.0, 40.0, 40.0, 90, 90, 90)
+    assert sd._rebase_like(cell_to_Ar(40.1, 39.9, 40.0, 90, 90, 90), cubic) is not None
+
+    # on noisy frames the rule removes wrong settings that the bare smallest residual lets through
+    S = SHEARS[0]
+    ops = [np.diag(d).astype(float) for d in ([1, 1, 1], [-1, 1, -1], [1, -1, 1], [-1, -1, -1])]
+
+    def wrong(ratio):
+        r = np.random.default_rng(1882)
+        n = 0
+        for _ in range(100):
+            E = np.eye(3) + r.normal(0, 0.005, (3, 3))
+            M = _rot(r) @ ((E + E.T) / 2) @ near_90 @ S
+            B = sd._rebase_like(M, near_90, ambiguous_ratio=ratio)
+            if B is not None and not any(np.allclose(np.rint(S @ np.linalg.solve(M, B)), o) for o in ops):
+                n += 1
+        return n
+    assert wrong(1.0) >= 5 and wrong(sd.AMBIGUOUS_RATIO) <= 1, (wrong(1.0), wrong(sd.AMBIGUOUS_RATIO))
+
+    # the driver refuses the frame and counts it apart from "no basis"
+    d = _driver(near_90, laue="2/m_uab")
+    n0 = d.n_indexed
+    ok, got = _spy_integrate(d, _rot(rng) @ midway)
+    assert ok is False and got is None and d.n_indexed == n0
+    assert d.n_setting_ambiguous == 1 and d.n_setting_refused == 0
+    assert d.stats().get("n_setting_ambiguous") == 1 and "n_setting_refused" not in d.stats()
+
+
+def test_pseudo_symmetry_is_not_exempted_from_the_ambiguity_refusal():
+    """Copilot review of #274: a monoclinic reference at beta = 90.02 deg is NOT its own mirror image. A
+    frame at beta = 90 fits both settings equally, so it is refused as ambiguous; with the old 1e-3
+    symmetry tolerance the sign flip passed as an exact symmetry and the frame was integrated. Exact
+    symmetries (a = c) are still exempt."""
+    ref = cell_to_Ar(50.0, 30.0, 32.0, 90, 90.02, 90)
+    why = {}
+    assert sd._rebase_like(cell_to_Ar(50.0, 30.0, 32.0, 90, 90.0, 90), ref, why=why) is None
+    assert why["reason"] == "ambiguous", why
+    Lr = np.linalg.norm(ref, axis=0)
+    Cr = (ref.T @ ref) / np.outer(Lr, Lr)
+    mirror = np.diag([1.0, 1.0, -1.0])                                 # c -> -c flips the sign of cos(beta)
+    assert not sd._preserves_metric(mirror, Lr, Cr), "a 0.02 deg pseudo-symmetry is not a symmetry"
+    assert sd._preserves_metric(np.diag([-1.0, 1.0, -1.0]), Lr, Cr), "the 2-fold about b is"
+    equal_axes = cell_to_Ar(50.0, 30.0, 50.0, 90, 100.0, 90)
+    assert sd._rebase_like(cell_to_Ar(50.1, 30.0, 49.9, 90, 100.0, 90), equal_axes) is not None
 
 
 if __name__ == "__main__":
@@ -498,7 +693,11 @@ if __name__ == "__main__":
              test_explicit_ops_skip_header_derivation_entirely,
              test_the_laue_label_does_not_permute_axes_when_ops_are_explicit,
              test_frames_are_canonicalized_in_the_reference_setting,
-             test_identity_classes_relabel_the_frame_into_the_reference_order)
+             test_identity_classes_relabel_the_frame_into_the_reference_order,
+             test_rebase_like_recovers_the_reference_setting_from_a_general_integer_basis,
+             test_blind_candidates_are_rebased_into_the_reference_setting,
+             test_rebase_refuses_a_setting_only_the_frames_noise_can_choose,
+             test_pseudo_symmetry_is_not_exempted_from_the_ambiguity_refusal)
     ok = 0
     for t in tests:
         try:

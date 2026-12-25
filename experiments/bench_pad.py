@@ -12,6 +12,13 @@ the device timing, on CPU it still checks identity.
 
     python experiments/bench_pad.py                 # default: 960 frames, ragged peak counts
     python experiments/bench_pad.py --frames 2228 --pmax 2048 --repeats 7
+    python experiments/bench_pad.py --pmax 2048 --fill 1.0     # every frame at Pmax: no padding at all
+
+The timing depends on the fill fraction sum(k) / (F * Pmax) as well as on Pmax, and the script prints
+it. The default ragged batch draws k uniformly from 6..Pmax, so it is about half full at every Pmax. Real
+batches are closer to uniform: both callers of _gpu_stage (index_fused's batch() and _unfused) sort frames
+by peak count before chunking. --fill gives every frame the same count, so a sweep over --pmax at fixed
+--fill, or over --fill at fixed --pmax, separates the two.
 """
 import argparse
 import time
@@ -34,10 +41,19 @@ def pad_per_frame(frames, Pmax):
     return Q, m
 
 
-def make_frames(F, pmax, seed=0):
-    """Ragged peak counts, as real batches are: _gpu_stage sorts by count, so a batch is not uniform."""
+def make_frames(F, pmax, seed=0, fill=None):
+    """Synthetic frames for a batch padded to `pmax`.
+
+    fill=None: ragged, k uniform on 6..pmax, so the batch is about half full whatever pmax is. This is not
+    the typical real batch: _gpu_stage itself does not sort, but its callers sort frames by peak count
+    before chunking, so a real chunk is close to uniform.
+    fill=f (0 < f <= 1): every frame carries round(f * pmax) peaks (at least 1), so the fill fraction is f
+    up to rounding, independent of pmax."""
     rng = np.random.default_rng(seed)
-    counts = rng.integers(6, pmax + 1, size=F)
+    if fill is None:
+        counts = rng.integers(6, pmax + 1, size=F)
+    else:
+        counts = np.full(F, max(1, int(round(fill * pmax))))
     return [rng.normal(size=(int(c), 3)) for c in counts]
 
 
@@ -64,7 +80,11 @@ def main():
     ap.add_argument("--frames", type=int, default=960)
     ap.add_argument("--pmax", type=int, default=554)
     ap.add_argument("--repeats", type=int, default=5)
+    ap.add_argument("--fill", type=float, default=None,
+                    help="give every frame round(FILL*pmax) peaks (0 < FILL <= 1) instead of ragged counts")
     a = ap.parse_args()
+    if a.fill is not None and not 0 < a.fill <= 1:
+        ap.error("--fill must be in (0, 1]")
 
     print("device %s   working precision %s   (KC_FP)" % (rgb.DEV, rgb.FP))
 
@@ -91,11 +111,13 @@ def main():
     assert ok, "pad is not bit-identical to the per-frame loop"
     print("  -> identical in every case")
 
-    # 2. time, on a batch the shape _gpu_stage actually builds
-    frames = make_frames(a.frames, a.pmax, 7)
+    # 2. time. The fill fraction is printed with the result because the ratio depends on it (see the top).
+    frames = make_frames(a.frames, a.pmax, 7, a.fill)
+    fill = sum(len(f) for f in frames) / (len(frames) * a.pmax) if frames else 0.0
     t_old, _ = timed(pad_per_frame, frames, a.pmax, a.repeats)
     t_new, _ = timed(rgb.pad, frames, a.pmax, a.repeats)
-    print("\ntime over %d frames, Pmax %d, median of %d:" % (a.frames, a.pmax, a.repeats))
+    print("\ntime over %d frames, Pmax %d, fill %.3f (%s), median of %d:"
+          % (a.frames, a.pmax, fill, "ragged" if a.fill is None else "--fill", a.repeats))
     print("  per-frame loop   %8.4f ms/frame" % t_old)
     print("  host-side build  %8.4f ms/frame" % t_new)
     if t_new > 0:

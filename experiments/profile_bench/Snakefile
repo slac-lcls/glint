@@ -90,8 +90,12 @@ rule geom:
     output:
         f"{W}/A.geom",
     shell:
+        # The stack carries the mask (rule stack), already in the form GLINT reads with this
+        # mask_good, at the same `mask` path: drop mask_file so peak finding and the profile fit
+        # both read that copy.
         "sed -e 's#^data = .*#data = /entry_1/data_1/data#' "
-        "-e 's#^photon_energy = .*#photon_energy = /LCLS/photon_energy_eV#' {input} > {output}"
+        "-e 's#^photon_energy = .*#photon_energy = /LCLS/photon_energy_eV#' "
+        "-e '/^mask_file *=/d' {input} > {output}"
 
 
 rule stack:

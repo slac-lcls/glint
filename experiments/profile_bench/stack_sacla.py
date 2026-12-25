@@ -13,7 +13,9 @@ With --geom, a bad-pixel mask the geometry names (``mask`` read from ``mask_file
 when there is no ``mask_file``) is copied into the stack at the same ``mask`` path, since GLINT's
 peak finder reads the mask from the image file only. CrystFEL's rule decides which pixels are good
 (every ``mask_good`` bit set, no ``mask_bad`` bit set); the copy stores ``mask_good`` on good pixels
-and another value on bad ones, the equality GLINT applies. A mask the geometry names but that cannot
+and another value on bad ones, the equality GLINT applies, so it reads right under the deposit
+geometry's own mask_good. The Snakefile's ``A.geom`` drops ``mask_file``, so peak finding and the
+profile fit both read this copy. A mask the geometry names but that cannot
 be read, or whose shape is not the frame's, is an error.
 
 Why not a zero-copy virtual dataset (the first version of this script): read through h5py's

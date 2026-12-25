@@ -12,18 +12,17 @@ Additionally, periodically inject ground-truth reference frames (e.g., lysozyme)
 - Monitor detector geometry stability via fast radial integration
 
 Non-blocking: results land asynchronously in a diagnostics queue.
+
+Device placement: GPUPool runs tasks on `n_gpus - 1` worker threads and selects NO CUDA device.
+The callbacks (blind_indexer, spurious_meter, ...) run on whatever device they pick themselves --
+by default the current device, i.e. the fast path's GPU 0. A blind rescue is one task that runs
+its chunks one after another. To use GPUs 2..N, the callbacks must place their own work (e.g.
+wrap it in `cupy.cuda.Device(k)` / `torch.cuda.device(k)`); nothing here does it for them.
 """
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as _FuturesTimeout
 from collections import deque
 import numpy as np
-
-try:
-    import cupy as cp
-    import torch
-    _HAVE_TORCH = True
-except Exception:
-    _HAVE_TORCH = False
 
 try:
     # Import fast radial integrator from drp-benchmarks if available
@@ -32,7 +31,7 @@ try:
     _drp_radial = None
     _drp_search_paths = [
         Path.home() / 'git' / 'drp-benchmarks' / 'radial_integration',
-        '/sdf/group/lcls/ds/tools/drp-benchmarks/radial_integration',
+        Path('/sdf/group/lcls/ds/tools/drp-benchmarks/radial_integration'),   # a str here raised in .exists()
     ]
     for path in _drp_search_paths:
         if path.exists():
@@ -52,17 +51,65 @@ def _to_host(a):
     return a.get() if hasattr(a, 'get') else a
 
 
-def _profile_corr(profile, baseline):
-    """Pearson correlation of two radial profiles over the bins both resolve.
+def _basis(M, who):
+    """A callback's per-frame answer as a 3x3 float basis, or None for 'not indexed'.
 
-    Empty bins come back NaN from the integrator (zero denominator), so compare only
-    where both profiles are finite. A profile with no variance (flat, or too few live
-    bins) carries no geometry information -- report 0.0 rather than a NaN that would
-    silently compare as neither stable nor drifted.
+    Anything else is a contract error, raised rather than guessed at: index_blind_nbest returns
+    an N-best list [(cell, score), ...] (or [] on failure), and counting that as a basis made an
+    empty [] look like a rescue. Unwrap it in the callback (`nb[0][0] if nb else None`)."""
+    if M is None:
+        return None
+    try:
+        A = np.asarray(_to_host(M), dtype=float)  # a cupy basis comes to the host first
+    except (TypeError, ValueError):
+        A = None                                   # e.g. a list of (cell, score) pairs
+    if A is None or A.shape != (3, 3):
+        raise TypeError(f"{who} must return a 3x3 basis or None per frame, got {type(M).__name__}"
+                        f"{'' if A is None else ' of shape ' + str(A.shape)}")
+    return A
+
+
+def _profile_corr(profile, baseline, q=None, q_base=None):
+    """Pearson correlation of two radial profiles over the |q| both resolve.
+
+    With `q` and `q_base` (each profile's own bin centres), `profile` is interpolated onto the
+    baseline's |q| before comparing, so a distance or wavelength error, which rescales the pool's q
+    map and moves every ring in |q|, shows up. Without them the profiles are compared bin by bin,
+    which an auto-ranging integrator makes blind to such a scale error: its bins stretch with the q
+    map, and a ring stays in the same bin.
+
+    Empty bins come back NaN from the integrator (zero denominator), so compare only where both
+    profiles are finite. A profile with no variance (flat, or too few live bins) carries no geometry
+    information -- report 0.0 rather than a NaN that would silently compare as neither stable nor
+    drifted. Baseline bins outside the new profile's |q| range count as missing, and if fewer than
+    half of the baseline's finite bins are covered the geometry is reported inconsistent (0.0).
     """
     profile = np.asarray(profile, dtype=float).ravel()
     baseline = np.asarray(baseline, dtype=float).ravel()
-    if profile.shape != baseline.shape:
+    if q is not None and q_base is not None:
+        q = np.asarray(q, dtype=float).ravel()
+        q_base = np.asarray(q_base, dtype=float).ravel()
+        if q.shape != profile.shape or q_base.shape != baseline.shape:
+            raise ValueError("each profile needs one |q| per bin")
+        qok = np.isfinite(q)
+        if (qok & np.isfinite(profile)).sum() < 3:
+            return 0.0
+        order = np.argsort(q[qok])
+        qs, ps = q[qok][order], profile[qok][order]
+        fin = np.isfinite(ps)
+        inside = np.isfinite(q_base) & (q_base >= qs[0]) & (q_base <= qs[-1])
+        resampled = np.full_like(baseline, np.nan)
+        # A resampled bin is kept only when both source neighbours are finite: interpolating the
+        # finite mask gives 1 exactly there. Without it np.interp bridged a NaN gap (an unresolved
+        # ring) with a straight line and an unchanged geometry read as drift.
+        both = np.interp(q_base[inside], qs, fin.astype(float)) >= 1.0 - 1e-12
+        vals = np.interp(q_base[inside], qs, np.where(fin, ps, 0.0))
+        resampled[inside] = np.where(both, vals, np.nan)
+        # coverage counts resampled bins that are actually finite, not the span between the end points
+        if (np.isfinite(resampled) & np.isfinite(baseline)).sum() < 0.5 * np.isfinite(baseline).sum():
+            return 0.0
+        profile = resampled
+    elif profile.shape != baseline.shape:
         raise ValueError(f"profile shape {profile.shape} != baseline {baseline.shape}")
     ok = np.isfinite(profile) & np.isfinite(baseline)
     if ok.sum() < 3:
@@ -71,6 +118,22 @@ def _profile_corr(profile, baseline):
     if a.std() == 0 or b.std() == 0:
         return 0.0
     return float(np.corrcoef(a, b)[0, 1])
+
+
+def _as_profile(ref):
+    """A supplied baseline as (q, I): the integrator's own (q_centres, I) pair. A bare intensity
+    array is refused: without its |q| axis it cannot catch a distance error (see _profile_corr)."""
+    try:
+        q, I = ref
+        q = np.asarray(_to_host(q), float).ravel()
+        I = np.asarray(_to_host(I), float).ravel()
+    except (TypeError, ValueError):
+        q = I = None
+    if q is None or q.shape != I.shape or q.size < 3:
+        raise ValueError("reference_profile must be the (q, I) pair integrate() returns for a trusted "
+                         "calibration: an intensity profile without its |q| axis cannot catch a "
+                         "distance or wavelength error")
+    return q, I
 
 
 class GPUPoolDiagnostics:
@@ -106,16 +169,27 @@ class GPUPool:
     """Manage idle GPUs for parallel tasks during streaming."""
 
     def __init__(self, n_gpus=None, use_threading=True, diagnostics_queue=None,
-                 reference_cell=None, reference_every=100, detector_geometry=None):
+                 reference_cell=None, reference_every=100, detector_geometry=None,
+                 integrator=None, reference_profile=None):
         """
         Args:
-            n_gpus: number of idle GPUs available (None = auto-detect or default to 1)
+            n_gpus: GPU count the caller budgets for (None = 1). It sets the worker-thread count
+                    (n_gpus - 1) and which tasks run; no CUDA device is selected (module docstring).
             use_threading: if True, spawn tasks in threads; else run synchronously
             diagnostics_queue: optional GPUPoolDiagnostics queue to collect results
             reference_cell: 3x3 matrix of reference cell (e.g., lysozyme) for ground-truth validation
             reference_every: inject reference validation every N frames (default 100)
             detector_geometry: optional detector geometry (q_per_pixel array or geometry object)
-                               for fast radial integration validation
+                               for fast radial integration validation (needs drp-benchmarks'
+                               RadialIntegrator; asked for without it, the check reports 'error')
+            integrator: optional prebuilt radial integrator with integrate(image) -> (q, I);
+                        overrides detector_geometry
+            reference_profile: optional baseline (q, I) radial profile, as integrate() returns
+                        it, from a TRUSTED calibration. It is compared in |q|, so injection 1 can
+                        already read 'drift' for a wrong beam centre or a wrong distance (a rescaled
+                        q map). Without it the first injection becomes the baseline, and the check
+                        then measures only change since that injection: a geometry that is wrong
+                        from the start reads 'stable'.
         """
         if n_gpus is None:
             n_gpus = 1  # Conservative default
@@ -132,10 +206,14 @@ class GPUPool:
         self.reference_validations = deque(maxlen=1000)
 
         # Geometry validation (fast radial integration if available)
-        self._integrator = None
-        self._reference_profile = None
+        self._integrator = integrator
+        self._reference_profile = None if reference_profile is None else _as_profile(reference_profile)
+        self._baseline = 'supplied' if reference_profile is not None else 'first_injection'
         self._geom_init_error = None
-        if detector_geometry is not None and _drp_radial is not None:
+        if integrator is None and detector_geometry is not None and _drp_radial is None:
+            self._geom_init_error = ("detector_geometry was given but drp-benchmarks' RadialIntegrator "
+                                     "is not importable, so the geometry check cannot run")
+        elif integrator is None and detector_geometry is not None:
             try:
                 # Assume geometry is either q_per_pixel array or has a q_per_pixel attribute
                 q_per_pixel = getattr(detector_geometry, 'q_per_pixel', detector_geometry)
@@ -189,10 +267,12 @@ class GPUPool:
                 }
 
                 # Test 1: Blind indexing
+                M_blind = M_known = None
                 if blind_indexer:
                     nb = blind_indexer([q])
-                    if nb and nb[0] is not None:
-                        M = np.asarray(nb[0], float)
+                    M = _basis(nb[0], 'blind_indexer') if nb else None
+                    if M is not None:
+                        M_blind = M
                         result['blind']['found'] = True
                         result['blind']['score'] = float(np.mean(np.abs(q @ M - np.round(q @ M))))
                         if same_lattice_fn:
@@ -204,20 +284,36 @@ class GPUPool:
                 # Test 2: Known-cell indexing (should hit reference cell)
                 if known_indexer:
                     Ms = known_indexer([q], self.reference_cell)
-                    if Ms and Ms[0] is not None:
+                    M_known = _basis(Ms[0], 'known_indexer') if Ms else None
+                    if M_known is not None:
                         result['known_cell']['hit'] = True
-                        hf = q @ Ms[0]
+                        hf = q @ M_known
                         result['known_cell']['inliers'] = int((np.abs(hf - np.round(hf)).max(1) < 0.15).sum())
                     else:
                         result['known_cell']['hit'] = False
                         result['known_cell']['inliers'] = 0
 
-                # Test 3: Spurious meter (reference should be very clean signal)
+                # Test 3: Spurious meter (reference should be very clean signal). The meter asks
+                # how many peaks sit on M against random orientations of M, so it needs the
+                # frame's ORIENTED basis: the bare reference cell is effectively one more random
+                # orientation and scores a perfect frame as noise. Use the known-cell hit, else a
+                # blind basis that matches the reference; with neither, the test is not run.
                 if spurious_meter:
-                    meter = spurious_meter(q, self.reference_cell)
-                    result['spurious']['z'] = meter.get('z', None)
-                    result['spurious']['wall'] = meter.get('wall', False)  # should be False
-                    result['spurious']['blank'] = meter.get('blank', False)  # should be False
+                    if M_known is not None:
+                        M_sp, src = M_known, 'known_cell'
+                    elif M_blind is not None and result['blind'].get('matches_ref', False):
+                        M_sp, src = M_blind, 'blind'
+                    else:
+                        M_sp, src = None, None
+                    if M_sp is None:
+                        result['spurious'] = {'run': False,
+                                              'reason': 'no oriented basis: known-cell and blind both missed the reference'}
+                    else:
+                        meter = spurious_meter(q, M_sp)
+                        result['spurious']['basis'] = src
+                        result['spurious']['z'] = meter.get('z', None)
+                        result['spurious']['wall'] = meter.get('wall', False)  # should be False
+                        result['spurious']['blank'] = meter.get('blank', False)  # should be False
 
                 # Test 4: Geometry validation via fast radial integration
                 result['geometry'] = {}
@@ -226,18 +322,23 @@ class GPUPool:
                     result['geometry']['stability'] = 'error'
                 elif self._integrator is not None and image is not None:
                     try:
-                        # Fast radial integration (cupy/CPU CSR matvec). integrate()
-                        # returns (q_centres, I) -- we compare profiles, not the q axis.
-                        _, I_q = self._integrator.integrate(image)
+                        # Fast radial integration (cupy/CPU CSR matvec). integrate() returns
+                        # (q_centres, I) on the pool's own q map; the profile is compared to the
+                        # baseline in |q|, so a wrong distance (a rescaled q map) moves the rings.
+                        q_c, I_q = self._integrator.integrate(image)
+                        q_c = np.asarray(_to_host(q_c), dtype=float).ravel()
                         I_q = np.asarray(_to_host(I_q), dtype=float).ravel()
+                        result['geometry']['baseline'] = self._baseline
                         if self._reference_profile is None:
-                            # Seed reference profile on first injection
-                            self._reference_profile = I_q
+                            # Seed reference profile on first injection. From here on the check
+                            # measures CHANGE since this frame, not whether the geometry is right.
+                            self._reference_profile = (q_c, I_q)
                             result['geometry']['profile_correlation'] = 1.0
                             result['geometry']['stability'] = 'seeded'
                         else:
+                            q_b, I_b = self._reference_profile
                             result['geometry']['profile_correlation'] = _profile_corr(
-                                I_q, self._reference_profile)
+                                I_q, I_b, q=q_c, q_base=q_b)
                             corr = result['geometry']['profile_correlation']
                             result['geometry']['stability'] = (
                                 'stable' if corr > 0.95 else
@@ -290,20 +391,29 @@ class GPUPool:
         Returns:
             List of future objects (if threading) or results (if sync)
         """
-        if not _HAVE_TORCH or not blind_indexer:
+        # No cupy/torch gate: the work is done by the caller's callbacks, which carry their own
+        # dependencies (a CPU host used to get a silent [] here).
+        if not blind_indexer:
             return []
 
         results = []
+        # The rescue publishes each frame's blind basis here and the sweep scores on them, so a frame
+        # is blind-indexed once (the sweep used to index every frame again, contending with the fast
+        # path). The rescue is submitted first, so a worker takes it before the sweep that waits on it.
+        shared = {'bases': None, 'done': threading.Event()}
 
         # Task 1: Blind re-index miss-buffer in parallel
         if miss_buffer and self.n_gpus > 1:
             qs = [q for q, _ in miss_buffer]
-            task = self._spawn_blind_rescue(frame_id, qs, Mn, blind_indexer)
+            task = self._spawn_blind_rescue(frame_id, qs, Mn, blind_indexer, shared=shared)
             results.append(task)
+        else:
+            shared['done'].set()
 
         # Task 2: Gather spurious meter on rejected frames (if spurious_meter is wired)
         if miss_buffer and spurious_meter and self.n_gpus > 2:
-            task = self._spawn_spurious_sweep(frame_id, miss_buffer, Mn, spurious_meter)
+            task = self._spawn_spurious_sweep(frame_id, miss_buffer, Mn, spurious_meter, blind_indexer,
+                                              shared=shared)
             results.append(task)
 
         # Store for later collection
@@ -312,17 +422,25 @@ class GPUPool:
 
         return results
 
-    def _spawn_blind_rescue(self, frame_id, qs, Mn, blind_indexer):
-        """Blind re-index buffered misses in parallel."""
+    def _spawn_blind_rescue(self, frame_id, qs, Mn, blind_indexer, shared=None):
+        """Blind re-index buffered misses in parallel. With `shared`, publish the per-frame bases."""
         def task():
+            bases = []
             try:
-                # Batch the blind indexing across GPUs (each GPU gets a chunk)
+                # The chunks run one after another inside this one task, on whatever device
+                # blind_indexer uses -- no per-GPU placement happens here (module docstring).
                 chunk_size = max(1, len(qs) // self.n_gpus)
                 rescued = 0
                 for i in range(0, len(qs), chunk_size):
                     chunk = qs[i:i+chunk_size]
                     Ms = blind_indexer(chunk)  # returns list[M or None]
-                    rescued += sum(1 for M in Ms if M is not None)
+                    if len(Ms) != len(chunk):
+                        raise ValueError(f"blind_indexer returned {len(Ms)} results for {len(chunk)} frames")
+                    Bs = [_basis(M, 'blind_indexer') for M in Ms]
+                    bases.extend(Bs)
+                    rescued += sum(1 for B in Bs if B is not None)
+                if shared is not None:
+                    shared['bases'] = bases
 
                 result = {
                     'qs_count': len(qs),
@@ -334,22 +452,47 @@ class GPUPool:
             except Exception as e:
                 self.diag.append(frame_id, 0, 'blind_rescue', {'error': str(e)})
                 return None
+            finally:
+                if shared is not None:
+                    shared['done'].set()
 
         if self.use_threading:
             return self.executor.submit(task)
         else:
             return task()
 
-    def _spawn_spurious_sweep(self, frame_id, miss_buffer, Mn, spurious_meter):
-        """Gather spurious meter diagnostics on rejected frames."""
+    def _spawn_spurious_sweep(self, frame_id, miss_buffer, Mn, spurious_meter, blind_indexer, shared=None):
+        """Gather spurious meter diagnostics on rejected frames.
+
+        The meter asks how many peaks sit on a basis against random orientations of it, so each
+        frame needs its OWN oriented basis. Mn is the new cell in one setting; scored against it,
+        a frame in any other orientation reads as noise. Each frame is scored against its blind
+        basis when that basis is the new cell's lattice, and otherwise counted as not scored."""
+        from glint.multishot import same_lattice
+
         def task():
             try:
                 zs = []
                 wall_count = 0
                 blank_count = 0
+                not_scored = 0
 
-                for q, old_frame_id in miss_buffer:
-                    r = spurious_meter(q, Mn)
+                bases = None
+                if shared is not None:
+                    shared['done'].wait()
+                    bases = shared['bases']
+                if bases is not None and len(bases) != len(miss_buffer):
+                    bases = None
+                for idx, (q, old_frame_id) in enumerate(miss_buffer):
+                    if bases is not None:
+                        M = bases[idx]
+                    else:                    # no rescue ran, or it failed: index this frame here
+                        out = blind_indexer([q])
+                        M = _basis(out[0], 'blind_indexer') if out else None
+                    if M is None or not same_lattice(M, np.asarray(_to_host(Mn), float)):
+                        not_scored += 1
+                        continue
+                    r = spurious_meter(q, M)
                     z = r.get('z', None)
                     if z is not None:
                         zs.append(z)
@@ -358,12 +501,15 @@ class GPUPool:
                     if r.get('blank', False):
                         blank_count += 1
 
+                n_scored = len(miss_buffer) - not_scored
                 result = {
                     'z_median': np.median(zs) if zs else None,
                     'z_min': min(zs) if zs else None,
                     'z_max': max(zs) if zs else None,
-                    'wall_fraction': wall_count / len(miss_buffer) if miss_buffer else 0.0,
-                    'blank_fraction': blank_count / len(miss_buffer) if miss_buffer else 0.0,
+                    'n_scored': n_scored,
+                    'n_not_scored': not_scored,      # no blind basis on the new cell's lattice
+                    'wall_fraction': wall_count / n_scored if n_scored else 0.0,
+                    'blank_fraction': blank_count / n_scored if n_scored else 0.0,
                 }
                 self.diag.append(frame_id, 0, 'spurious_sweep', result)
                 return result
@@ -380,8 +526,11 @@ class GPUPool:
         """
         Non-blocking collect of completed async tasks.
 
+        Waits at most `timeout` seconds in total, then returns what has finished; tasks still
+        running stay in active_tasks and are counted in 'tasks_pending' (never raised).
+
         Args:
-            timeout: max wait time in seconds for any single task
+            timeout: max total wait in seconds
 
         Returns:
             dict summarizing results collected
@@ -389,15 +538,19 @@ class GPUPool:
         if not self.use_threading:
             return {'tasks_run': 0}
 
-        completed = []
-        for future in as_completed(self.active_tasks, timeout=timeout):
-            try:
-                completed.append(future.result())
-            except Exception as e:
-                completed.append({'error': str(e)})
+        completed, collected = [], set()
+        try:
+            for future in as_completed(self.active_tasks, timeout=timeout):
+                collected.add(future)
+                try:
+                    completed.append(future.result())
+                except Exception as e:
+                    completed.append({'error': str(e)})
+        except _FuturesTimeout:
+            pass                       # the rest are still running: report them as pending
 
-        # Remove completed from active list
-        self.active_tasks = [f for f in self.active_tasks if not f.done()]
+        # Remove what was collected; a task that finished after the wait is collected next poll.
+        self.active_tasks = [f for f in self.active_tasks if f not in collected]
 
         return {
             'tasks_completed': len(completed),

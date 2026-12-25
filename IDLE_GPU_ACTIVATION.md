@@ -9,7 +9,15 @@ When the streaming driver locks a new cell (on sample change), activate idle GPU
 3. **Inject reference validations** (periodically) — ground-truth QA check on indexing paths (e.g., lysozyme)
 4. **Pre-warm next sample** (optional) — speculatively blind-search for the predicted next crystal
 
-## Architecture
+> **What the code does today.** `GPUPool` runs its tasks on `n_gpus - 1` worker threads and
+> selects **no CUDA device**. The callbacks you pass run on whatever device they pick, by default
+> the current one, which is the fast path's GPU. A blind rescue is one task that runs its chunks
+> one after another. The diagram below is the intended layout, not one the pool sets up for you:
+> to keep GPUs 2..N off the fast path, the callbacks must place their own work (for example by
+> wrapping it in `cupy.cuda.Device(k)` or `torch.cuda.device(k)`). The `gpu_id` field in the
+> diagnostics queue is always 0.
+
+## Architecture (intended)
 
 ```
 Streaming detector (N GPUs total)
@@ -31,12 +39,12 @@ Streaming detector (N GPUs total)
 | Scenario | GPU-1 (fast) | GPUs 2..N (idle) | Savings |
 |----------|---|---|---|
 | **Steady-state (known-cell repeats)** | 1.46 ms | Idle | N/A |
-| **Sample change (new cell lock)** | 1.46 ms | 26 ms blind → 3 ms/GPU | Parallel speedup |
+| **Sample change (new cell lock)** | 1.46 ms | 26 ms/frame blind (serial today; per-GPU split not implemented) | Off the main thread |
 | **Diagnostics collection** | Merging | Spurious meter | Free (would be idle) |
 
 **Real detector timing (S3DF LCLS, 10% hit rate):**
 - 90% of time: GPU-1 at 1.46 ms/frame, GPUs 2..N idle
-- 10% of time (new sample): GPU-1 at 1.46 ms/frame, GPUs 2..N doing blind rescue in parallel
+- 10% of time (new sample): GPU-1 at 1.46 ms/frame, blind rescue on the pool's worker thread (on GPUs 2..N only if the callbacks place it there)
 - **Total: one GPU saturated, rest idle or helping when needed** ✓
 
 ## Reference Validation (Ground-Truth QA)
@@ -52,15 +60,26 @@ Reference frame (every N events):
 │  └─ Flag if drop in hit rate → peakfinder issue
 │
 ├─ Known-cell path: should hit reference (100%)
-│  └─ Inlier count should be >100 (clean signal)
+│  └─ Inlier count must be >50 to pass (`all_agree`)
 │
-├─ Spurious meter: should score very high z (>3, ideally >5)
-│  └─ Flag if z drops → contamination or signal issue
+├─ Spurious meter: must score z > 3 to pass (ideally >5)
+│  └─ Scored against the ORIENTED basis the known-cell path found (else a blind
+│     basis that matches the reference); with neither it is not run
+│     (`{'run': False}`) and validation fails. Flag if z drops → contamination
 │
 ├─ Geometry validation: radial profile correlation (via fast CUDA integration)
 │  └─ Profile correlation > 0.95 = stable; < 0.90 = drift signal
 │     Needs the raw frame image (`image=`) — a radial profile cannot be built
 │     from the peak list alone. Without it the check is skipped, not failed.
+│     The profile is compared to the baseline in |q| (each profile carries its
+│     integrator's bin centres), so a wrong distance, which rescales the q map,
+│     moves the rings. On the test's ring frame a 10% scale error reads 'drift',
+│     5% 'monitor', and 3% or less 'stable'; sharper rings resolve less.
+│     Baseline: the first injection, unless `reference_profile=(q, I)` supplies
+│     one from a trusted calibration (a bare intensity array is refused). With
+│     the first-injection baseline the check measures CHANGE only — a geometry
+│     wrong from the start reads 'stable'.
+│     `detector_geometry=` without drp-benchmarks' RadialIntegrator → 'error'.
 │
 └─ Consensus validation: all four paths should agree
    └─ Flag if any path disagrees → system instability
@@ -73,9 +92,10 @@ Reference frame (every N events):
     'frame_type': 'reference',
     'blind': {'found': True, 'score': 0.95, 'matches_ref': True},
     'known_cell': {'hit': True, 'inliers': 156},
-    'spurious': {'z': 5.7, 'wall': False, 'blank': False},
+    'spurious': {'basis': 'known_cell', 'z': 5.7, 'wall': False, 'blank': False},
     'geometry': {
         'profile_correlation': 0.987,
+        'baseline': 'supplied',  # or 'first_injection' (measures change only)
         # 'error' = configured but could not run; fails all_agree (never silent)
         'stability': 'stable'  # 'stable' | 'monitor' | 'drift' | 'seeded' | 'error'
     },
@@ -117,11 +137,15 @@ pool.activate_on_new_cell(
     frame_id=frame_number,
     miss_buffer=[(q1, frame_id_1), (q2, frame_id_2), ...],  # buffered frames
     Mn=locked_cell,  # 3×3 matrix
-    blind_indexer=lambda qs: [index_blind_nbest(q, 1) for q in qs],
+    # one 3x3 basis or None per frame -- unwrap the N-best list (a bare [] is NOT a rescue;
+    # anything other than a 3x3 or None is reported as an error)
+    blind_indexer=lambda qs: [(nb[0][0] if nb else None)
+                              for nb in (index_blind_nbest(q, 1) for q in qs)],
     spurious_meter=lambda q, M: null_margin(q, M, n_null=256, K=70400, rng=rng)
 )
 
-# Periodically collect results (non-blocking, ~1 ms overhead)
+# Periodically collect results (waits at most `timeout` in total; running tasks are
+# reported as 'tasks_pending', never raised)
 while streaming:
     # In the main loop, after every frame or batch:
     results = pool.collect_results(timeout=0.01)
@@ -193,7 +217,8 @@ In the main loop (e.g., after `push()` and periodically):
 if self._gpu_pool and self._gpu_pool.should_inject_reference():
     self._gpu_pool.validate_reference(
         q,  # current frame
-        blind_indexer=lambda qs: [index_blind_nbest(q, self.warmup_nbest) for q in qs],
+        blind_indexer=lambda qs: [(nb[0][0] if nb else None)
+                                  for nb in (index_blind_nbest(q, 1) for q in qs)],
         known_indexer=lambda qs, Mc: [self._known_index(q, Mc) for q in qs],
         spurious_meter=lambda q, M: null_margin(q, M, n_null=256, K=70400, rng=self._rng),
         same_lattice_fn=same_lattice
@@ -222,9 +247,8 @@ if self._gpu_pool and self._missbuf:  # if idle-GPU pool is active and buffer ha
         frame_id=self.n_pushed,
         miss_buffer=list(self._missbuf),
         Mn=Mn,
-        blind_indexer=lambda qs: [
-            index_blind_nbest(q, self.warmup_nbest) for q in qs
-        ],
+        blind_indexer=lambda qs: [(nb[0][0] if nb else None)
+                                  for nb in (index_blind_nbest(q, 1) for q in qs)],
         spurious_meter=lambda q, M: null_margin(q, M, n_null=256, K=70400, rng=self._rng)
     )
 ```
@@ -267,8 +291,10 @@ Each entry in the queue has:
     'z_median': 2.5,       # spurious-meter z-score (null_margin)
     'z_min': 0.3,
     'z_max': 5.2,
-    'wall_fraction': 0.4,  # % above spurious ceiling
-    'blank_fraction': 0.1  # % too few peaks
+    'n_scored': 40,        # frames whose blind basis is the new cell's lattice
+    'n_not_scored': 10,    # frames with no such basis (not scored)
+    'wall_fraction': 0.4,  # of the scored frames: below the spurious ceiling
+    'blank_fraction': 0.1  # of the scored frames: too few peaks
 }
 ```
 
@@ -279,11 +305,12 @@ Each entry in the queue has:
 - `use_threading=False`: run sequentially in main thread (for debugging)
 
 ### GPU count
-- Start with `n_idle_gpus = (n_gpus_total - 1)` — reserve 1 for the fast path
+- `n_gpus` sets the worker-thread count (`n_gpus - 1`) and which tasks run (rescue needs
+  `n_gpus > 1`, the spurious sweep `n_gpus > 2`); it does not place work on devices
 - Adjust down if GPU memory becomes contended (miss-buffer or diagnostics exceed budget)
 
 ### Buffer size
-- Default: `rescue_buffer=100` frames in `StreamDriver`
+- Default: `rescue_buffer=0` (off) in `StreamDriver`; set e.g. `rescue_buffer=100`
 - Adjust based on detector trigger rate and sample-change frequency
 - Larger buffer = more data for parallel rescue, but higher memory cost
 
@@ -317,15 +344,16 @@ Reference cell: (79.0, 79.0, 38.0, 90.0, 90.0, 90.0)
 
 ## Performance Expectations
 
-**Miss-buffer blind rescue** (N-1 GPUs, data-parallel):
+**Miss-buffer blind rescue**:
 - Single GPU: 26 ms/frame
-- 2 GPUs: ~13-15 ms/frame (linear scale-out, minus overhead)
-- 4 GPUs: ~6-8 ms/frame
+- More GPUs: no scale-out today. The rescue's chunks run serially in one task on the
+  callback's device (see "What the code does today" above); a per-GPU split is not
+  implemented and has not been measured.
 - Consensus barrier (one-time): ~165 ms
 
 **Spurious meter sweep** (threaded):
-- ~10-20 ms for 50-frame buffer (depends on peak count)
-- Negligible if I/O-bound (CPUs spinning, not saturated)
+- Each buffered frame is blind-indexed for its own orientation, then scored, so the sweep costs
+  one blind index plus one null_margin per frame. Not measured.
 
 **Overhead of idle-GPU activation**:
 - Spawn: <1 ms (just thread creation)

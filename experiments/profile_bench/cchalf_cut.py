@@ -3,7 +3,8 @@
 Shells hold --shell reflections each (Bijvoet mates counted apart, as they were merged), walked out
 from low resolution; an arm's limit is the outer edge of its last shell before the first failure.
 The arms are compared on the same reflections, so `common` is the lowest-resolution of their limits,
-and it is the one the workflow cuts at.
+and it is the one the workflow cuts at. The limits are stored at full precision, since rounding a
+shell edge would move reflections across it; only the per-shell table and the printout are rounded.
 
     python cchalf_cut.py WORK/merge --integrators box,profile --cell 79.2 79.2 37.9 90 90 90 --sg "P 43 21 2" -o cut.json
 """
@@ -55,12 +56,12 @@ def main():
         n_ok = next((i for i, (_, cc) in enumerate(sh) if not cc >= a.min), len(sh))
         if n_ok == 0:
             raise SystemExit(f"{arm}: CC1/2 is below {a.min} in the lowest-resolution shell")
-        out["arms"][arm] = round(sh[n_ok - 1][0], 3)
+        out["arms"][arm] = sh[n_ok - 1][0]   # full precision: it becomes the --dmin downstream
         out["shells"][arm] = [[round(d, 3), round(cc, 3)] for d, cc in sh]
     out["common"] = max(out["arms"].values())
     with open(a.out, "w") as f:
         json.dump(out, f, indent=1)
-    print(out["arms"], "common", out["common"])
+    print({k: round(v, 3) for k, v in out["arms"].items()}, "common", round(out["common"], 3))
 
 
 if __name__ == "__main__":

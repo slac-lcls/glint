@@ -211,7 +211,7 @@ def stream_geometry(geom_text, zdist):
             elif prop in ("fs", "ss"):
                 prefix, direction = line.split("=", 1)
                 direction = re.sub(
-                    r"[+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)?\s*z",
+                    r"[+-]?\s*(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)?\s*z",
                     " +0z", direction)
                 line = prefix + "=" + direction
         lines.append(line + (sep + comment if sep else ""))

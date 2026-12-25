@@ -230,8 +230,11 @@ def resolve_clen_m(spec, h5, i, clen_scale=None, geom_path="", panels=()):
             raise ValueError(f"{geom_path}: `clen = {spec}`, event {i}: {e}") from None
     if panels and clen_scale is None and literal_clen_m(spec, None) is None:
         text, unit = _split_clen(spec)
-        if unit is None:                                           # the default mm reading of an HDF5 value
-            near = min(panels, key=lambda p: abs(clen + p["coffset"]))
+        # only panels whose own clen has no unit: `/x` and `/x mm` are one reading, and clen_spec_of may
+        # have picked the bare spelling for a panel that wrote `mm`
+        bare = [p for p in panels if _split_clen(str(p.get("clen", spec)))[1] is None]
+        if unit is None and bare:                                  # the default mm reading of an HDF5 value
+            near = min(bare, key=lambda p: abs(clen + p["coffset"]))
             z = clen + near["coffset"]
             if abs(z) < PATH_CLEN_MIN_Z_M:
                 raise ValueError(

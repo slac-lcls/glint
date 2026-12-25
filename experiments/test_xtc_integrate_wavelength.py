@@ -566,6 +566,17 @@ def case_predict_guard():
           "predict_spots at 1.3 A still predicts")
 
 
+def case_spaced_z_sign():
+    """A z term with a space after its sign (`- 0.2z`) is zeroed whole. The regex took the bare sign as
+    not part of the term and wrote `+1x -  +0z`, which no reader parses (Copilot on #305)."""
+    for d in ("+1x - 0.2z", "1x - 0.2 z", "+1.0x +0.0y -0.1z"):
+        out = glint_xtc.stream_geometry(f"clen = 0.1\np0/fs = {d}\n", 0.12)
+        line = next(l for l in out.splitlines() if l.startswith("p0/fs"))
+        rhs = line.split("=", 1)[1]
+        check(re.search(r"[+-]\s*[+-]", rhs) is None and rhs.count("z") == 1 and "+0z" in rhs and "x" in rhs,
+              f"stream_geometry({d!r}) -> {rhs!r}")
+
+
 def main():
     global COORDS
     with tempfile.TemporaryDirectory() as tmp:
@@ -579,6 +590,7 @@ def main():
         case_nonzero_coffset(tmp)
         case_refusals(tmp)
         case_predict_guard()
+        case_spaced_z_sign()
     print()
     if FAILS:
         print(f"{len(FAILS)} FAILED")

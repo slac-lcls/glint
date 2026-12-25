@@ -156,7 +156,8 @@ class GeomRefiner:
             self.solve()
 
     def solve(self):
-        """Solve the pooled 3x3 and apply the step. Returns the applied delta (or None)."""
+        """Solve the pooled 3x3 and apply the step. Returns the applied delta (or None) as (d clen [m],
+        d fs, d ss) with the shift in panel 0's pixels, the units of correction()'s dfs/dss."""
         try:
             d = np.linalg.solve(self.N + 1e-9 * np.eye(3), self.b)
         except np.linalg.LinAlgError:
@@ -170,7 +171,7 @@ class GeomRefiner:
         elif not self.legacy_update:         # forgetting: keep N, move b to the new estimate (r -> r - J d)
             self.b -= self.N @ d
         # legacy_update: keep b as it was, so the next solve re-applies most of this step (extra gain)
-        return d
+        return np.r_[d[0], self._lab_to_px[0] @ d[1:]]   # the fit is in lab metres; report panel-0 pixels
 
 
 def refine_geometry(panels, clen_m, wavelength_A, frames, *, passes=6, gamma=1.0, **kw):

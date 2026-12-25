@@ -242,11 +242,51 @@ def test_geomrefiner_rotated_quadrants():
           abs(c["dfs"] - c["dx_mm"] * 10) < 1e-9 and abs(c["dss"] - c["dy_mm"] * 10) < 1e-9, c)
 
 
+def test_solve_returns_panel_pixels():
+    print("\n[GeomRefiner] solve() returns the shift in panel 0's pixels, as correction() does")
+    clen, lam = 0.10, 1.32
+    vecs = [((0, 1), (-1, 0))]                                # a rotated panel: lab x is -ss here
+    nominal = [_panel("q", vecs[0][0], vecs[0][1], 5, 5, 0, n=256)]
+    true = [dict(nominal[0], cx=5 + 4.0)]
+    fr = _frames(true, clen, lam, 16, seed=3, dmin=4.0)
+    gr = GeomRefiner(nominal, clen, lam, update_every=10 ** 6, min_frames=1, gate=30.0, dmin=4.0)
+    for R, obs in fr:
+        gr.add_frame(R, obs)
+    before = (gr.dfs, gr.dss)
+    d = gr.solve()
+    step = (gr.dfs - before[0], gr.dss - before[1])
+    check(f"solve()[1:] {np.round(d[1:], 3)} equals the dfs/dss step {np.round(step, 3)}",
+          d is not None and np.allclose(d[1:], step, atol=1e-9) and abs(step[0]) + abs(step[1]) > 1.0)
+
+
+def test_mixed_spelling_panels(d):
+    print("\n[clen] `/x` on one panel and `/x mm` on another: the bare-unit check uses the bare panel only")
+    h5p = os.path.join(d, "enc.h5")
+    with h5py.File(h5p, "w") as f:
+        f["/LCLS/enc"] = np.array([4.5, 4.5])
+    tpl = ("{n}/min_fs = 0\n{n}/max_fs = 9\n{n}/min_ss = 0\n{n}/max_ss = 9\n{n}/fs = +1.0x\n{n}/ss = +1.0y\n"
+           "{n}/corner_x = 0\n{n}/corner_y = {cy}\n{n}/res = 10000\n{n}/clen = {clen}\n{n}/coffset = {co}\n")
+    a = dict(n="a", cy=0, clen="/LCLS/enc", co=0.1)
+    b = dict(n="b", cy=20, clen="/LCLS/enc mm", co=0)
+    with h5py.File(h5p, "r") as h5:
+        for label, pans in (("bare", [a]), ("mm", [b]), ("both", [a, b])):
+            g = os.path.join(d, f"mix_{label}.geom")
+            Path(g).write_text("".join(tpl.format(**p) for p in pans))
+            panels, glob = LB.parse_geom(g)
+            try:
+                z = LB.resolve_clen_m(LB.clen_spec_of(panels, glob, g), h5, 0, None, g, panels)
+            except ValueError as e:
+                z = str(e)
+            check(f"{label}: reads 4.5 mm ({z})", isinstance(z, float) and abs(z - 0.0045) < 1e-12)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as d:
         test_clen_routes_agree(d)
         test_geom_coords_bare_axis(d)
+        test_mixed_spelling_panels(d)
     test_geomrefiner_forgetting()
     test_geomrefiner_rotated_quadrants()
+    test_solve_returns_panel_pixels()
     print(f"\n{'ALL PASS' if not FAILS else 'FAILED: ' + '; '.join(FAILS)}")
     sys.exit(1 if FAILS else 0)

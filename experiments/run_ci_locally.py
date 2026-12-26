@@ -132,6 +132,7 @@ STEPS = [
     "experiments/test_cli_gate.py",
     "experiments/test_cli_gate_floor.py",
     "experiments/test_adaptive_grid_basin.py",      # torch-CPU job too: SKIPs here
+    "experiments/test_profile_integrate.py",        # torch-CPU job too: SKIPs here
 ]
 
 # Runs in the child via `python -c`, with the target script passed as argv[1] -- embedding the

@@ -102,6 +102,7 @@ STEPS = [
     # rename in glint/ fails here rather than waiting for someone with a GPU.
     "experiments/check_numbers.py",
     "experiments/test_check_numbers_ci.py",
+    "experiments/test_numcheck_hook.py",
     "experiments/test_fp32_b32_033_rule.py",
     "experiments/test_gate_constants_dedup.py",
     "experiments/test_consensus_gate_constants.py",

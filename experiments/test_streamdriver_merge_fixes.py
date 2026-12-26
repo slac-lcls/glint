@@ -5,11 +5,12 @@ code before the fix and passes after it. CPU only (`use_gpu=False`), synthetic f
 injected through the seams the other driver tests use.
 
   * zero-intensity in-frame reflections are merged: the off-frame test is sig > 0, not I != 0 (#19);
-    default path;
+    default path; a box on pixels the driver's mask excludes is not (Glint-PR's review);
   * stats() gives a double-hit rate on the null's own denominator (#99); double_hit=True only;
   * a refined, non-idealized reference no longer refuses every blind candidate as ambiguous: the
     class's own operators are exempt, a pseudo-symmetry still is not (#274); the per-lattice scrambled
-    null rebases by the same rule (per_lattice=True only).
+    null rebases by the same rule (per_lattice=True only); the bare 4/mmm merge default exempts nothing
+    (Glint-PR's review).
 
 Run: `PYTHONPATH=. python experiments/test_streamdriver_merge_fixes.py` (exit 0/1) or `pytest`.
 """
@@ -77,6 +78,53 @@ def test_zero_intensity_in_frame_reflections_are_merged():
     drv.acc.add_frame = lambda h, I, s, f: (seen.setdefault("n", len(I)), orig(h, I, s, f))
     drv._integrate_one(0, M, drv.grid, drv.acc, known_cell=True)
     assert seen.get("n") == in_frame, (seen.get("n"), in_frame)
+
+
+
+def test_a_box_on_masked_pixels_is_not_merged():
+    """sig > 0 also keeps a box on a masked ASIC: integrate_spots clamps sigma to 1, so it merged as
+    I = 0 +/- 1 (Glint-PR's review of glint#307). The driver's mask now gates the boxes, not only the finder."""
+    N = 1024
+    mask = np.ones((N, N), bool); mask[:, : N // 2] = False   # the left half is a dead ASIC
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        drv = sd.StreamDriver(LYSO, _panels(N), 0.1, 1.3, (N, N), use_gpu=False, dmin=2.5, mask=mask)
+    th = np.radians(23)
+    R = np.array([[np.cos(th), -np.sin(th), 0], [np.sin(th), np.cos(th), 0], [0, 0, 1]])
+    M = R @ drv.Mc
+    pred = drv.grid.predict(drv._standardize(M, ref=drv.grid.Mc_ref), drv.panels, 0.1, 1.3, tol=drv.tol)
+    img = np.full((N, N), 5, np.uint16); img[:, : N // 2] = 0
+    _, sig, _, _ = integrate_spots(img, pred)
+    h = drv.half
+    cf = np.rint(pred["fs"]).astype(int)
+    clear = (sig > 0) & (cf - h >= N // 2)
+    assert 0 < clear.sum() < (sig > 0).sum(), "test frame needs boxes on both sides of the mask edge"
+    drv._ring[0][...] = img; drv._q[0] = np.zeros((10, 3)); drv._idx[0] = 0
+    seen = {}
+    orig = drv.acc.add_frame
+    drv.acc.add_frame = lambda hh, I, s, f: (seen.setdefault("n", len(I)), orig(hh, I, s, f))
+    drv._integrate_one(0, M, drv.grid, drv.acc, known_cell=True)
+    assert seen.get("n") == int(clear.sum()), (seen.get("n"), int(clear.sum()), int((sig > 0).sum()))
+
+
+
+def test_the_merge_default_does_not_exempt_a_swap():
+    """Under the bare 4/mmm merge default (no laue=, no lattice_type in the header) the a<->b swap of an
+    orthorhombic cell with a ~ b was exempt as a class operator, so each frame got one of the two settings
+    by chance (Glint-PR's review of glint#307). It is refused as ambiguous again, as on main; a class the
+    caller names still exempts its own operators."""
+    rng = np.random.default_rng(7)
+    orth = _cell(60, 60.005, 90, 90, 90, 90)          # a and b agree within the frames' noise
+    frames = [_rot(rng) @ _cell(60 * (1 + rng.normal() * 2e-3), 60.005 * (1 + rng.normal() * 2e-3),
+                                90 * (1 + rng.normal() * 2e-3), 90, 90, 90) for _ in range(12)]
+    for kw in (dict(), dict(stream_symmetry={"centering": "C"})):
+        drv = _driver(orth, **kw)
+        assert drv._class_ops() is None, kw
+        ok, amb = _rebase_counts(drv, frames, orth)
+        assert ok == 0 and amb == 12, (kw, ok, amb)
+    drv = _driver(orth, laue="4/mmm")
+    ok, amb = _rebase_counts(drv, frames, orth)
+    assert (ok, amb) == (12, 0), (ok, amb)
 
 
 
@@ -181,6 +229,8 @@ def _the_per_lattice_null_rebases_by_the_real_swaps_rule():
 
 
 TESTS = (test_zero_intensity_in_frame_reflections_are_merged,
+         test_a_box_on_masked_pixels_is_not_merged,
+         test_the_merge_default_does_not_exempt_a_swap,
          test_double_hit_rate_on_the_nulls_denominator,
          test_a_refined_reference_does_not_refuse_its_own_symmetry,
          test_a_pseudo_symmetry_is_still_refused_under_the_class_operators,

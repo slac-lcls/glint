@@ -1181,6 +1181,8 @@ class StreamDriver:
             m = xp.ones(self.shape, bool)
         else:
             m = xp.asarray(mask).astype(bool)
+        # The same mask gates the integration boxes (_masked_boxes): before, it reached only the peak finder
+        self._int_bad = None if mask is None else ~m
         # built ONCE and reused; dtype=float32 is what enables the fused GPU stats kernel
         kw = dict(dtype=xp.float32) if self.gpu else {}
         kw.update(pf_kw or {})
@@ -2436,7 +2438,7 @@ class StreamDriver:
                         if not self._setting_imposed():
                             # the real swap's rule (self._rebase: the class's own operators are not
                             # "inequivalent settings"), without its refusal counters, which count real frames
-                            M2n = _rebase_like(M2n, gridn.Mc_ref, sym_ops=self.ops)
+                            M2n = _rebase_like(M2n, gridn.Mc_ref, sym_ops=self._class_ops())
                         if M2n is None:
                             m2n = None
                         else:
@@ -2600,6 +2602,13 @@ class StreamDriver:
         # of them on photonized or thresholded frames -- an I > 0 selection the offline writer never
         # made (predict.py keeps sig > 0, glint#130).
         keep = sig > 0
+        # ...but sig >= 1 also on a box that sits on no data: integrate_spots clamps sigma to 1, so a box on a
+        # masked ASIC merged as I = 0 +/- 1 (Glint-PR's review of glint#307). Drop a box that touches a pixel
+        # the driver's mask excludes. Zeros alone cannot say "no data": on a photonized frame an all-zero box
+        # is a measured 0, which is why this keeps sig > 0. Dead ASICs and the zero fill between the panels
+        # of an assembled image must therefore be in `mask` to stay out of the merge.
+        if keep.any() and self._int_bad is not None:
+            keep &= ~self._masked_boxes(pred, keep)
         if keep.any():
             frac = None
             if self.qc_frac_threshold is not None or self._writer is not None or self._events_on:
@@ -2902,11 +2911,36 @@ class StreamDriver:
             return False
         return same_lattice(M, Mk) and self._fits(q, M)
 
+    def _class_ops(self):
+        """The operators _rebase_like may treat as the crystal's own (not inequivalent settings): the caller's
+        ops, or the class the caller or the header named; None under the bare 4/mmm merge default. That
+        default is not knowledge of the sample, and exempting its a<->b swap on an orthorhombic cell with
+        a ~ b picked one setting by chance (Glint-PR's review of glint#307)."""
+        return self.ops if (self._ops_explicit or getattr(self, "_laue_known", False)) else None
+
+    def _masked_boxes(self, pred, keep):
+        """Bool per reflection: True where the (2*half+1)^2 integration box of a kept, in-frame reflection
+        touches a pixel the driver's mask excludes."""
+        xp = cp if (self.gpu and cp is not None) else np
+        out = np.zeros(len(keep), bool)
+        idx = np.flatnonzero(keep)
+        h = int(self.half)
+        cf = np.rint(np.asarray(pred["fs"])[idx]).astype(int)
+        cs = np.rint(np.asarray(pred["ss"])[idx]).astype(int)
+        dy, dx = np.mgrid[-h:h + 1, -h:h + 1]
+        H, W = self._int_bad.shape
+        rows = np.clip(cs[:, None] + dy.ravel()[None], 0, H - 1)
+        cols = np.clip(cf[:, None] + dx.ravel()[None], 0, W - 1)
+        r, c = xp.asarray(rows), xp.asarray(cols)
+        dead = self._int_bad[r, c].any(axis=1)
+        out[idx] = dead.get() if hasattr(dead, "get") else np.asarray(dead)
+        return out
+
     def _rebase(self, M, ref):
         """`_rebase_like`, counting a refusal: `n_setting_ambiguous` when two inequivalent settings fit
         equally well, `n_setting_refused` when none fits. Both count candidate checks, not frames."""
         why = {}
-        out = _rebase_like(M, ref, why=why, sym_ops=self.ops)
+        out = _rebase_like(M, ref, why=why, sym_ops=self._class_ops())
         if out is None:
             if why.get("reason") == "ambiguous":
                 self.n_setting_ambiguous = getattr(self, "n_setting_ambiguous", 0) + 1

@@ -16,8 +16,9 @@ WHAT IT CHECKS (each configuration in a fresh interpreter, since the module read
     (measured: ~1e-8 against ~6e-2). The second half is what shows the first can fail: remove the fp64 cast and the
     default becomes the fp32 probe. SCOPE: this checks solve3x3 alone, on exact inputs. The engine (anneal_b) forms A and
     rhs in the working precision before solving, and the cast cannot recover what that formation rounds away:
-    on formed near-coplanar systems it lowers the error only 1.2-1.3x (experiments/kc_solve_fp_measure.py,
-    cited in replica_gpu_batch.py). The large gap here is not what real fp32 frames see. (A matrix with entries like 1.0000001 does not work -- float32 rounds them to
+    on formed near-coplanar systems it changes the error 0.97-1.25x (experiments/kc_solve_fp_measure.py,
+    cited in replica_gpu_batch.py), and on tilted ones the formation error itself reaches 1e-2 to 0.2 at
+    cond 2e6-2e7. The large gap here is not what real fp32 frames see. (A matrix with entries like 1.0000001 does not work -- float32 rounds them to
     1.0, the system becomes singular in both paths and the comparison is NaN.)
   * index_known_gpu_cell_batch (the torch path; CPU here) on the first 30 cxidb-17 benchmark frames with the textbook
     cell: the same strict pass/fail per frame under the default and under KC_FP=64.

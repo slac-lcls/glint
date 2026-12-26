@@ -3,7 +3,10 @@
 
 anneal_b forms A = sum q q^T and rhs = sum q h^T at the working precision, then solve3x3 casts them to
 _SOLVE_FP. This script measures the relative error of that solve on synthetic 12-peak frames whose third
-q component is shrunk by `flat` (smaller flat = more nearly coplanar = larger cond(A)).
+q component is shrunk by `flat` (smaller flat = more nearly coplanar = larger cond(A)), twice: "aligned" keeps the
+thin direction on the lab z axis, "rotated" turns each frame by a random rotation. The aligned case is the easy
+one for fp32: the small eigenvalue of A sits in A[2,2], summed from small numbers. In a tilted frame it appears
+only after cancellation among large entries, which is where an fp32 formation loses digits. Real frames are tilted.
 
 The reference is the engine's own system solved exactly: A = q^T q + 1e-9 I (anneal_b adds that ridge,
 `eyes`), rhs = q^T h, in fp64. "formation+solve" builds it from the q each setting actually holds (fp32-rounded
@@ -16,6 +19,8 @@ CPU, torch only. Usage: python experiments/kc_solve_fp_measure.py [n_frames_per_
 """
 import json
 import os
+
+import numpy as np
 import subprocess
 import sys
 
@@ -27,11 +32,14 @@ import json, sys, numpy as np, torch
 sys.path.insert(0, sys.argv[1])
 import glint.replica_gpu_batch as rgb
 n = int(sys.argv[2]); out = []
-for flat in json.loads(sys.argv[3]):
+for rot, flat in json.loads(sys.argv[3]):
     rng = np.random.default_rng(0); e_in, e_ex, e_rb, conds = [], [], [], []
     for _ in range(n):
         P = 12
         q = rng.normal(size=(P, 3)) * 0.3; q[:, 2] *= flat
+        if rot:                                                   # a random proper rotation of the whole frame
+            R, T = np.linalg.qr(rng.normal(size=(3, 3))); R = R * np.sign(np.diag(T))
+            q = q @ R.T
         h = np.round(rng.normal(size=(P, 3)) * 5)
         q32 = q.astype(np.float32).astype(np.float64)
         ridge = 1e-9 * np.eye(3)
@@ -44,11 +52,12 @@ for flat in json.loads(sys.argv[3]):
         A = (Q.T @ Q)[None] + 1e-9 * torch.eye(3, dtype=rgb.FP); r = (Q.T @ H)[None]
         X = rgb.solve3x3(A, r)[0].double().numpy()
         own = ref_in if rgb.FP == torch.float32 else ref_ex     # the system this setting actually formed
-        e_in.append(np.abs(X - own).max() / np.abs(own).max())
+        e_in.append(np.abs(X - own).max() / np.abs(own).max())   # NaN when the solve divides by a det of 0
         e_ex.append(np.abs(X - ref_ex).max() / np.abs(ref_ex).max())
-    out.append(dict(flat=flat, cond=float(np.median(conds)),
-                    vs_fp32_inputs=[float(np.median(e_in)), float(np.percentile(e_in, 90))],
-                    vs_exact_inputs=[float(np.median(e_ex)), float(np.percentile(e_ex, 90))],
+    nan = int(np.sum(~np.isfinite(e_in)))
+    out.append(dict(rot=rot, flat=flat, nonfinite=nan, cond=float(np.median(conds)),
+                    vs_fp32_inputs=[float(np.nanmedian(e_in)), float(np.nanpercentile(e_in, 90))],
+                    vs_exact_inputs=[float(np.nanmedian(e_ex)), float(np.nanpercentile(e_ex, 90))],
                     ridge_bias=[float(np.median(e_rb)), float(np.percentile(e_rb, 90))]))
 print(json.dumps(out))
 """
@@ -57,7 +66,8 @@ print(json.dumps(out))
 def run(env_over, n):
     env = {k: v for k, v in os.environ.items() if k not in ("KC_FP", "KC_SOLVE_FP")}
     env.update(env_over)
-    p = subprocess.run([sys.executable, "-c", _CHILD, ROOT, str(n), json.dumps(FLATS)],
+    rows = [(rot, f) for rot in (False, True) for f in FLATS]
+    p = subprocess.run([sys.executable, "-c", _CHILD, ROOT, str(n), json.dumps(rows)],
                        env=env, capture_output=True, text=True, check=True)
     return json.loads(p.stdout)
 
@@ -74,18 +84,22 @@ def main():
               "ridge_bias": "ridge bias (exact ridged vs exact unridged; independent of precision)"}
     for ref in labels:
         print(f"\n{labels[ref]}")
-        print(f"{'cond(A)':>9s}  " + "  ".join(f"{name:>28s}" for name, _ in arms))
-        for i, flat in enumerate(FLATS):
+        print(f"{'':8s}{'cond(A)':>9s}  " + "  ".join(f"{name:>28s}" for name, _ in arms))
+        for i, row in enumerate(res[arms[0][0]]):
             cells = []
             for name, _ in arms:
                 m, p90 = res[name][i][ref]
-                cells.append(f"{m:12.2e} / {p90:9.2e}    ")
-            print(f"{res[arms[0][0]][i]['cond']:9.1e}  " + "  ".join(f"{c:>28s}" for c in cells))
+                bad = res[name][i]["nonfinite"]
+                cells.append(f"{m:12.2e} / {p90:9.2e}" + (f" nan{bad:<3d}" if bad and ref != "ridge_bias" else "       "))
+            print(f"{'rotated' if row['rot'] else 'aligned':8s}{row['cond']:9.1e}  " + "  ".join(f"{c:>28s}" for c in cells))
     d, s = res[arms[0][0]], res[arms[1][0]]
     f = res[arms[2][0]]
-    print("\nformation+solve, median: SOLVE=32 / SOLVE=64 and SOLVE=64 / KC_FP=64: "
-          + ", ".join(f"cond {a['cond']:.1e}: {b['vs_fp32_inputs'][0] / a['vs_fp32_inputs'][0]:.2f}x, "
-                      f"{a['vs_fp32_inputs'][0] / c['vs_fp32_inputs'][0]:.1e}x" for a, b, c in zip(d, s, f)))
+    print("\nformation+solve, median: SOLVE=32 / SOLVE=64, SOLVE=64 / ridge bias, SOLVE=64 / KC_FP=64 "
+          "(medians over the finite frames; `nanN` = N of the frames solved to NaN)")
+    for a, b, c in zip(d, s, f):
+        r32 = f"{b['vs_fp32_inputs'][0] / a['vs_fp32_inputs'][0]:.2f}x"
+        print(f"  {'rotated' if a['rot'] else 'aligned'} cond {a['cond']:.1e}: {r32}, "
+              f"{a['vs_fp32_inputs'][0] / a['ridge_bias'][0]:.2g}x, {a['vs_fp32_inputs'][0] / c['vs_fp32_inputs'][0]:.1e}x")
 
 
 if __name__ == "__main__":

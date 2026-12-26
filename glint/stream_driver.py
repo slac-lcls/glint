@@ -463,10 +463,27 @@ def lattice_point_group(M, tol):
     W = _unimodular(False)
     X = np.einsum("nji,jk,nkl->nil", W, G, W)
     d = np.sqrt(np.abs(np.diag(G)))
-    ok = (np.abs(X - G) <= tol * np.outer(d, d)).all(axis=(1, 2))
+    dev = (np.abs(X - G) / (tol * np.outer(d, d))).max(axis=(1, 2))   # <= 1: within tol everywhere
+    ok = dev <= 1
+    keep = _largest_closed(W[ok], dev[ok])
     Tt = T.T
     iTt = np.rint(np.linalg.inv(Tt)).astype(int)
-    return [iTt @ w @ Tt for w in W[ok]]               # op in M's basis: hkl_r = T^T hkl (columns)
+    return [iTt @ w @ Tt for w in keep]                # op in M's basis: hkl_r = T^T hkl (columns)
+
+
+def _largest_closed(W, dev):
+    """A closed subset of the integer operators W (a group: W holds the identity at deviation 0), dropping
+    the worst-fitting operator first until every product stays in the set. Near the edge of the per-element
+    tolerance the operators that pass need not be closed (Glint-PR's review of glint#306: 50/50.457/50.284,
+    90.43/89.46/89.03 passed 16 non-closed operators), and _asu_key and theoretical_unique assume a group."""
+    W = [np.asarray(w, int) for w in W]
+    order = list(np.argsort(dev, kind="stable"))
+    while True:
+        S = [W[i] for i in order]
+        codes = {w.tobytes() for w in S}
+        if all((a @ b).tobytes() in codes for a in S for b in S):
+            return S
+        order = order[:-1]                              # the worst-fitting operator goes
 
 
 def _op_codes(ops):
@@ -486,7 +503,9 @@ def name_point_group(P, names):
     T = _unimodular(True)
     Tt = np.transpose(T, (0, 2, 1))
     iTt = np.rint(np.linalg.inv(Tt)).astype(int)
-    C = np.einsum("nij,mjk,nkl->nmil", iTt, P, Tt)     # each T applied to every op
+    # an op P on hkl in basis M is Tt P iTt in basis M @ T (hkl' = T^T hkl): the reverse of this conjugation
+    # named the class in M @ inv(T) while the caller applies M @ T (Glint-PR's review of glint#306)
+    C = np.einsum("nij,mjk,nkl->nmil", Tt, P, iTt)     # each T applied to every op
     codes, bad = _op_codes(C)
     bad = bad.any(axis=1)
     targets = []

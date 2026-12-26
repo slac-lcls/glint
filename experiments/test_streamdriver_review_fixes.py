@@ -307,6 +307,35 @@ def test_a_relative_is_dropped_only_against_an_active_cell_on_the_frame():
     assert len(drv._relock_votes([B, B2], [A, B])) == 0          # the alias case is still dropped
 
 
+def test_a_sheared_extra_is_named_in_the_basis_it_is_moved_to():
+    """name_point_group conjugated each op the reverse way, so the class it named held in M @ inv(T)
+    while _extra_class moved the cell to M @ T (Glint-PR's review). Sheared hexagonal and tetragonal
+    cells in basis (a, b, c + a), where T is not its own inverse."""
+    drv = _driver(LYSO)
+    shear = np.array([[1, 0, 1], [0, 1, 0], [0, 0, 1]])
+    for M, want in ((_cell(60, 60, 90, 90, 90, 60) @ shear, "6/mmm"),
+                    (cell_to_Ar(79.0, 79.0, 38.0, 90, 90, 90) @ shear, "4/mmm")):
+        P = sd.lattice_point_group(M, drv.EXTRA_METRIC_TOL)
+        name, T = sd.name_point_group(P, drv.EXTRA_FALLBACK)
+        assert name == want and drv._metric_fits(_G(M @ T), sd.laue_ops(name)), (want, name, T)
+
+
+def test_a_lattice_point_group_is_closed():
+    """Near the edge of the per-element tolerance the passing operators were not a group: a relock onto
+    50/50.457/50.284, 90.43/89.46/89.03 gave 16 non-closed ones (Glint-PR's review), used as merge ops."""
+    rng = np.random.default_rng(0)
+    cells = [(50, 50.457, 50.284, 90.43, 89.46, 89.03)] + [
+        tuple(50 * (1 + rng.uniform(-0.02, 0.02, 3))) + tuple(90 * (1 + rng.uniform(-0.02, 0.02, 3)))
+        for _ in range(300)]
+    bad = []
+    for c in cells:
+        P = [np.asarray(p, int) for p in sd.lattice_point_group(cell_to_Ar(*c), sd.StreamDriver.EXTRA_METRIC_TOL)]
+        codes = {p.tobytes() for p in P}
+        if not all((a @ b).tobytes() in codes for a in P for b in P) or len(P) not in sd._HOLOHEDRY_BY_ORDER:
+            bad.append((c, len(P)))
+    assert not bad, (len(bad), bad[:3])
+
+
 TESTS = (test_a_relocked_cell_the_class_does_not_fit_is_merged_under_its_own_class,
          test_a_relocked_cell_the_class_fits_still_inherits_it,
          test_unrescued_primary_misses_do_not_block_a_new_cells_relock,
@@ -320,7 +349,9 @@ TESTS = (test_a_relocked_cell_the_class_does_not_fit_is_merged_under_its_own_cla
          test_explicit_ops_keep_the_operators_but_the_stamp_is_tested,
          test_a_centered_extra_in_a_primitive_basis_keeps_its_lattice_symmetry,
          test_an_extras_class_is_chosen_in_its_own_setting,
-         test_a_relative_is_dropped_only_against_an_active_cell_on_the_frame)
+         test_a_relative_is_dropped_only_against_an_active_cell_on_the_frame,
+         test_a_sheared_extra_is_named_in_the_basis_it_is_moved_to,
+         test_a_lattice_point_group_is_closed)
 
 if __name__ == "__main__":
     ok = 0

@@ -20,7 +20,7 @@ its chunks one after another. To use GPUs 2..N, the callbacks must place their o
 wrap it in `cupy.cuda.Device(k)` / `torch.cuda.device(k)`); nothing here does it for them.
 """
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as _FuturesTimeout
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, TimeoutError as _FuturesTimeout
 from collections import deque
 import numpy as np
 
@@ -399,21 +399,23 @@ class GPUPool:
         results = []
         # The rescue publishes each frame's blind basis here and the sweep scores on them, so a frame
         # is blind-indexed once (the sweep used to index every frame again, contending with the fast
-        # path). The rescue is submitted first, so a worker takes it before the sweep that waits on it.
-        shared = {'bases': None, 'done': threading.Event()}
+        # path). The sweep is submitted only when the rescue's future is done -- finished, failed or
+        # cancelled -- so it never holds a worker while it waits, and a rescue cancelled in the queue
+        # cannot leave it waiting: it then finds no bases and indexes the frames itself.
+        shared = {'bases': None}
+        rescue = None
 
         # Task 1: Blind re-index miss-buffer in parallel
         if miss_buffer and self.n_gpus > 1:
             qs = [q for q, _ in miss_buffer]
-            task = self._spawn_blind_rescue(frame_id, qs, Mn, blind_indexer, shared=shared)
-            results.append(task)
-        else:
-            shared['done'].set()
+            rescue = self._spawn_blind_rescue(frame_id, qs, Mn, blind_indexer, shared=shared)
+            results.append(rescue)
 
         # Task 2: Gather spurious meter on rejected frames (if spurious_meter is wired)
         if miss_buffer and spurious_meter and self.n_gpus > 2:
             task = self._spawn_spurious_sweep(frame_id, miss_buffer, Mn, spurious_meter, blind_indexer,
-                                              shared=shared)
+                                              shared=shared,
+                                              after=rescue if isinstance(rescue, Future) else None)
             results.append(task)
 
         # Store for later collection
@@ -452,17 +454,19 @@ class GPUPool:
             except Exception as e:
                 self.diag.append(frame_id, 0, 'blind_rescue', {'error': str(e)})
                 return None
-            finally:
-                if shared is not None:
-                    shared['done'].set()
 
         if self.use_threading:
             return self.executor.submit(task)
         else:
             return task()
 
-    def _spawn_spurious_sweep(self, frame_id, miss_buffer, Mn, spurious_meter, blind_indexer, shared=None):
+    def _spawn_spurious_sweep(self, frame_id, miss_buffer, Mn, spurious_meter, blind_indexer, shared=None,
+                              after=None):
         """Gather spurious meter diagnostics on rejected frames.
+
+        With threading and `after` (the rescue's future), the sweep is submitted when `after` is done and
+        a placeholder future is returned at once; it resolves to the sweep's result, or to None if the
+        pool was shut down before the sweep could be submitted.
 
         The meter asks how many peaks sit on a basis against random orientations of it, so each
         frame needs its OWN oriented basis. Mn is the new cell in one setting; scored against it,
@@ -477,10 +481,7 @@ class GPUPool:
                 blank_count = 0
                 not_scored = 0
 
-                bases = None
-                if shared is not None:
-                    shared['done'].wait()
-                    bases = shared['bases']
+                bases = shared['bases'] if shared is not None else None
                 if bases is not None and len(bases) != len(miss_buffer):
                     bases = None
                 for idx, (q, old_frame_id) in enumerate(miss_buffer):
@@ -517,10 +518,33 @@ class GPUPool:
                 self.diag.append(frame_id, 0, 'spurious_sweep', {'error': str(e)})
                 return None
 
-        if self.use_threading:
-            return self.executor.submit(task)
-        else:
+        if not self.use_threading:
             return task()
+        if after is None:
+            return self.executor.submit(task)
+        placeholder = Future()
+
+        def relay(inner):
+            if inner.cancelled():
+                placeholder.set_result(None)
+            elif inner.exception() is not None:
+                placeholder.set_exception(inner.exception())
+            else:
+                placeholder.set_result(inner.result())
+
+        def launch(_):
+            if not placeholder.set_running_or_notify_cancel():      # the caller cancelled the sweep
+                return
+            try:
+                inner = self.executor.submit(task)
+            except RuntimeError as e:                               # the pool was shut down meanwhile
+                self.diag.append(frame_id, 0, 'spurious_sweep', {'error': f'not run: {e}'})
+                placeholder.set_result(None)
+                return
+            inner.add_done_callback(relay)
+
+        after.add_done_callback(launch)
+        return placeholder
 
     def collect_results(self, timeout=0.1):
         """

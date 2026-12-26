@@ -16,6 +16,7 @@ CPU-only, numpy + glint.spurious_meter; no GPU, torch or cupy needed.
 """
 import os
 import sys
+import threading
 import time
 
 import numpy as np
@@ -228,6 +229,53 @@ def test_sweep_indexes_itself_when_the_rescue_fails():
     assert len(sweep) == 1 and sweep[0]['n_scored'] == 3, out
 
 
+def test_a_cancelled_rescue_does_not_hang_the_sweep():
+    """The sweep waited on an event the rescue set in its `finally`. A rescue cancelled while still queued
+    never runs, so the sweep waited forever and shutdown(wait=True) hung. The sweep now starts when the
+    rescue's future is done, cancelled included, and indexes the frames itself."""
+    frames = [_reference_frame(seed=s) for s in range(40, 43)]
+    Mc = frames[0][1]
+    oriented = {id(q): M for q, _, M in frames}
+    miss = [(q, k) for k, (q, _, _) in enumerate(frames)]
+    pool = GPUPool(n_gpus=3, use_threading=True)
+    gate = threading.Event()
+    busy = [pool.executor.submit(gate.wait) for _ in range(2)]     # both workers taken: the rescue queues
+    out = pool.activate_on_new_cell(7, miss, Mc, blind_indexer=lambda qs: [oriented.get(id(q)) for q in qs],
+                                    spurious_meter=_meter([]))
+    assert len(out) == 2 and out[0].cancel(), "the rescue should still be queued"
+    gate.set()
+    r = out[1].result(timeout=10)
+    assert r is not None and r['n_scored'] == 3, r
+    t = threading.Thread(target=pool.shutdown, daemon=True)
+    t.start(); t.join(10)
+    assert not t.is_alive(), "shutdown hung"
+    del busy
+
+
+def test_the_sweep_does_not_hold_a_worker_while_the_rescue_runs():
+    """With n_gpus=3 the pool has two workers. The sweep used to take the second one and block on the
+    rescue, so other work (reference validation) queued behind the whole rescue."""
+    frames = [_reference_frame(seed=s) for s in range(50, 52)]
+    Mc = frames[0][1]
+    oriented = {id(q): M for q, _, M in frames}
+    miss = [(q, k) for k, (q, _, _) in enumerate(frames)]
+    pool = GPUPool(n_gpus=3, use_threading=True)
+    release = threading.Event()
+
+    def blind(qs):
+        release.wait(20)                                            # the rescue runs until released
+        return [oriented.get(id(q)) for q in qs]
+    out = pool.activate_on_new_cell(7, miss, Mc, blind_indexer=blind, spurious_meter=_meter([]))
+    try:
+        probe = pool.executor.submit(lambda: "ran")
+        assert probe.result(timeout=5) == "ran", "no worker free while the rescue runs"
+    finally:
+        release.set()
+    r = out[1].result(timeout=20)
+    assert r is not None and r['n_scored'] == 2, r
+    pool.shutdown()
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):
@@ -239,5 +287,8 @@ if __name__ == "__main__":
         except Exception as exc:                                  # noqa: BLE001
             fails += 1
             print(f"FAIL  {name}: {type(exc).__name__}: {exc}")
-    print("all gpu_pool reference tests passed" if not fails else f"{fails} test(s) FAILED")
-    sys.exit(1 if fails else 0)
+    print("all gpu_pool reference tests passed" if not fails else f"{fails} test(s) FAILED", flush=True)
+    # os._exit, not sys.exit: a regression of the two threading tests leaves a worker blocked forever, and
+    # sys.exit would then hang joining it instead of reporting the failure
+    sys.stdout.flush(); sys.stderr.flush()
+    os._exit(1 if fails else 0)

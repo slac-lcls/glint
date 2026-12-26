@@ -16,6 +16,7 @@ from glint.glint_index import (objective, refine_vec, refine_vec_newton, refine_
                          invq_weight, qpow_weight, buerger_reduce, primitivize, STARTS, DEV, index_blind)
 
 from glint.glint_index import refine_vec_adapt
+from glint import glint_index as _gi
 from glint.geom import clean_q
 _REFINERS = {"adapt": refine_vec_adapt, "cg": refine_vec_cg, "bb": refine_vec_bb, "lm": refine_vec_lm, "ls": refine_vec_ls,
              "raar": refine_vec_raar, "so2d": refine_vec_so2d, "admm": refine_vec_admm}
@@ -60,7 +61,12 @@ def _refine(S0, Q, w, qmax):
 
     Only the grad path has a fused twin; cg/bb/lm/newton fall through unchanged, as does any frame
     the kernel cannot take (no cupy, non-fp32, P > MAX_P), so CPU boxes and large-P dense clouds
-    silently keep the torch path."""
+    silently keep the torch path.
+
+    The kernel computes ONLY the default objective (hard mask + cos/cos^2). Any other
+    glint_index.OBJFORM (gauss, vonmises, softcos, tent) goes to the torch loop, which honours it;
+    otherwise the GPU would ascend a different objective than the one the same settings run on CPU.
+    OBJFORM is read at call time, so the experiments that patch `gi.OBJFORM` are covered."""
     if M3_CAP and int(Q.shape[0]) > M3_CAP:
         Q, w = Q[:M3_CAP], w[:M3_CAP]      # ascent only; qmax stays the FULL-frame value, so the
                                            # step schedule (step0 = 0.25/qmax) is unchanged
@@ -68,7 +74,7 @@ def _refine(S0, Q, w, qmax):
         return refine_vec_newton(S0, Q, w, qmax, steps=NEWTON_STEPS, tol=TOL)
     if REFINER in _REFINERS:
         return _REFINERS[REFINER](S0, Q, w, qmax, steps=STEPS, tol=TOL)
-    if M3_FUSED:
+    if M3_FUSED and _gi.OBJFORM == "":          # the kernel has the default objective only
         from glint import fused_m3
         if fused_m3.available(Q):
             return fused_m3.refine_vec_fused(S0, Q, w, qmax, steps=STEPS, tol=TOL)

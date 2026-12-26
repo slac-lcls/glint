@@ -746,6 +746,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_kc_precision_default.py
 
+      # M3 dispatch: the fused kernel computes only the default objective, so a non-default OBJFORM takes the
+      # torch loop that honours it (kernel availability stubbed, so it runs on CPU).
+      - name: experiments/test_m3_fused_dispatch.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_m3_fused_dispatch.py
+
       # A captured known-cell CUDA graph holds the cell parameters it reads by address (fp32 azimuth copies that
       # only P referenced were freed under a cached graph); graph/stream API stood in on CPU; self-skips without torch.
       - name: experiments/test_stage_graph_keeps_params.py

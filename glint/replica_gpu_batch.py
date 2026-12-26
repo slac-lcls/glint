@@ -34,8 +34,17 @@ ANCHOR_POOL = 120
 # published streaming replay, 333/480 with 10 watchdog rescues and 1 relock, is decision-identical in both, job
 # 39218734), at 12-19 % less time at B=120 on a warm A100 (3-10 % at B=32-64) and far less on fp32-strong GPUs (RTX Blackwell, L40S: fp64 at 1/32-1/64 of the fp32 rate). The default is fp32 since
 # 26 Sep 2026; KC_FP=64 restores the fp64 path the published timings (0.17 ms/frame at B=120) were measured on.
-# KC_SOLVE_FP=64 keeps the tiny 3x3 normal-equation solve in fp64 as a hedge for ill-conditioned (near-coplanar,
-# sparse) frames on the TORCH path (index_known_gpu_cell_batch, index_all_graph, the CPU and no-cupy fallbacks).
+# KC_SOLVE_FP=64 runs the tiny 3x3 normal-equation solve in fp64 on the TORCH path (index_known_gpu_cell_batch,
+# index_all_graph, the CPU and no-cupy fallbacks). Under KC_FP=32 it gives a small gain: anneal_b forms A = sum qq^T
+# and rhs at the working precision, so the fp64 solve cannot recover what the formation rounded away; KC_FP=64 keeps
+# that. Measured on synthetic near-coplanar 12-peak frames (cond(A) 2e3-2e7; experiments/kc_solve_fp_measure.py, 300
+# frames a row, CPU torch), as the median relative error against the exact solve of the system each setting formed
+# (the engine's own, ridged). With the plane TILTED (each frame randomly rotated, as real frames are) the default's
+# error grows with cond, 1.8e-5 at 2e3 to 0.18 at 2e7, about 13x the bias of the 1e-9 ridge anneal_b adds (`eyes`);
+# KC_SOLVE_FP=32 is within 0.97-1.10x of it, and at cond 2e7 one frame in 300 solved to NaN (its fp32 det rounded
+# to 0). KC_FP=64 stays at 4e-14 to 4e-10. So on tilted frames the fp32 formation, not the ridge or the solve
+# precision, sets the error. With the plane on the lab z axis the error is ~1e-7 at every cond (1.2x higher with
+# KC_SOLVE_FP=32): fp32 then sums the small eigenvalue directly, so that case understates the error.
 # The fused kernels (index_fused) solve inside their anneal kernel at the working precision: KC_FP=64 is theirs.
 _W = os.environ.get("KC_FP", "32"); _S = os.environ.get("KC_SOLVE_FP", "64")
 FP = torch.float32 if _W == "32" else torch.float64
@@ -52,8 +61,10 @@ _ANALYTIC = os.environ.get("KC_ANALYTIC", "1") != "0"
 def solve3x3(A, rhs):
     """Solve A X = rhs for A:(...,3,3), rhs:(...,3,k) via closed-form inverse (adjugate/det). The
     linear algebra runs at _SOLVE_FP (default fp64); result cast back to A's dtype.
-    A fp64 solve under fp32 working precision (KC_SOLVE_FP=64) is the 'mixed' hedge for ill-conditioned
-    (near-coplanar / sparse) frames."""
+    The fp64 solve cannot recover precision lost when A and rhs were formed: anneal_b forms them at the
+    working precision, so under KC_FP=32 the cast gives a small gain over an fp32 solve (0.97-1.25x on near-coplanar
+    frames) and keeps a near-singular det from rounding to 0; KC_FP=64 removes the formation error. See the
+    KC_SOLVE_FP note above."""
     wdt = A.dtype
     if wdt != _SOLVE_FP:
         A = A.to(_SOLVE_FP); rhs = rhs.to(_SOLVE_FP)

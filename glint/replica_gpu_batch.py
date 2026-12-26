@@ -179,19 +179,22 @@ def pad(frames, Pmax):
     ragged, empty, zero-length and single-frame batches.
 
     The staging block is allocated in FP rather than float64: no measurable difference in time, and it
-    halves the transient host buffer, which matters once B x Pmax is large."""
+    halves the transient host buffer, which matters once B x Pmax is large.
+
+    Each frame goes in with one slice copy. An earlier version scattered all rows in one fancy-indexed
+    assignment; that was 4-16x slower on the host for the same array. The slice copy would broadcast a
+    1-D (3,) frame or a (k, 1) column silently, so every non-empty frame is checked to be (k, 3) first."""
     F = len(frames)
-    n = np.fromiter((len(f) for f in frames), dtype=np.int64, count=F)
+    arrs = [np.asarray(f, float) for f in frames]
+    for a in arrs:
+        if a.ndim == 0 or (len(a) and (a.ndim != 2 or a.shape[1] != 3)):   # 0-d: len() would raise TypeError
+            raise ValueError("pad: each frame must be (k, 3), got shape %s" % (a.shape,))
+    n = np.fromiter((len(a) for a in arrs), dtype=np.int64, count=F)
     np_fp = torch.empty(0, dtype=FP).numpy().dtype
     Q = np.zeros((F, Pmax, 3), np_fp)
-    total = int(n.sum())
-    if total:
-        # scatter every frame's rows in one assignment: a row index per peak, and the peak's index
-        # within its own frame (a running offset subtracted from a flat arange).
-        rows = np.repeat(np.arange(F), n)
-        cols = np.arange(total) - np.repeat(np.cumsum(n) - n, n)
-        # no reshape: a frame that is not (k, 3) must still fail, as it did on the per-frame write
-        Q[rows, cols] = np.concatenate([np.asarray(f, float) for f in frames if len(f)])
+    for i, a in enumerate(arrs):
+        if len(a):
+            Q[i, :len(a)] = a                         # float64 -> FP, rounded once, as before
     m = np.arange(Pmax)[None, :] < n[:, None]
     return torch.as_tensor(Q, dtype=FP, device=DEV), torch.as_tensor(m, device=DEV)
 

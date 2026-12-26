@@ -119,6 +119,26 @@ def main():
     assert ok, "pad is not bit-identical to the per-frame loop"
     print("  -> identical in every case")
 
+    # shapes pad must refuse: a slice copy would broadcast each of these silently
+    rng = np.random.default_rng(6)
+    bad = {
+        "two 1-D (3,) frames": [rng.normal(size=3), rng.normal(size=3)],
+        "one 1-D (3,) frame": [rng.normal(size=3)],
+        "a (k, 1) column": [rng.normal(size=(4, 3)), rng.normal(size=(5, 1))],
+        # main's scatter also accepted this, as it did one 1-D frame: a concatenate-based staging would pass the
+        # mixed case above and still let this one through
+        "a lone (k, 1) column": [rng.normal(size=(5, 1))],
+        # a 0-d frame has no len(); main raised TypeError here, not ValueError
+        "a scalar frame": [np.array(1.0)],
+    }
+    for lab, fr in bad.items():
+        try:
+            rgb.pad(fr, max(np.shape(f)[0] if np.ndim(f) else 1 for f in fr))
+        except ValueError:
+            print("  %-22s refused (ValueError)" % lab)
+        else:
+            raise AssertionError("pad accepted %s" % lab)
+
     # 2. time. The fill fraction is printed with the result because the ratio depends on it (see the top).
     frames = make_frames(a.frames, a.pmax, 7, a.fill)
     fill = sum(len(f) for f in frames) / (len(frames) * a.pmax) if frames else 0.0

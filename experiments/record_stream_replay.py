@@ -562,7 +562,7 @@ def main(argv=None):
     for e in events:
         oc = e["outcome"]
         if oc == "relock":
-            k = min(e["ev"], n - 1)                          # relocks fire inside a flush, at n_pushed
+            k = min(e["ev"], n - 1)                          # a relock is credited to the frame whose flush fired it
             by_ev[k].setdefault("relock", 0); by_ev[k]["relock"] += 1
             by_ev[k]["relock_cell"] = e["cell_name"]
             continue

@@ -678,7 +678,16 @@ def _preserves_metric(P, Lr, Cr, tol=SYMMETRY_TOL):
     return np.all(np.abs(Lp - Lr) <= tol * Lr) and np.all(np.abs(Gp / np.outer(Lp, Lp) - Cr) <= tol)
 
 
-def _rebase_like(M, ref, ltol=0.03, ctol=0.03, ambiguous_ratio=AMBIGUOUS_RATIO, why=None):
+def _is_class_op(P, sym_ops):
+    """Whether the basis change P (columns: B2 = B1 @ P, so hkl2 = hkl1 @ P) is one of the Laue class's
+    own operators. The operators act as hkl @ op.T (`canon`), so P is the operator P.T."""
+    if not sym_ops:
+        return False
+    key = tuple(np.asarray(np.rint(P), int).T.ravel())
+    return key in _op_set(sym_ops)
+
+
+def _rebase_like(M, ref, ltol=0.03, ctol=0.03, ambiguous_ratio=AMBIGUOUS_RATIO, why=None, sym_ops=None):
     """Put a BLIND basis in the reference's setting by an integer change of basis (glint#188).
 
     A blind candidate comes through primitivize(buerger_reduce(...)), so it can differ from the
@@ -696,6 +705,13 @@ def _rebase_like(M, ref, ltol=0.03, ctol=0.03, ambiguous_ratio=AMBIGUOUS_RATIO, 
     that is NOT a symmetry of the reference's metric fits within `ambiguous_ratio` times the winner's
     residual, the frame's metric cannot choose between them, so the candidate is refused, not
     integrated in a coin-flip setting; `why["reason"]` is then "ambiguous" (pass a dict to read it).
+
+    `sym_ops` (the driver passes its Laue operators) exempts the class's own symmetries from that
+    refusal whatever the reference's metric: a refined reference is never exactly idealized (a
+    monoclinic cell's alpha/gamma at 90.02, a cubic cell's edges 78.00/78.02/77.99), so its own 2-fold
+    or cubic rotations miss the round-off-tight metric test and used to refuse EVERY candidate as
+    ambiguous. A pseudo-symmetry (beta near 90 under 2/m) is not one of the class's operators and is
+    still refused.
 
     Integer vectors are enumerated depth-first inside each requested length ellipsoid using the
     Cholesky factor of `M.T @ M`; vectors outside the length window are never materialized, and the
@@ -836,8 +852,9 @@ def _rebase_like(M, ref, ltol=0.03, ctol=0.03, ambiguous_ratio=AMBIGUOUS_RATIO, 
         return None
     best_err, best_T = min(matches, key=lambda match: match[0])
     for err, T in matches:
-        if err < ambiguous_ratio * best_err and not _preserves_metric(
-                np.rint(np.linalg.solve(best_T, T)), Lr, Cr):
+        P = np.rint(np.linalg.solve(best_T, T))
+        if err < ambiguous_ratio * best_err and not _preserves_metric(P, Lr, Cr) \
+                and not _is_class_op(P, sym_ops):
             if why is not None:
                 why["reason"] = "ambiguous"
             return None
@@ -1166,6 +1183,8 @@ class StreamDriver:
             m = xp.ones(self.shape, bool)
         else:
             m = xp.asarray(mask).astype(bool)
+        # The same mask gates the integration boxes (_masked_boxes): before, it reached only the peak finder
+        self._int_bad = None if mask is None else ~m
         # built ONCE and reused; dtype=float32 is what enables the fused GPU stats kernel
         kw = dict(dtype=xp.float32) if self.gpu else {}
         kw.update(pf_kw or {})
@@ -2464,7 +2483,9 @@ class StreamDriver:
                     if m2n > n1:
                         gridn, _ = self._cell_sink(k)
                         if not self._setting_imposed():
-                            M2n = _rebase_like(M2n, gridn.Mc_ref)
+                            # the real swap's rule (self._rebase: the class's own operators are not
+                            # "inequivalent settings"), without its refusal counters, which count real frames
+                            M2n = _rebase_like(M2n, gridn.Mc_ref, sym_ops=self._class_ops())
                         if M2n is None:
                             m2n = None
                         else:
@@ -2622,7 +2643,19 @@ class StreamDriver:
             I, sig, pkI, bg = integrate_spots(self._ring[i], pred, half=self.half, gap=self.gap,
                                               ring=self.ring_w, bg_mode=self.bg_mode)
         hkl = np.stack([pred["h"], pred["k"], pred["l"]], 1)
-        keep = I != 0.0                                     # off-frame boxes integrate to exactly 0
+        # Off-frame boxes come back with sig == 0 from both integrators (integrate_spots' `valid` gate,
+        # the fused kernel's early return); every in-frame box has sig >= 1. `I != 0` was the old test,
+        # and it also dropped in-frame boxes whose background-subtracted intensity is exactly 0 -- most
+        # of them on photonized or thresholded frames -- an I > 0 selection the offline writer never
+        # made (predict.py keeps sig > 0, glint#130).
+        keep = sig > 0
+        # ...but sig >= 1 also on a box that sits on no data: integrate_spots clamps sigma to 1, so a box on a
+        # masked ASIC merged as I = 0 +/- 1 (Glint-PR's review of glint#307). Drop a box that touches a pixel
+        # the driver's mask excludes. Zeros alone cannot say "no data": on a photonized frame an all-zero box
+        # is a measured 0, which is why this keeps sig > 0. Dead ASICs and the zero fill between the panels
+        # of an assembled image must therefore be in `mask` to stay out of the merge.
+        if keep.any() and self._int_bad is not None:
+            keep &= ~self._masked_boxes(pred, keep)
         if keep.any():
             frac = None
             if self.qc_frac_threshold is not None or self._writer is not None or self._events_on:
@@ -2925,11 +2958,36 @@ class StreamDriver:
             return False
         return same_lattice(M, Mk) and self._fits(q, M)
 
+    def _class_ops(self):
+        """The operators _rebase_like may treat as the crystal's own (not inequivalent settings): the caller's
+        ops, or the class the caller or the header named; None under the bare 4/mmm merge default. That
+        default is not knowledge of the sample, and exempting its a<->b swap on an orthorhombic cell with
+        a ~ b picked one setting by chance (Glint-PR's review of glint#307)."""
+        return self.ops if (self._ops_explicit or getattr(self, "_laue_known", False)) else None
+
+    def _masked_boxes(self, pred, keep):
+        """Bool per reflection: True where the (2*half+1)^2 integration box of a kept, in-frame reflection
+        touches a pixel the driver's mask excludes."""
+        xp = cp if (self.gpu and cp is not None) else np
+        out = np.zeros(len(keep), bool)
+        idx = np.flatnonzero(keep)
+        h = int(self.half)
+        cf = np.rint(np.asarray(pred["fs"])[idx]).astype(int)
+        cs = np.rint(np.asarray(pred["ss"])[idx]).astype(int)
+        dy, dx = np.mgrid[-h:h + 1, -h:h + 1]
+        H, W = self._int_bad.shape
+        rows = np.clip(cs[:, None] + dy.ravel()[None], 0, H - 1)
+        cols = np.clip(cf[:, None] + dx.ravel()[None], 0, W - 1)
+        r, c = xp.asarray(rows), xp.asarray(cols)
+        dead = self._int_bad[r, c].any(axis=1)
+        out[idx] = dead.get() if hasattr(dead, "get") else np.asarray(dead)
+        return out
+
     def _rebase(self, M, ref):
         """`_rebase_like`, counting a refusal: `n_setting_ambiguous` when two inequivalent settings fit
         equally well, `n_setting_refused` when none fits. Both count candidate checks, not frames."""
         why = {}
-        out = _rebase_like(M, ref, why=why)
+        out = _rebase_like(M, ref, why=why, sym_ops=self._class_ops())
         if out is None:
             if why.get("reason") == "ambiguous":
                 self.n_setting_ambiguous = getattr(self, "n_setting_ambiguous", 0) + 1
@@ -3512,9 +3570,14 @@ class StreamDriver:
             s["n_double_raw"] = self.n_double_raw            # the old bare rule, kept for comparison
             s["double_hit_rate_raw"] = self.n_double_raw / max(self.n_indexed, 1)
             # the gated rule's own false-accept floor, measured live on azimuth-scrambled residuals;
-            # a double_hit_rate is only meaningful read AGAINST this
+            # read double_hit_rate_searched (not double_hit_rate) AGAINST this
             s["n_dh_null"] = self.n_dh_null_tested
             s["dh_null_rate"] = self.n_dh_null_acc / max(self.n_dh_null_tested, 1)
+            # double_hit_rate above is per INDEXED frame (the beamline signal). The null is tested only
+            # on frames whose residual was long enough to search, so the rate to hold against
+            # dh_null_rate is this one, on the same denominator (frames searched).
+            s["n_dh_searched"] = self._dh_n
+            s["double_hit_rate_searched"] = self.n_double / max(self._dh_n, 1)
         if getattr(self, "per_lattice", False):
             s["n_per_lattice_searched"] = self.n_pl_searched
             s["n_per_lattice_found"] = self.n_pl_found

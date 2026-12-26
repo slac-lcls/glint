@@ -423,6 +423,106 @@ def _is_subgroup(sub, sup):
     return _op_set(sub) <= _op_set(sup)
 
 
+_UNIMOD = {}
+
+
+def _unimodular(det_plus):
+    """Integer 3x3 matrices with entries in {-1, 0, 1} and det +-1 (det +1 only with det_plus), the
+    identity first and then by the number of nonzero entries, so a search returns the smallest change."""
+    key = bool(det_plus)
+    if key not in _UNIMOD:
+        W = np.array(list(product((-1, 0, 1), repeat=9)), int).reshape(-1, 3, 3)
+        d = np.rint(np.linalg.det(W)).astype(int)
+        W = W[(d == 1) if det_plus else (np.abs(d) == 1)]
+        order = np.lexsort((np.abs(W - np.eye(3, dtype=int)).reshape(len(W), -1).sum(1),
+                            np.abs(W).reshape(len(W), -1).sum(1)))
+        _UNIMOD[key] = W[order]
+    return _UNIMOD[key]
+
+
+_HOLOHEDRY_BY_ORDER = {2: "-1", 4: "2/m", 8: "mmm", 12: "-3m", 16: "4/mmm", 24: "6/mmm", 48: "m-3m"}
+
+
+def lattice_point_group(M, tol):
+    """The lattice's point group in the basis M (columns a, b, c) as integer operators on hkl (the
+    laue_ops convention, hkl' = hkl @ op.T): every W with W^T G W = G element by element within
+    tol * sqrt(G_ii G_jj), G the reciprocal metric. Searched in a Buerger-reduced basis, where every
+    lattice symmetry has entries in {-1, 0, 1}, and carried back to M. Its order names the holohedry
+    (_HOLOHEDRY_BY_ORDER). Unlike a check of named classes this does not care how M is set: a
+    hexagonal cell at gamma 60, a tetragonal cell with its 4-fold along a, or a centered lattice in a
+    primitive basis all get their full group."""
+    from glint.lattice import buerger_reduce
+    M = np.asarray(M, float)
+    Mr = buerger_reduce(M)
+    T = np.linalg.solve(M, Mr)                        # Mr = M @ T, hkl_r = hkl @ T
+    if not (np.allclose(T, np.rint(T), atol=1e-6) and abs(round(float(np.linalg.det(T)))) == 1):
+        Mr, T = M, np.eye(3)
+    T = np.rint(T).astype(int)
+    R = recip_from_M(Mr)
+    G = R @ R.T
+    W = _unimodular(False)
+    X = np.einsum("nji,jk,nkl->nil", W, G, W)
+    d = np.sqrt(np.abs(np.diag(G)))
+    dev = (np.abs(X - G) / (tol * np.outer(d, d))).max(axis=(1, 2))   # <= 1: within tol everywhere
+    ok = dev <= 1
+    keep = _largest_closed(W[ok], dev[ok])
+    Tt = T.T
+    iTt = np.rint(np.linalg.inv(Tt)).astype(int)
+    return [iTt @ w @ Tt for w in keep]                # op in M's basis: hkl_r = T^T hkl (columns)
+
+
+def _largest_closed(W, dev):
+    """A closed subset of the integer operators W (a group: W holds the identity at deviation 0), dropping
+    the worst-fitting operator first until every product stays in the set. Near the edge of the per-element
+    tolerance the operators that pass need not be closed (Glint-PR's review of glint#306: 50/50.457/50.284,
+    90.43/89.46/89.03 passed 16 non-closed operators), and _asu_key and theoretical_unique assume a group."""
+    W = [np.asarray(w, int) for w in W]
+    order = list(np.argsort(dev, kind="stable"))
+    while True:
+        S = [W[i] for i in order]
+        codes = {w.tobytes() for w in S}
+        if all((a @ b).tobytes() in codes for a in S for b in S):
+            return S
+        order = order[:-1]                              # the worst-fitting operator goes
+
+
+def _op_codes(ops):
+    """Sorted integer codes of an operator stack (n, 3, 3); None where an entry leaves -5..5."""
+    A = np.asarray(ops)
+    bad = (np.abs(A) > 5).any(axis=(-2, -1))
+    code = ((A + 5).reshape(A.shape[:-2] + (9,)) * (11 ** np.arange(9))).sum(-1)
+    return np.sort(code, axis=-1), bad
+
+
+def name_point_group(P, names):
+    """(laue name, T) with T a det +1 unimodular basis change (M' = M @ T) that turns the operator set
+    P into laue_ops(name) exactly: the incoming basis (T = I) under any name first, then `names` in order
+    with the smallest T first; (None, None) when
+    no named class matches (a centered lattice in a primitive basis has no such setting)."""
+    P = np.asarray(P, int)
+    T = _unimodular(True)
+    Tt = np.transpose(T, (0, 2, 1))
+    iTt = np.rint(np.linalg.inv(Tt)).astype(int)
+    # an op P on hkl in basis M is Tt P iTt in basis M @ T (hkl' = T^T hkl): the reverse of this conjugation
+    # named the class in M @ inv(T) while the caller applies M @ T (Glint-PR's review of glint#306)
+    C = np.einsum("nij,mjk,nkl->nmil", Tt, P, iTt)     # each T applied to every op
+    codes, bad = _op_codes(C)
+    bad = bad.any(axis=1)
+    targets = []
+    for name in names:
+        tgt = laue_ops(name)
+        if len(tgt) == len(P):
+            targets.append((name, _op_codes(np.asarray(tgt, int)[None])[0]))
+    for name, tc in targets:                            # the incoming basis first, under any name (T[0] = I)
+        if not bad[0] and (codes[0] == tc[0]).all():
+            return name, T[0]
+    for name, tc in targets:
+        hit = np.flatnonzero(~bad & (codes == tc).all(axis=1))
+        if hit.size:
+            return name, T[hit[0]]
+    return None, None
+
+
 def laue_from_symmetry(sym):
     """Laue class implied by a CrystFEL-style symmetry record {lattice_type, centering, unique_axis}
     -- the one StreamDriver(stream_symmetry=...) stamps on every chunk -- or None when it names no
@@ -1469,9 +1569,8 @@ class StreamDriver:
         if self.retry_cascade:
             try:
                 from glint.replica_gpu import index_known_gpu_cell
-                self._known_perframe = (                     # the given class, for the primary cell only
-                    (lambda q, Mc, **k: index_known_gpu_cell(q, Mc, **self._kc_kw(Mc), **k))
-                    if self._kc_kw() else index_known_gpu_cell)
+                self._known_perframe = (                     # each target cell's own class (_kc_kw), always
+                    lambda q, Mc, **k: index_known_gpu_cell(q, Mc, **self._kc_kw(Mc), **k))
             except Exception:                                # pragma: no cover - CPU-only unit env (no torch)
                 self._known_perframe = None                  # tests inject a fake via the seam
 
@@ -1491,8 +1590,8 @@ class StreamDriver:
         self.n_rescued = 0
         self._missbuf = (deque(maxlen=int(rescue_buffer))
                          if self.adaptive_relock and rescue_buffer > 0 else None)
-        self._known_index = (((lambda qs, Mc, B=32, **k: rgb.index_fused(qs, Mc, B=B, **self._kc_kw(Mc), **k))
-                              if self._kc_kw() else rgb.index_fused)
+        # Always the wrapper: a relocked extra may need its own class even when the primary needs none.
+        self._known_index = ((lambda qs, Mc, B=32, **k: rgb.index_fused(qs, Mc, B=B, **self._kc_kw(Mc), **k))
                              if rgb is not None else None)                 # q-only batch indexer (test seam)
         self._fanout = fanout or (lambda Q, k: [self._blind_index(q, k) for q in Q])
         # Opt-in lock-time alias gate (glint.alias_gate.AliasGate): a deterministic Occam-tightness
@@ -1736,7 +1835,7 @@ class StreamDriver:
         else:
             self._lock(np.asarray(Mc, float), standardize=True)
 
-    def _standardize(self, M, ref=None):
+    def _standardize(self, M, ref=None, k=0):
         """Cell setting for the merge operators (see _lock), decided by the Laue CLASS rather than by
         lengths alone: `standardize_axes(M, laue=self.laue)` puts the unique axis in c for the
         tetragonal/trigonal/hexagonal classes (where laue_ops rotates about c), orders a primitive,
@@ -1761,8 +1860,13 @@ class StreamDriver:
         one exists, the reference supplies it where none does.
 
         With explicit `ops` this is the identity: `laue` is then a reporting label only, and using it
-        to permute axes would impose a setting the supplied operators never asked for."""
+        to permute axes would impose a setting the supplied operators never asked for.
+
+        `k` names the active cell whose class governs the setting: 0 the primary, 1..n a relocked extra,
+        which carries its own class from _extra_symmetry (a -1 fallback must not be permuted by the
+        primary's 4/mmm rule, or its frames land in settings -1 does not merge)."""
         M = np.asarray(M, float)
+        laue, _, cen = self._cell_sym(k)
         # Whether a canonical setting was imposed is a property of the CLASS, not of object identity:
         # standardize_axes returns a copy for the classes it leaves alone, so an `out is M` test would
         # silently stop relabelling the moment that copy was introduced.
@@ -1770,19 +1874,29 @@ class StreamDriver:
         # centering letter names the face by the axes, so a permuted oC cell is an oA cell wearing
         # the wrong label (glint#185). standardize_axes refuses it; this mirrors the refusal so the
         # reference relabel still runs, which is the only setting such a cell can get.
-        imposed = self._setting_imposed()
-        out = M if self._ops_explicit else standardize_axes(
-            M, laue=self.laue, centering=self.stream_symmetry.get("centering"))
+        imposed = self._setting_imposed(k)
+        out = M if self._ops_explicit else standardize_axes(M, laue=laue, centering=cen)
         if ref is not None and not imposed:
             out = _relabel_like(out, ref)
         return out
 
-    def _setting_imposed(self):
+    def _setting_imposed(self, k=0):
         """True when _standardize imposes a canonical setting by class (unique-c and length-ordered
-        classes, no explicit ops, not base-centered); False when the reference supplies the setting."""
-        base_centered = str(self.stream_symmetry.get("centering", "")).upper() in ("A", "B", "C")
+        classes, no explicit ops, not base-centered); False when the reference supplies the setting.
+        `k` as in _standardize: an extra's own class decides for its frames."""
+        laue, _, cen = self._cell_sym(k)
+        base_centered = str(cen or "").strip().upper() in ("A", "B", "C")
         return (not self._ops_explicit) and (not base_centered) and (
-            self.laue in UNIQUE_C_LAUE or self.laue in LENGTH_ORDER_LAUE)
+            laue in UNIQUE_C_LAUE or laue in LENGTH_ORDER_LAUE)
+
+    def _cell_sym(self, k=0):
+        """(laue, ops, centering) governing active cell k: the driver's own for k = 0, a relocked extra's
+        from _extra_symmetry for k >= 1 (its class, operators and stamped centering)."""
+        extra = getattr(self, "extra", None) or []
+        if k and 0 < k <= len(extra) and "laue" in extra[k - 1]:
+            e = extra[k - 1]
+            return e["laue"], e["ops"], (e.get("stream_symmetry") or {}).get("centering")
+        return self.laue, self.ops, self.stream_symmetry.get("centering")
 
     def _lock(self, Mc, support=None, standardize=False):
         """Fix the cell: build the hkl grid + theoretical-unique count, and leave blind mode.
@@ -2316,9 +2430,14 @@ class StreamDriver:
         return False
 
 
-    def _sl_laue(self):
+    def _sl_laue(self, k=0):
         """The Laue class for the double-hit gate: this driver's class if it was GIVEN (caller or stream
-        header), None if it is only the 4/mmm merge fallback -- then misorientation_deg infers it."""
+        header), None if it is only the 4/mmm merge fallback -- then misorientation_deg infers it. For a
+        relocked extra whose metric does not fit the driver's class (_extra_symmetry fell back to -1),
+        None as well: its true class is unknown, and inferring it beats calling every symmetry-equivalent
+        orientation a second crystal."""
+        if k and self._cell_sym(k)[0] != self.laue:
+            return None
         return self.laue if getattr(self, "_laue_known", False) else None
 
     def _kc_laue(self):
@@ -2340,18 +2459,24 @@ class StreamDriver:
         return None
 
     def _kc_kw(self, Mc=None):
-        """laue= for the known-cell engines (replica_gpu._both_hands): the GIVEN class when it is one that
-        seeds both hands (LOW_LAUE), else nothing -- the engines' tilt gate, the exact call made before.
-        Only for the primary cell (Mc None, or equal to self.Mc; before the lock, the cell being locked): the
-        class describes the sample the driver was configured for, not a relocked extra cell, which may be
-        another lattice (the lysozyme lock cell must not be forced two-handed by a triclinic primary)."""
-        lk = self._kc_laue()
-        if lk not in LOW_LAUE:
-            return {}
+        """laue= for the known-cell engines (replica_gpu._both_hands), for the TARGET cell's own class when
+        it is one that seeds both hands (LOW_LAUE), else nothing -- the engines' tilt gate.
+        The primary (Mc None, or equal to self.Mc; before the lock, the cell being locked) uses the GIVEN
+        class (_kc_laue). A relocked extra uses its own class from _extra_symmetry: a monoclinic extra
+        under a 4/mmm primary used to get nothing, so the engine's setting step never ran and a basis
+        flipped by a non-2/m operator reached its merge (Copilot on glint#306). The lysozyme lock cell
+        is not forced two-handed by a triclinic primary, because its own class is 4/mmm. A cell that
+        is neither gets nothing."""
         prim = getattr(self, "Mc", None)
-        if Mc is not None and prim is not None and not np.array_equal(np.asarray(Mc, float), np.asarray(prim, float)):
-            return {}
-        return {"laue": lk}
+        if Mc is None or prim is None or np.array_equal(np.asarray(Mc, float), np.asarray(prim, float)):
+            lk = self._kc_laue()
+            return {"laue": lk} if lk in LOW_LAUE else {}
+        Mc = np.asarray(Mc, float)
+        for e in getattr(self, "extra", None) or []:
+            if np.array_equal(Mc, np.asarray(e["Mc"], float)):
+                lk = e.get("laue")
+                return {"laue": lk} if lk in LOW_LAUE else {}
+        return {}
 
     def _sl_index(self):
         """The blind indexer the second-lattice search uses (index_blind_nbest), resolved lazily."""
@@ -2360,7 +2485,7 @@ class StreamDriver:
             self._dh_index = index_blind_nbest
         return self._dh_index
 
-    def _second_lattice(self, q, M1):
+    def _second_lattice(self, q, M1, k=0):
         """The shipped gated double-hit search on the peaks M1 leaves: (verdict, residual), or
         (None, residual) when the residual is too small to search (min_peaks)."""
         from glint.multilattice import second_lattice_verdict
@@ -2368,7 +2493,7 @@ class StreamDriver:
         if len(resid) < self.min_peaks:
             return None, resid
         return second_lattice_verdict(resid, M1, self._sl_index(), min_peaks=self.min_peaks,
-                                      laue=self._sl_laue()), resid
+                                      laue=self._sl_laue(k)), resid
 
     def _pl_record(self, i, q, v, resid, kept, M1):
         """Per-lattice numbers for slot i from an ACCEPTED second-lattice verdict (frame event, chunk).
@@ -2417,7 +2542,7 @@ class StreamDriver:
                 continue
             M, k, _ = rej
             q = self._q[i]
-            v, resid = self._second_lattice(q, M)
+            v, resid = self._second_lattice(q, M, k)
             if v is None:
                 still.append(i)
                 continue
@@ -2427,7 +2552,7 @@ class StreamDriver:
             if self._pl_n % 16 == 1:                        # the rescue rule's own false-accept floor, live
                 rs = scramble_azimuth(resid, self._pl_rng)
                 vn = second_lattice_verdict(rs, M, self._sl_index(), min_peaks=self.min_peaks,
-                                            laue=self._sl_laue())
+                                            laue=self._sl_laue(k))
                 self.n_pl_null_tested += 1
                 if vn["accepted"]:
                     self.n_pl_null_found += 1
@@ -2435,10 +2560,10 @@ class StreamDriver:
                     m2n = self._inliers(rs, M2n)
                     if m2n > n1:
                         gridn, _ = self._cell_sink(k)
-                        if not self._setting_imposed():
-                            # the real swap's rule (self._rebase: the class's own operators are not
+                        if not self._setting_imposed(k):
+                            # the real swap's rule (self._rebase: the cell's own operators are not
                             # "inequivalent settings"), without its refusal counters, which count real frames
-                            M2n = _rebase_like(M2n, gridn.Mc_ref, sym_ops=self._class_ops())
+                            M2n = _rebase_like(M2n, gridn.Mc_ref, sym_ops=self._class_ops(k))
                         if M2n is None:
                             m2n = None
                         else:
@@ -2453,7 +2578,7 @@ class StreamDriver:
             rec = self._pl_record(i, q, v, resid, kept=None, M1=M)
             grid, acc = self._cell_sink(k)
             if rec["dominant"] != "first":                  # the residual held the stronger crystal: keep THAT one,
-                M2 = self._rebase(np.asarray(v["M2"], float), grid.Mc_ref) if not self._setting_imposed() \
+                M2 = self._rebase(np.asarray(v["M2"], float), grid.Mc_ref, k) if not self._setting_imposed(k) \
                     else np.asarray(v["M2"], float)
                 if M2 is None:                              # not in the reference's setting by any integer basis
                     still.append(i)                         # change, or two settings fit equally (glint#188)
@@ -2472,7 +2597,7 @@ class StreamDriver:
             else:                                           # already rebased above, so known_cell=True: no 2nd rebase
                 self.n_pl_swapped += 1
                 self._integrate_one(i, M2, grid, acc, cell_id=k, known_cell=True,
-                                    reference_setting=not self._setting_imposed(), outcome="rescued_per_lattice")
+                                    reference_setting=not self._setting_imposed(k), outcome="rescued_per_lattice")
         return still
     def _integrate_one(self, i, M, grid, acc, cell_id=0, known_cell=False, outcome="indexed", retro=False,
                        reference_setting=False):
@@ -2499,8 +2624,8 @@ class StreamDriver:
         `reference_setting=True` says the matrix is already in the grid's column order, so it must
         neither be rebased nor treated as shortest-first known-cell output."""
         ref = getattr(grid, "Mc_ref", None)
-        if not known_cell and not reference_setting and ref is not None and not self._setting_imposed():
-            Mr = self._rebase(M, ref)
+        if not known_cell and not reference_setting and ref is not None and not self._setting_imposed(cell_id):
+            Mr = self._rebase(M, ref, cell_id)
             if Mr is None:
                 return False
             M = Mr
@@ -2527,7 +2652,7 @@ class StreamDriver:
         # undoing a sort would be a guess (glint#186 review). For those, M was put in the reference's
         # setting above by an integer change of basis found from the metric (_rebase_like, glint#188),
         # so here it needs no relabel.
-        Mcan = self._standardize(M, ref=ref if known_cell and not reference_setting else None)
+        Mcan = self._standardize(M, ref=ref if known_cell and not reference_setting else None, k=cell_id)
         if not retro:
             self._attribute(cell_id, self._idx[i])          # registry: this cell took this frame
         pl_on = getattr(self, "per_lattice", False)
@@ -2540,7 +2665,7 @@ class StreamDriver:
                 v, resid, M1 = cached                       # NOT the kept one when the rescue swapped lattices
             elif self.double_hit or (len(q) and self._inliers(q, Mcan) / len(q) < self.per_lattice_below):
                 M1 = Mcan
-                v, resid = self._second_lattice(q, M1)
+                v, resid = self._second_lattice(q, M1, cell_id)
                 if pl_on and v is not None:
                     self.n_pl_searched += 1
             else:
@@ -2564,7 +2689,7 @@ class StreamDriver:
                 if self._dh_n % 16 == 1:
                     vn = second_lattice_verdict(scramble_azimuth(resid, self._dh_rng), M1,
                                                 self._sl_index(), min_peaks=self.min_peaks,
-                                                laue=self._sl_laue())
+                                                laue=self._sl_laue(cell_id))
                     self.n_dh_null_tested += 1
                     self.n_dh_null_acc += bool(vn["accepted"])
             if v is not None and pl_on and cached is None and v["accepted"]:
@@ -2678,6 +2803,12 @@ class StreamDriver:
                     pix.put(self._idx[i], self._ring[i], src=self._src[i], pkq=self._pkq[i])
         mb.extend((self._idx[i], self._q[i].copy()) for i in slots)   # (arrival index, q)
 
+    def _chunk_symmetry(self, cell_id):
+        """The symmetry stamped on a chunk: the primary's, or a relocked extra's own (_extra_symmetry)."""
+        if cell_id and 0 < cell_id <= len(self.extra) and "stream_symmetry" in self.extra[cell_id - 1]:
+            return self.extra[cell_id - 1]["stream_symmetry"]
+        return self.stream_symmetry
+
     def _stream_record(self, i, Mcan, pred, I, sig, pkI, bg, keep, cell_id, frac, low_conf):
         """One .stream chunk's worth of this frame, stamped with the state IN EFFECT FOR IT.
 
@@ -2709,7 +2840,7 @@ class StreamDriver:
                    clen_m=self.clen_m, det_shift_mm=(dx, dy), dclen_m=dclen,
                    geom_n_solves=n_solves, cell_id=cell_id, lock_generation=self.n_relock,
                    matched_frac=frac, low_confidence=low_conf, frame_no=fno,
-                   **self.stream_symmetry)
+                   **self._chunk_symmetry(cell_id))
         pl = getattr(self, "_pl", None)
         if pl is not None and pl[i] is not None:            # per_lattice: the second lattice and its fraction
             if pl[i]["kept"] is not None and pl[i]["kept"] == pl[i]["dominant"]:
@@ -2911,11 +3042,14 @@ class StreamDriver:
             return False
         return same_lattice(M, Mk) and self._fits(q, M)
 
-    def _class_ops(self):
-        """The operators _rebase_like may treat as the crystal's own (not inequivalent settings): the caller's
-        ops, or the class the caller or the header named; None under the bare 4/mmm merge default. That
-        default is not knowledge of the sample, and exempting its a<->b swap on an orthorhombic cell with
-        a ~ b picked one setting by chance (Glint-PR's review of glint#307)."""
+    def _class_ops(self, k=0):
+        """The operators _rebase_like may treat as active cell k's own (not inequivalent settings). For the
+        primary: the caller's ops, or the class the caller or the header named; None under the bare 4/mmm
+        merge default. That default is not knowledge of the sample, and exempting its a<->b swap on an
+        orthorhombic cell with a ~ b picked one setting by chance (Glint-PR's review of glint#307). A
+        relocked extra's (_cell_sym) come from its own lattice or the caller, and are kept."""
+        if k:
+            return self._cell_sym(k)[1]
         return self.ops if (self._ops_explicit or getattr(self, "_laue_known", False)) else None
 
     def _masked_boxes(self, pred, keep):
@@ -2936,11 +3070,12 @@ class StreamDriver:
         out[idx] = dead.get() if hasattr(dead, "get") else np.asarray(dead)
         return out
 
-    def _rebase(self, M, ref):
+    def _rebase(self, M, ref, k=0):
         """`_rebase_like`, counting a refusal: `n_setting_ambiguous` when two inequivalent settings fit
-        equally well, `n_setting_refused` when none fits. Both count candidate checks, not frames."""
+        equally well, `n_setting_refused` when none fits. Both count candidate checks, not frames.
+        The operators exempted as symmetry are active cell k's own (_class_ops)."""
         why = {}
-        out = _rebase_like(M, ref, why=why, sym_ops=self._class_ops())
+        out = _rebase_like(M, ref, why=why, sym_ops=self._class_ops(k))
         if out is None:
             if why.get("reason") == "ambiguous":
                 self.n_setting_ambiguous = getattr(self, "n_setting_ambiguous", 0) + 1
@@ -2948,7 +3083,124 @@ class StreamDriver:
                 self.n_setting_refused = getattr(self, "n_setting_refused", 0) + 1
         return out
 
-    def _rescue_matrix(self, q, M, Mk, grid):
+    EXTRA_METRIC_TOL = 0.02     # _extra_symmetry: relative change of the reciprocal metric an operator may make
+    # _extra_symmetry's fallback, largest group first: the class the extra's OWN metric fits, in the
+    # setting it was locked in (the c-unique classes assume c, the monoclinic ones name their column).
+    # The named holohedries _extra_class maps an extra's lattice group onto, preferred in this order
+    # within one group order (-3m_R: a primitive rhombohedral lattice, Copilot on glint#306).
+    EXTRA_FALLBACK = ("m-3m", "6/mmm", "4/mmm", "-3m_R", "mmm", "2/m_uab", "2/m_uac", "2/m_uaa", "-1")
+
+    def _metric_fits(self, G, ops):
+        """Does every operator map reciprocal metric G onto itself, element by element, within
+        EXTRA_METRIC_TOL of sqrt(G_ii G_jj)? Relative to each element's own scale: a bound on the largest
+        diagonal hides anisotropy (a 100/120/20 cell's 1/100 and 1/120 axes differ by 44 %, but by 1 % of
+        the 1/20 axis's square), and then 4/mmm co-merges (1,0,0) with (0,1,0)."""
+        d = np.sqrt(np.abs(np.diag(G)))
+        bound = self.EXTRA_METRIC_TOL * np.outer(d, d)
+        return all((np.abs(np.asarray(o, float).T @ G @ np.asarray(o, float) - G) <= bound).all() for o in ops)
+
+    def _extra_symmetry(self, Mn):
+        """(ops, laue, stream_symmetry) for a relocked extra cell; see _extra_class, which also returns
+        the basis the class is set in."""
+        return self._extra_class(Mn)[:3]
+
+    def _extra_class(self, Mn):
+        """(ops, laue, stream_symmetry, basis) for a relocked extra cell.
+
+        A relocked cell inherits the driver's class (glint#186) -- a run of one crystal form keeps its
+        declared symmetry -- when every operator of that class maps the extra cell's reciprocal metric
+        onto itself (_metric_fits) AND the extra's lattice has the symmetry of the primary's
+        (lattice_point_group, same order). A relock is often ANOTHER lattice (a sample change), and
+        merging, say, a 40/60/80 orthorhombic cell under 4/mmm co-merges reflections of different |q|
+        and makes the completeness denominator wrong. Any other extra merges under the holohedry of its
+        own lattice, found from its metric in whatever basis it was locked in, and a warning names it.
+        The basis is then changed (det +1, entries in {-1,0,1}) to the setting that class's operators
+        assume: a hexagonal cell at gamma 60 to gamma 120, a tetragonal cell with its 4-fold along a to
+        c (Copilot on glint#306; testing named classes in the incoming basis gave 2/m_uac and mmm).
+        A centered lattice in its primitive basis has no such setting (mC as ((a+b)/2, (a-b)/2, c), tI
+        as (a, b, (a+b+c)/2)); it merges under its group's operators in its own basis, labelled
+        "<holohedry> (cell basis)", which _standardize leaves alone. Never under -1 alone: frames of a
+        cell whose metric has more symmetry than its merge class arrive in settings that differ by those
+        exact metric symmetries, which no geometry can choose between (_rebase_like), so one crystal's
+        reflections split into several sets. The holohedry can over-merge a crystal whose point group
+        is lower than its metric's, the same assumption the primary's 4/mmm default makes; give the
+        class with `ops=` to override.
+
+        The chunk stamp is tested separately, in the returned basis, against the HOLOHEDRY of the
+        header's lattice: the merge class can fit while the lattice does not (a -1 driver under a
+        tetragonal header fits anything). An extra whose metric fits the header holohedry keeps the
+        header's lattice_type and unique axis; any other is stamped triclinic. Its centering is P: a
+        relocked cell is a blind, primitive-reduced basis, and the header's letter names the primary's
+        conventional cell, not this one. Explicit `ops=` are the caller's merge operators and are kept
+        verbatim, but the stamp gets the same test (Copilot on glint#306: they used to copy the header,
+        so a 40/60/80 extra under a tetragonal-I header was written as tetragonal I)."""
+        Mb = np.asarray(Mn, float)
+        if self._ops_explicit:
+            ops, laue = self.ops, self.laue
+        else:
+            R = recip_from_M(Mb)
+            G = R @ R.T                                     # |q|^2 = hkl G hkl^T, hkl as rows
+            P = lattice_point_group(Mb, self.EXTRA_METRIC_TOL)
+            prim = getattr(self, "Mc", None)
+            n_prim = len(lattice_point_group(prim, self.EXTRA_METRIC_TOL)) if prim is not None else len(P)
+            fits = self._metric_fits(G, self.ops)
+            if fits and n_prim == len(P):
+                ops, laue = self.ops, self.laue
+            else:
+                name, T = name_point_group(P, self.EXTRA_FALLBACK)
+                if name is not None:
+                    Mb = Mb @ T
+                    laue, ops = name, laue_ops(name)
+                else:
+                    laue = f"{_HOLOHEDRY_BY_ORDER.get(len(P), str(len(P)))} (cell basis)"
+                    ops = [np.asarray(o, int) for o in P]
+                cell = np.linalg.norm(Mn, axis=0).round(2).tolist()
+                why = (f"fits the driver's Laue class {self.laue}, but its lattice has the symmetry of {laue}"
+                       if fits else f"does not have the metric of the driver's Laue class {self.laue}")
+                warnings.warn(f"relocked cell {cell} {why}: merging it under {laue}, the holohedry of its own "
+                              f"lattice", RuntimeWarning, stacklevel=3)
+        if not self.stream_symmetry:
+            return ops, laue, {}, Mb
+        Rb = recip_from_M(Mb)
+        Gb = Rb @ Rb.T
+        try:
+            hol = laue_from_symmetry(self.stream_symmetry)
+        except ValueError:
+            hol = None
+        sym = {k: v for k, v in self.stream_symmetry.items() if k not in ("lattice_type", "centering", "unique_axis")}
+        if hol is not None and self._metric_fits(Gb, laue_ops(hol)):
+            sym.update({k: self.stream_symmetry[k] for k in ("lattice_type", "unique_axis") if k in self.stream_symmetry})
+            sym["centering"] = "P"
+        else:
+            sym.update(lattice_type="triclinic", centering="P")
+        return ops, laue, sym, Mb
+
+    def _relock_votes(self, cands, cells):
+        """The candidates a missed frame may vote for in the relock histogram: never an active cell, and
+        not an index-2 sub- or super-cell of one when that frame's candidates also include the active
+        cell itself. A vote for an active cell can never relock (the verdict is discarded when it is
+        one), but it used to stay in the histogram until the next relock, so a long run's unrescued
+        primary misses built a lead a new sample's cell had to out-vote first -- with primary misses
+        arriving faster than the new cell's frames, never. An index-2 relative riding on a frame the
+        active cell also explains is the active cell's own alias (a doubled axis indexes the same
+        peaks) and would lead the histogram on those frames alone; a relative on a frame where no
+        active cell appears is evidence for a genuine doubled-axis sample, and votes."""
+        from glint.alias_fold import _is_relative
+        cands = [np.asarray(c, float) for c in cands]
+        # only the active cells that appear on THIS frame: with A and B active, a frame showing A and a
+        # doubled B (no B) is not B's alias, and its relative votes (Copilot on glint#306)
+        here = [Mk for Mk in cells if any(same_lattice(c, Mk) for c in cands)]
+        out = []
+        for c in cands:
+            if any(same_lattice(c, Mk) for Mk in cells):
+                continue
+            dc = abs(np.linalg.det(c))
+            if any(_is_relative(Mk, abs(np.linalg.det(Mk)), c, dc, 2, 0.10) for Mk in here):
+                continue
+            out.append(c)
+        return out
+
+    def _rescue_matrix(self, q, M, Mk, grid, k=0):
         """A blind candidate as a registration of active cell Mk: (matrix, reference_setting), or
         (None, False) when it is not one. Same gates as `_cascade_accept`, and where the reference
         supplies the setting the candidate must also rebase into it and still pass `_fits` there,
@@ -2957,9 +3209,9 @@ class StreamDriver:
         if not self._cascade_accept(q, M, Mk):
             return None, False
         ref = getattr(grid, "Mc_ref", None)
-        if ref is None or self._setting_imposed():
+        if ref is None or self._setting_imposed(k):
             return M, False
-        rebased = self._rebase(M, ref)
+        rebased = self._rebase(M, ref, k)
         if rebased is None:
             return None, False
         return ((rebased, True) if same_lattice(rebased, Mk) and self._fits(q, rebased)
@@ -3014,7 +3266,7 @@ class StreamDriver:
                 leave N-best and the known-cell arm free to try the next registration."""
                 for k, Mk in enumerate(cells):
                     grid, _ = self._cell_sink(k)
-                    checked, reference_setting = self._rescue_matrix(q, c, Mk, grid)
+                    checked, reference_setting = self._rescue_matrix(q, c, Mk, grid, k)
                     if checked is not None:
                         hit["k"] = k
                         hit["M"] = checked
@@ -3184,7 +3436,7 @@ class StreamDriver:
                 c = np.asarray(c, float)
                 for k, Mk in enumerate(cells):
                     grid, acc = self._cell_sink(k)
-                    checked, reference_setting = self._rescue_matrix(q, c, Mk, grid)
+                    checked, reference_setting = self._rescue_matrix(q, c, Mk, grid, k)
                     if checked is not None:
                         if not self._integrate_one(i, checked, grid, acc, cell_id=k,
                                                    reference_setting=reference_setting,
@@ -3203,7 +3455,7 @@ class StreamDriver:
             # rebinding it here made every later frame check itself against the previous frame's blind
             # candidates instead -- a self-match that "rescued" the frame into cell 0's accumulator and
             # kept it out of watch_ev, starving the gate below of the frames its min_frames needs.
-            vote_cells = [c for c, _ in nb if c is not None]
+            vote_cells = self._relock_votes([c for c, _ in nb if c is not None], cells)
             self._watch.add_frame(vote_cells)
             if q is not None:
                 watch_ev.append((q, vote_cells))        # per-frame evidence for the gate below
@@ -3273,11 +3525,15 @@ class StreamDriver:
             if self._lock_min_z is not None and lock_z < self._lock_min_z:
                 return
         k_new = len(self.extra) + 1
+        ops_e, laue_e, sym_e, Mn = self._extra_class(Mn)     # Mn in the setting its class assumes
+        if not self._ops_explicit:                              # its frames are standardized by its own class
+            Mn = standardize_axes(Mn, laue=laue_e, centering=sym_e.get("centering"))   # (_cell_sym); so is it
         self.extra.append(dict(Mc=Mn, grid=HKLGrid(Mn, self.dmin, gpu=self.gpu, panels=self.panels,
                                                    clen_m=self.clen_m, wavelength_A=self.wavelength_A,
                                                    ),
-                               nth=theoretical_unique(Mn, self.dmin, self.ops),
-                               acc=MergeAccumulator(self.snr_bins, self.ops), lock_z=lock_z,
+                               nth=theoretical_unique(Mn, self.dmin, ops_e),
+                               acc=MergeAccumulator(self.snr_bins, ops_e), lock_z=lock_z,
+                               ops=ops_e, laue=laue_e, stream_symmetry=sym_e,
                                name=self._cell_name(Mn, k_new)))
         self.n_relock += 1
         self._register_cell(k_new, Mn, "relock", lock_z=lock_z)
@@ -3513,7 +3769,7 @@ class StreamDriver:
             s["n_watchdog_rescued"] = self.n_watchdog_rescued    # same-cell misses the watchdog rescued individually
             if self._lock_probe:
                 s["lock_z"] = self.lock_z                        # signal-strength z of the most recent relock
-            s["extra_cells"] = [dict(axes=list(np.linalg.norm(e["Mc"], axis=0).round(1)),
+            s["extra_cells"] = [dict(axes=list(np.linalg.norm(e["Mc"], axis=0).round(1)), laue=e.get("laue", self.laue),
                                      **e["acc"].stats(thr=thr, n_theoretical=e["nth"])) for e in self.extra]
         if self.adaptive_relock or getattr(self, "_events_on", False) or getattr(self, "_roster", None) is not None:
             s["cells"] = self.cell_table()                       # registry snapshot, ALL active cells incl. the primary

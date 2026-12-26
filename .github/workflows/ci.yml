@@ -298,6 +298,13 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_streamdriver_merge_fixes.py
 
+      # StreamDriver adaptive_relock defects from an adversarial review of merged PRs: a relocked cell
+      # merges under its own lattice's class, set in that class's basis; active-cell votes kept out of
+      # the relock histogram; the extra's class reaches its setting, rebase, stamp and the engines.
+      - name: experiments/test_streamdriver_review_fixes.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_streamdriver_review_fixes.py
+
       # ...and that the class derived from the header reads the CENTERING: hexagonal + H/R (a
       # rhombohedral lattice on hexagonal axes) is -3m1, not 6/mmm, whose extra operators merge
       # allowed reflections with absent ones. Every other input is pinned against a verbatim copy

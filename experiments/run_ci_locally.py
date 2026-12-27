@@ -58,6 +58,7 @@ STEPS = [
     "experiments/test_stream_header_energy.py",
     "experiments/test_clen_resolution.py",
     "experiments/test_geometry_distance_review.py",
+    "experiments/test_geom_refine_review.py",
     "experiments/test_global_coffset.py",
     "experiments/test_geom_data_key.py",
     "experiments/test_integrate_wavelength.py",
@@ -113,6 +114,7 @@ STEPS = [
     "experiments/test_lattice_match_ties.py",
     "experiments/test_gate_project.py",
     "experiments/test_axis_standardizer.py",
+    "experiments/test_weight_sweep_patch.py",
     "experiments/test_refine_bravais_setting.py",
 
     "experiments/test_import_alias.py",              # also in the torch-CPU job; its child processes are
@@ -124,6 +126,7 @@ STEPS = [
     "experiments/test_batch_rescue.py",
     "experiments/test_blind_plausible.py",
     "experiments/test_kc_precision_default.py",
+    "experiments/test_m3_fused_dispatch.py",
     "experiments/test_stage_graph_keeps_params.py",
     "experiments/test_known_depth_args.py",
     "experiments/test_kc_setting.py",

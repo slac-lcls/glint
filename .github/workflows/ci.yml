@@ -218,6 +218,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_geometry_distance_review.py
 
+      # GeomRefiner's forgetting update (b -= N d, legacy_update keeps the old one) and its lab-frame
+      # beam shift on rotated panels. NumPy only.
+      - name: experiments/test_geom_refine_review.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_geom_refine_review.py
+
       # A GLOBAL .geom coffset is applied once on the --images route: z = clen + coffset, as CrystFEL
       # and the --peaks route have it. frames_from_cxi and integrate_cxi added it to clen AND let every
       # panel inherit it, so q, the ring_focus mask and predicted (fs, ss) belonged to a detector at
@@ -585,6 +591,10 @@ jobs:
       - name: experiments/test_axis_standardizer.py
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_axis_standardizer.py
+      # weight_sweep.py must patch a weight function glint_fast's blind indexers actually call (#126 review).
+      - name: experiments/test_weight_sweep_patch.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_weight_sweep_patch.py
 
       # refine_sym.refine_bravais (integrate_cxi's sym_refine) from a start that is NOT the conventional
       # cell -- the Buerger-reduced primitive cells the blind indexer emits, hexagonal gamma 60, mixed
@@ -747,6 +757,12 @@ jobs:
       - name: experiments/test_kc_precision_default.py
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_kc_precision_default.py
+
+      # M3 dispatch: the fused kernel computes only the default objective, so a non-default OBJFORM takes the
+      # torch loop that honours it (kernel availability stubbed, so it runs on CPU).
+      - name: experiments/test_m3_fused_dispatch.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_m3_fused_dispatch.py
 
       # A captured known-cell CUDA graph holds the cell parameters it reads by address (fp32 azimuth copies that
       # only P referenced were freed under a cached graph); graph/stream API stood in on CPU; self-skips without torch.

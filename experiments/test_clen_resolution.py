@@ -71,7 +71,6 @@ GOOD = {
     "a plain number in metres": dict(clen="clen = 0.12"),
     "a number with the unit m": dict(clen="clen = 0.12 m"),
     "a number with the unit mm": dict(clen="clen = 120 mm"),
-    "a plain number above 10, read as mm as before": dict(clen="clen = 120"),
     "an HDF5 path, encoder in mm as before": dict(clen="clen = /LCLS/enc_mm"),
     "an HDF5 path with the unit mm": dict(clen="clen = /LCLS/enc_mm mm"),
     "an HDF5 path with the unit m": dict(clen="clen = /LCLS/enc_m m"),
@@ -83,6 +82,8 @@ BAD = {
     "no clen": dict(),
     "an HDF5 path that is not in the file": dict(clen="clen = /LCLS/detector_1/EncoderValue"),
     "a unit CrystFEL does not have": dict(clen="clen = 12 cm"),
+    # CrystFEL reads a bare number as metres; 120 m is no detector, and GLINT used to read it as mm here
+    "a plain number above 10 (CrystFEL: metres)": dict(clen="clen = 120"),
     "panels at different clen": dict(p0="p0/clen = 0.12", p1="p1/clen = 0.13"),
     "a number that is not finite": dict(clen="clen = nan"),
     "an HDF5 value that is not finite": dict(clen="clen = /LCLS/enc_nan"),
@@ -155,7 +156,7 @@ def test_unreadable_distances_stop(d, cxi):
 
 
 def test_unit_and_explicit_scale(d, cxi):
-    check("a stated unit wins over the above-10 rule", LB.literal_clen_m("12 m") == 12.0 and LB.literal_clen_m("8 mm") == 0.008,
+    check("a stated unit is taken as written", LB.literal_clen_m("12 m") == 12.0 and LB.literal_clen_m("8 mm") == 0.008,
           (LB.literal_clen_m("12 m"), LB.literal_clen_m("8 mm")))
     fr, _ = LB.frames_from_cxi(cxi, put(d, clen="clen = 1200"), peakfinder="stored", clen_scale=1e-4)
     check("clen_scale= is applied as given", np.abs(fr[0] - true_q(0)).max() < 1e-9)
@@ -252,7 +253,10 @@ def test_explicit_scale_compares_panels(d, cxi):
         check(f"{name}: clen_scale= makes 120 m and 120 mm one distance", not refused(lambda: fn(put(d, **same), 1e-3))[0])
         path = dict(p0="p0/clen = /LCLS/enc_mm mm", p1="p1/clen = /LCLS/enc_mm")  # one dataset, read two ways
         check(f"{name}: clen_scale= replaces the unit after an HDF5 path", not refused(lambda: fn(put(d, **path), 1e-3))[0])
-        check(f"{name}: without it that unit counts, refused", *refused(lambda: fn(put(d, **path), None)))
+        check(f"{name}: without it, a bare HDF5 path is mm too, so `/x mm` and `/x` are one",
+              not refused(lambda: fn(put(d, **path), None))[0])
+        path_m = dict(p0="p0/clen = /LCLS/enc_mm m", p1="p1/clen = /LCLS/enc_mm")  # m against the mm default
+        check(f"{name}: `/x m` and `/x` are two readings, refused", *refused(lambda: fn(put(d, **path_m), None)))
 
 
 def test_ring_focus_follows_the_distance(d, cxi):
@@ -411,7 +415,9 @@ def test_a_panel_at_no_distance_is_refused(d, cxi):
 
     g = G.parse_geom(put(d, clen="clen = -0.12"))
     stopped, why = refused(lambda: (panels_from_geom(g), G.peaks_to_q(peaks, g, WL)))
-    check("a negative distance is still accepted", why == "no error raised", why)
+    # #291 pinned this as accepted; #305 refuses it: a .geom puts the detector at +z, and an LCLS encoder of -1
+    # (PV not recorded) gives z < 0 that indexed without a message (geom.check_panel_z)
+    check("a negative distance is refused", stopped and "behind the sample" in why, why)
     blank = os.path.join(d, "blank.stream")                                       # no peaks, so peaks_to_q checks nothing
     with open(blank, "w") as f:
         f.write(f"----- Begin chunk -----\nImage filename: {h5}\nEvent: //0\nPeaks from peak search\n"

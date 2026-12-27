@@ -212,6 +212,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONPATH=. python experiments/test_clen_resolution.py
 
+      # One clen reader for --peaks and --images (CrystFEL's rule), bare-axis fs/ss in geom_coords,
+      # the bare HDF5 clen read as mm and refused within 10 mm. NumPy and h5py only.
+      - name: experiments/test_geometry_distance_review.py
+        if: ${{ !cancelled() }}
+        run: PYTHONPATH=. python experiments/test_geometry_distance_review.py
+
       # GeomRefiner's forgetting update (b -= N d, legacy_update keeps the old one) and its lab-frame
       # beam shift on rotated panels. NumPy only.
       - name: experiments/test_geom_refine_review.py

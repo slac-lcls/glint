@@ -1576,11 +1576,11 @@ RETIRED = [
          f"{FACTS['fused_strict_of120']}/120",
          f"{FACTS['fused_strict_of120']}/120 for the fused engine at {FACTS['fused_b120_ms']} ms, or 91/120 for the "
          "pipeline at 32 ms"),
-    Rule("blind-15ms", r"(?<![\d.])15\s*ms\b",
+    Rule("blind-15ms", r"(?<![\d.])15[\s~]*ms\b",
          "blind pipeline is 26 ms/frame (re-measured 2026-07-23); 15 ms is a stale pre-fusion value", "26 ms"),
-    Rule("blind-21ms", r"(?<![\d.])21(?:\.3)?\s*ms\b",
+    Rule("blind-21ms", r"(?<![\d.])21(?:\.3)?[\s~]*ms\b",
          "21 ms was a stale end-to-end epoch, superseded by the measured 26 ms", "26 ms"),
-    Rule("blind-34ms", r"(?<![\d.])34\s*ms\b",
+    Rule("blind-34ms", r"(?<![\d.])34[\s~]*ms\b",
          "34 ms was the pre-fused-kernel blind pipeline; re-measured 26 ms/frame 2026-07-23 "
          "(slides/README/GLINT_REPORT + PDFs swept the same day)", "26 ms"),
     Rule("fps-47", r"(?<![\d.])47\b(?=[^\n]{0,60}(?:frames?\s*/\s*s|f/s|shots?/s|throughput))",
@@ -1605,7 +1605,7 @@ RETIRED = [
     # half-applied edit cannot leave one behind (cf. xgandalf-550, which outlived its source by weeks).
     # ⚠ THE UNIT IS NOT RELIABLY ADJACENT, AND \s DOES NOT MATCH A LATEX TIE. The manuscript writes
     # "$0.26$~ms" and "$3.8$~kHz", and _normalize() deliberately preserves ASCII "~" (see the
-    # pk45-merge-row note). With `\s*ms` these rules reported glint_rewrite_JAC_refined.tex CLEAN
+    # pk45-merge-row note). With `[\s~]*ms` these rules reported glint_rewrite_JAC_refined.tex CLEAN
     # while its INTRODUCTION, tab:summary row and streaming section all still said 0.26 -- a guard
     # that could not see the file it was pointed at. Found by an adversarial sweep on #167, after
     # Copilot missed it too. So: [\s~]* for the separator, and the unit itself OPTIONAL, because a
@@ -1824,12 +1824,12 @@ RETIRED = [
     # advice that its own rules refuse. Caught by test_guard_advice_is_not_itself_retired in
     # experiments/test_check_numbers_ci.py, which exists to make this class of drift impossible to
     # reintroduce; the same defect in legacy-shots ("~29 shots/s" = 1000/34) was found the same way.
-    Rule("stream-5.58", r"(?<![\d.])5\.58\s*ms",
+    Rule("stream-5.58", r"(?<![\d.])5\.58[\s~]*ms",
          "the streaming driver was re-measured at steady state after the fused peakfind reduction; "
          "5.58 ms/frame is the pre-#41 figure", f"{FACTS['stream_ms']} ms"),
     Rule("stream-179", r"(?<![\d.])179\b(?=[^\n]{0,60}(?:frames?\s*/\s*s|f/s|fps))",
          "179 f/s is the reciprocal of the retired 5.58 ms", f"{FACTS['stream_fps']:.0f}"),
-    Rule("peakfind-2.38", r"(?<![\d.])2\.38\s*ms",
+    Rule("peakfind-2.38", r"(?<![\d.])2\.38[\s~]*ms",
          "peakfind in the streaming driver is 1.16 ms after #41; 2.38 is the pre-#41 figure. (Do not "
          "restore the 1.58 this rule used to recommend -- that was the cold-warmup artefact below)",
          "1.16 ms"),
@@ -1840,10 +1840,10 @@ RETIRED = [
     #     optimisation cut the wall and nobody carried it into this table. 4.42 was honest for
     #     2026-07-21; #50 obsoleted it the NEXT DAY. 4.16 was 4.42 minus #68 only, so it still
     #     carried #50's 0.75 ms. Both retire to the measured 3.64.
-    Rule("stream-4.42", r"(?<![\d.])4\.42\s*ms",
+    Rule("stream-4.42", r"(?<![\d.])4\.42[\s~]*ms",
          "4.42 ms/frame is the 2026-07-21 wall (pre-#50, with predict at 1.11). #50 cut it ~17% the "
          "next day and #68 cut it again; the measured steady-state wall is 3.64 ms/frame", "3.64 ms"),
-    Rule("stream-4.16", r"(?<![\d.])4\.16\s*ms",
+    Rule("stream-4.16", r"(?<![\d.])4\.16[\s~]*ms",
          "4.16 was 4.42 with ONLY #68 subtracted -- it never had #50's ~0.75 ms taken off, which is "
          "exactly the 0.69 the guard kept reporting as un-attributed. Measured wall is 3.64 ms/frame",
          "3.64 ms"),
@@ -1868,10 +1868,10 @@ RETIRED = [
     # --- the COLD-WARMUP stage block, superseded the same day it was written ---
     # These four were published for a few hours between the under-warmed measurement and the warmed
     # re-measure. They are listed because they reached three deliverables, not because they lasted.
-    Rule("cold-peakfind-1.58", r"(?<![\d.])1\.58\s*ms",
+    Rule("cold-peakfind-1.58", r"(?<![\d.])1\.58[\s~]*ms",
          "1.58 ms came from a stage benchmark warmed only ONCE; properly warmed peakfind is 1.16 ms",
          "1.16 ms"),
-    Rule("cold-predict-1.34", r"(?<![\d.])1\.34\s*ms",
+    Rule("cold-predict-1.34", r"(?<![\d.])1\.34[\s~]*ms",
          "1.34 ms was the cold-warmup predict figure, superseded within a day by 1.11 on the same "
          "code. Both are pre-#50. Measured predict is 0.16 ms", "0.16 ms"),
     # --- predict, superseded TWICE by real optimisations: #50 (gate collapse+fusion) then #68
@@ -1881,14 +1881,14 @@ RETIRED = [
     # Without this the rule fires on the correction itself, and trap (b) in the notes above says where
     # that ends -- the guard trains you to delete the honest hedging. Markers are explanatory phrases
     # that only appear when the number is being retired, never when it is being asserted.
-    Rule("predict-1.11", r"(?<![\d.])1\.11\s*ms",
+    Rule("predict-1.11", r"(?<![\d.])1\.11[\s~]*ms",
          "1.11 ms was predict BEFORE #50. It is not an artifact -- re-measured at its own commit "
          "(0623e34) on an A100 it reproduces at 1.13 -- but #50 took it to 0.42 and #68 to 0.16. "
          "Anything derived from it (the peakfind margin, the 'tied' framing, the next-lever ordering) "
          "is stale with it", "0.16 ms",
          exempt=("honest measurement", "briefly claimed", "previously said", "used to say",
                  "reproduces at its own commit")),
-    Rule("predict-0.42-stale", r"(?<![\d.])0\.42\s*ms(?=[^\n]{0,60}predict)",
+    Rule("predict-0.42-stale", r"(?<![\d.])0\.42[\s~]*ms(?=[^\n]{0,60}predict)",
          "0.42 ms is predict between #50 and #68, superseded by #68 (merged), which fuses the "
          "detector projection into the gate kernel", "0.16 ms"),
     # --- the peakfind-vs-predict MARGIN. Wrong in both directions now, so both are retired and the
@@ -1916,7 +1916,7 @@ RETIRED = [
          "because 'there is no single big cost left' need that paragraph revisited",
          "peakfind is the largest single stage, 7.3x predict; the FPGA ceiling is 1.39x",
          exempt=("previously said", "used to say", "never reproduced")),
-    Rule("cold-share-0.98", r"(?<![\d.])0\.98\s*ms",
+    Rule("cold-share-0.98", r"(?<![\d.])0\.98[\s~]*ms",
          "index+integrate is 0.85 ms warmed (0.54 + 0.31), not 0.98", "0.85 ms"),
     # --- the values the 2026-08-26 adversarial review found in the MANUSCRIPT, retired here at the
     #     same time the manuscript's two files were added to DEFAULT_TARGETS above.
@@ -2680,6 +2680,11 @@ def _normalize(text: str) -> str:
                  (" ", " "), (" ", " "), ("≈", "~"), ("∼", "~")):
         text = text.replace(a, b)
     text = text.replace("\\,", " ").replace("\\times", "x").replace("$", "")
+    # A unit set in math roman ("$4.16\\mathrm{ms}$", "{\\rm ms}", "\\text{ms}") reads as the bare unit.
+    # The separator before it is NOT folded here: ASCII "~" is kept on purpose (pk45-merge-row), so
+    # every "<value> ms" rule spells its separator [\s~]* to reach across a LaTeX tie ("34~ms").
+    text = re.sub(r"\{\\rm\s*(ms|kHz|Hz|s)\}|\\(?:mathrm|text|textrm)\{(ms|kHz|Hz|s)\}",
+                  lambda m: " " + (m.group(1) or m.group(2)), text)
     return re.sub(r"[ \t]+", " ", text)
 
 
@@ -4025,6 +4030,35 @@ def check_arithmetic() -> list[str]:
     return bad, warn
 
 
+PAPERS_REL = "git/papers/glint"
+OPTIONAL_NAMES = {"glint_r1.tex"}          # a default target listed before the file exists
+
+
+def _under(p: Path, root: Path) -> bool:
+    try:
+        return p.resolve().is_relative_to(root)
+    except OSError:
+        return False
+
+
+def _same_repo(a: Path, b: Path) -> bool:
+    """a and b are checkouts of one repository: a worktree (same git common dir) or a clone (same
+    origin URL). False when either is not a git checkout."""
+    def q(root: Path, *args):
+        try:
+            r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+    if not (a.is_dir() and b.is_dir()):
+        return False
+    ca, cb = q(a, "rev-parse", "--git-common-dir"), q(b, "rev-parse", "--git-common-dir")
+    if ca and cb and (a / ca).resolve() == (b / cb).resolve():
+        return True
+    ua, ub = q(a, "remote", "get-url", "origin"), q(b, "remote", "get-url", "origin")
+    return bool(ua and ub and ua == ub)
+
+
 def main(argv: list[str]) -> int:
     if "--facts" in argv:
         width = max(len(k) for k in FACTS)
@@ -4033,7 +4067,49 @@ def main(argv: list[str]) -> int:
             print(f"  {k:<{width}}  {v}")
         return 0
 
+    # --block-only <root>: the exit status counts only failures in targets under <root> (the repo
+    # being pushed); every other failure still prints, as a warning. The strict papers hook used to
+    # block a paper push on a slide-deck builder or a missing deck PDF -- the coupling the hook's own
+    # header calls wrong -- so the whole scan was red and every push went out under
+    # GLINT_NUMCHECK=off. ARITHMETIC failures block only when the checker's own repo is the one pushed.
+    block_root = None
+    if "--block-only" in argv:
+        i = argv.index("--block-only")
+        if i + 1 >= len(argv):
+            print("--block-only needs a directory")
+            return 2
+        block_root = Path(argv[i + 1]).resolve()
+        argv = argv[:i] + argv[i + 2:]
     paths = [Path(a) for a in argv[1:] if not a.startswith("--")]
+    # GLINT_NUMCHECK_TREE="<repo root>=<dir>": read every target under <repo root> from <dir>
+    # instead -- the pre-push hook exports the COMMIT BEING PUSHED there, so the guard checks what
+    # leaves the machine, not the working tree (a stale commit with a fixed-but-uncommitted working
+    # copy used to print OK and push).
+    tree_from = tree_to = None
+    if os.environ.get("GLINT_NUMCHECK_TREE"):
+        a, _, b = os.environ["GLINT_NUMCHECK_TREE"].partition("=")
+        if a and b:
+            tree_from, tree_to = Path(a).resolve(), Path(b).resolve()
+
+    def _src(p: Path) -> Path:
+        if tree_from is not None:
+            try:
+                return tree_to / p.resolve().relative_to(tree_from)
+            except ValueError:
+                pass
+        return p
+
+    def _home(p: Path) -> Path:
+        """Where p lives in the CHECKOUT. When the pushed commit carries this checker, the hook runs
+        the copy in the export, so REPO and every in-repo target are under tree_to; --block-only
+        names the checkout. Mapping back is what lets those files (and FACTS) block at all."""
+        p = p.resolve()
+        if tree_to is not None:
+            try:
+                return tree_from / p.relative_to(tree_to)
+            except ValueError:
+                pass
+        return p
     # A target the CALLER ASKED FOR must exist: an explicit path on the command line, or a
     # PDF_TARGETS entry once --pdf is passed. Of DEFAULT_TARGETS, the IN-REPO files must exist
     # too -- they live in this checkout, so "missing" can only mean renamed or deleted, and a
@@ -4047,6 +4123,19 @@ def main(argv: list[str]) -> int:
         if "--pdf" in argv:
             paths += PDF_TARGETS
             must_exist |= set(PDF_TARGETS)
+        if block_root is not None:
+            # A second checkout or worktree of the papers repo (papers/glint-consensus holds the live
+            # R1 text) shares the hook, but the targets name ~/git/papers/glint: the push from the
+            # worktree was checked against the MAIN working tree and its own files were never read
+            # (Copilot round 2 on #304). Read the papers targets from the checkout being pushed.
+            papers = (HOME / PAPERS_REL).resolve()
+            if block_root != papers and _same_repo(block_root, papers):
+                paths = [block_root / p.resolve().relative_to(papers) if _under(p, papers) else p
+                         for p in paths]
+            # Under --block-only, a default target in the pushed checkout must exist: a commit that
+            # deletes the manuscript printed SKIP and pushed. glint_r1.tex is listed before it
+            # exists, so it stays optional.
+            must_exist |= {p for p in paths if _under(p, block_root) and p.name not in OPTIONAL_NAMES}
 
     fails, advisories = check_arithmetic()
     if fails:
@@ -4056,8 +4145,20 @@ def main(argv: list[str]) -> int:
         print("ADVISORY (not a failure -- a framing the numbers no longer comfortably support):")
         print("\n".join(advisories) + "\n")
 
+    if block_root is not None and not _home(REPO).is_relative_to(block_root):
+        fails = []     # arithmetic printed above; FACTS live in the checker's repo, not the pushed one
+    def _blocks(p: Path) -> bool:
+        if block_root is None:
+            return True
+        return _home(p).is_relative_to(block_root)
+    warned = []
     checked = skipped = 0
     for path in paths:
+        if not _blocks(path):
+            sink = warned
+        else:
+            sink = fails
+        label, path = path, _src(path)
         # A MISSING requested target is a FAILURE, not a skip (split 2026-08-27). Until then this
         # loop had ONE None path for three different situations -- file absent, pdftotext absent,
         # file unreadable -- and the difference is the whole guard: a target that does not exist
@@ -4067,19 +4168,19 @@ def main(argv: list[str]) -> int:
         # DEFAULT_TARGETS stay skips because the bare CI runner never has the out-of-repo files
         # (see must_exist above and the ci.yml comment).
         if not path.exists():
-            if path in must_exist:
-                fails.append(f"  MISSING TARGET {path} -- the entry guards nothing; restore the "
+            if label in must_exist:
+                sink.append(f"  MISSING TARGET {path} -- the entry guards nothing; restore the "
                              f"file or remove it from the target list deliberately\n")
                 print(f"  MISSING {path} (nonexistent target -- counted as a failure)")
             else:
                 print(f"  SKIP {path} (missing)")
                 skipped += 1
             continue
-        if path in must_exist and not path.is_file():
+        if label in must_exist and not path.is_file():
             # exists() passed but this is a directory or a special file -- for a requested
             # target that is the same defect as a missing file: an entry checking nothing
             # (Copilot review of #168, round 2).
-            fails.append(f"  UNREADABLE TARGET {path} -- exists but is not a regular file\n")
+            sink.append(f"  UNREADABLE TARGET {path} -- exists but is not a regular file\n")
             print(f"  UNREADABLE {path} (not a regular file -- counted as a failure)")
             continue
         text = _read(path)
@@ -4087,21 +4188,23 @@ def main(argv: list[str]) -> int:
             # Two different situations still share the None: the MACHINE lacking pdftotext (a
             # skip -- ci.yml documents that scope) and the TARGET being unreadable or failing
             # conversion. For a requested target only the first is excusable.
-            if path in must_exist and not (path.suffix == ".pdf" and shutil.which("pdftotext") is None):
-                fails.append(f"  UNREADABLE TARGET {path} -- read/conversion failed\n")
+            if label in must_exist and not (path.suffix == ".pdf" and shutil.which("pdftotext") is None):
+                sink.append(f"  UNREADABLE TARGET {path} -- read/conversion failed\n")
                 print(f"  UNREADABLE {path} (read or pdftotext conversion failed -- counted as a failure)")
             else:
                 print(f"  SKIP {path} (pdftotext unavailable, or file unreadable)")
                 skipped += 1
             continue
         checked += 1
-        found = scan(path, text) + check_required(path, text)
+        found = scan(label, text) + check_required(label, text)
         if found:
-            fails.extend(found)
-            print(f"{path}:")
+            sink.extend(found)
+            print(f"{label}:" if label == path else f"{label} (as pushed):")
             print("".join(found))
 
     print(f"{'-' * 60}\nchecked {checked} file(s), skipped {skipped}")
+    if warned:
+        print(f"WARNING: {len(warned)} problem(s) outside {block_root} -- printed above, not blocking.")
     if fails:
         print(f"FAIL: {len(fails)} problem(s). Fix the deliverable, or -- if a measurement really "
               f"changed -- update FACTS and re-run every target.")

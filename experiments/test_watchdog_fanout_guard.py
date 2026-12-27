@@ -93,9 +93,14 @@ def _boom(Q, k):
 
 
 def _flush_catching(drv):
-    """flush() under a warning trap; returns the RuntimeWarnings raised."""
+    """flush() under a warning trap; returns the RuntimeWarnings raised.
+
+    B (52/61/71) is orthorhombic and the driver is on the default 4/mmm, so a relock onto it warns
+    that the extra is merged under its own metric's class (StreamDriver._extra_symmetry). That warning is not the fan-out
+    guard's, and these tests are about the guard: it is filtered out here."""
     with _warnings.catch_warnings(record=True) as w:
         _warnings.simplefilter("always")
+        _warnings.filterwarnings("ignore", message=r"relocked cell .* does not have the metric")
         drv.flush()
     return [x for x in w if issubclass(x.category, RuntimeWarning)]
 

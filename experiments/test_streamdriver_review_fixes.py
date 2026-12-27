@@ -1,0 +1,364 @@
+"""StreamDriver adaptive_relock defects found by an adversarial review of merged PRs (December 2026).
+
+The merge fixes that were here (zero-intensity reflections, the double-hit rate on the null's
+denominator, a refined reference's own symmetry and the per-lattice null) moved with their code to
+experiments/test_streamdriver_merge_fixes.py, which this PR stacks on. Each test fails on the code before the fix and passes after it. CPU only (`use_gpu=False`), synthetic
+frames, the blind fan-out and the indexers injected through the seams the other driver tests use.
+
+  * a relocked cell whose metric the driver's Laue class does not fit (tested element by element) is
+    merged under the largest class its own metric fits, that class sets its frames' setting, and its
+    chunks carry the header's lattice only when its metric fits the header's holohedry; a cell that
+    fits still inherits the class (#54, #186);
+  * the watchdog's relock vote ignores candidates that are active cells, so a long run's unrescued
+    primary misses no longer block a new sample's relock, and a doubled-axis sample still votes (#54);
+  * the rebase and the per-lattice null use the extra's own operators (_cell_sym), not the primary's;
+  * round 2 (Copilot on glint#306): an extra's own low class reaches the known-cell engines; a
+    primitive rhombohedral extra merges under -3m_R; explicit ops= still get the header-holohedry stamp
+    test; an extra's class is chosen from its lattice's point group, set in the basis its class assumes
+    (hexagonal at gamma 60, tetragonal with the 4-fold along a) or kept in its own primitive basis for
+    a centered lattice; an index-2 relative is dropped only against an active cell on the same frame.
+
+Run: `PYTHONPATH=. python experiments/test_streamdriver_review_fixes.py` (exit 0/1) or `pytest`.
+"""
+import os
+import sys
+import warnings
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)                              # test_cell_registry (the torch stub)
+sys.path.insert(0, os.path.dirname(HERE))
+
+import glint.stream_driver as sd  # noqa: E402
+from glint.lattice import cell_to_Ar  # noqa: E402
+
+
+def _panels(N):
+    return [dict(name="p0", fs=np.array([1.0, 0, 0]), ss=np.array([0, 1.0, 0]), res=1e4,
+                 cx=-N / 2, cy=-N / 2, coffset=0.0, min_fs=0, max_fs=N - 1, min_ss=0, max_ss=N - 1)]
+
+
+LYSO = cell_to_Ar(79.1, 79.1, 38.0, 90, 90, 90)
+
+
+def _driver(Mc, N=64, **kw):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return sd.StreamDriver(Mc, _panels(N), 0.1, 1.3, (N, N), use_gpu=False, **kw)
+
+
+def _cell(a, b, c, al, be, ga):
+    al, be, ga = np.radians([al, be, ga])
+    A = np.array([a, 0, 0]); B = np.array([b * np.cos(ga), b * np.sin(ga), 0])
+    cx = c * np.cos(be); cy = c * (np.cos(al) - np.cos(be) * np.cos(ga)) / np.sin(ga)
+    return np.c_[A, B, [cx, cy, np.sqrt(c * c - cx * cx - cy * cy)]]
+
+
+def _rot(rng):
+    Q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    return Q * np.sign(np.linalg.det(Q))
+
+
+def _relock(drv, C, rng, n=3):
+    for i in range(n):
+        h = rng.integers(-5, 6, (40, 3))
+        drv._q[i] = h @ np.linalg.inv(C); drv._idx[i] = i
+    drv._fanout = lambda Q, k: [[(C, 1.0)] for _ in Q]
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        drv._watchdog(list(range(n)))
+    return [str(x.message) for x in w]
+
+
+def test_a_relocked_cell_the_class_does_not_fit_is_merged_under_its_own_class():
+    ortho = cell_to_Ar(40.0, 60.0, 80.0, 90, 90, 90)
+    drv = _driver(LYSO, adaptive_relock=True, stream_symmetry=dict(lattice_type="tetragonal", centering="P",
+                                                                    unique_axis="c"))
+    msgs = _relock(drv, ortho, np.random.default_rng(1))
+    assert drv.n_relock == 1, drv.n_relock
+    e = drv.extra[0]
+    assert sd._op_set(e["acc"].ops) == sd._op_set(sd.laue_ops("mmm")), len(e["acc"].ops)
+    assert e["nth"] == sd.theoretical_unique(e["Mc"], drv.dmin, sd.laue_ops("mmm"))
+    keys = sd._asu_key(np.array([[1, 2, 3], [2, -1, 3]]), e["acc"].ops)
+    assert keys[0] != keys[1], "inequivalent reflections co-merged"
+    assert drv._chunk_symmetry(1)["lattice_type"] == "triclinic" and "unique_axis" not in drv._chunk_symmetry(1)
+    assert drv._chunk_symmetry(0)["lattice_type"] == "tetragonal"
+    assert drv.stats()["extra_cells"][0]["laue"] == "mmm"
+    assert any("the holohedry of its own lattice" in m for m in msgs), msgs
+
+
+def test_a_relocked_cell_the_class_fits_still_inherits_it():
+    other_tet = cell_to_Ar(60.0, 60.0, 90.0, 90, 90, 90)  # another tetragonal crystal: 4/mmm is right for it
+    drv = _driver(LYSO, adaptive_relock=True)
+    msgs = _relock(drv, other_tet, np.random.default_rng(2))
+    assert drv.n_relock == 1, drv.n_relock
+    assert sd._op_set(drv.extra[0]["acc"].ops) == sd._op_set(drv.ops)
+    assert not any("does not have the metric" in m for m in msgs), msgs
+
+
+def test_unrescued_primary_misses_do_not_block_a_new_cells_relock():
+    C = cell_to_Ar(40.0, 60.0, 80.0, 90, 90, 90)
+    rng = np.random.default_rng(3)
+    drv = _driver(LYSO, adaptive_relock=True)
+    for b in range(5):                                # 20 misses whose blind top-1 is the primary itself
+        for i in range(4):
+            drv._q[i] = rng.normal(size=(30, 3)) * 0.05; drv._idx[i] = 10 * b + i
+        drv._fanout = lambda Q, k: [[(LYSO, 1.0)] for _ in Q]
+        drv._watchdog(list(range(4)))
+    for i in range(6):                                # then the sample changes
+        h = rng.integers(-6, 7, (40, 3)); drv._q[i] = h @ np.linalg.inv(C); drv._idx[i] = 1000 + i
+    drv._fanout = lambda Q, k: [[(C, 1.0)] for _ in Q]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        drv._watchdog(list(range(6)))
+    assert drv.n_relock == 1, (drv.n_relock, drv._watch.leaders()[1:])
+
+
+def test_relock_votes_drop_active_cells_and_their_index_two_relatives():
+    drv = _driver(LYSO, adaptive_relock=True)
+    doubled = LYSO @ np.diag([2.0, 1.0, 1.0])         # index-2 supercell of the primary
+    other = cell_to_Ar(40.0, 60.0, 80.0, 90, 90, 90)
+    kept = drv._relock_votes([LYSO, doubled, other], drv._all_cells())
+    assert len(kept) == 1 and sd.same_lattice(kept[0], other), [np.linalg.norm(k, axis=0) for k in kept]
+
+
+# ---- Glint-PR review of #306 (25 Dec 2026) --------------------------------------------------------
+def test_an_anisotropic_extra_does_not_inherit_a_class_it_does_not_fit():
+    """(a) The metric test is per element: a 100/120/20 orthorhombic cell's a and b differ by 44 %, but
+    by 1 % of the largest diagonal (1/20 squared), and 4/mmm then co-merged (1,0,0) with (0,1,0)."""
+    flat = cell_to_Ar(100.0, 120.0, 20.0, 90, 90, 90)
+    drv = _driver(LYSO, adaptive_relock=True, stream_symmetry=dict(lattice_type="tetragonal", centering="P",
+                                                                    unique_axis="c"))
+    msgs = _relock(drv, flat, np.random.default_rng(5))
+    assert drv.n_relock == 1, drv.n_relock
+    e = drv.extra[0]
+    assert e["laue"] == "mmm", (e["laue"], len(e["ops"]))
+    keys = sd._asu_key(np.array([[1, 0, 0], [0, 1, 0]]), e["acc"].ops)
+    assert keys[0] != keys[1], "(1,0,0) and (0,1,0) co-merged"
+    assert any("does not have the metric" in m for m in msgs), msgs
+
+
+def test_the_chunk_stamp_follows_the_header_holohedry_not_the_merge_class():
+    """(d) A -1 driver fits any extra, but a 40/60/80 extra is not tetragonal: stamped triclinic P, not the
+    header's tetragonal I. An mmm extra under an oC header is a primitive cell: stamped orthorhombic P."""
+    ortho = cell_to_Ar(40.0, 60.0, 80.0, 90, 90, 90)
+    drv = _driver(LYSO, adaptive_relock=True, laue="-1",
+                  stream_symmetry=dict(lattice_type="tetragonal", centering="I", unique_axis="c"))
+    _relock(drv, ortho, np.random.default_rng(6))
+    assert drv.n_relock == 1, drv.n_relock
+    st = drv._chunk_symmetry(1)
+    assert (st.get("lattice_type"), st.get("centering")) == ("triclinic", "P"), st
+    assert drv._chunk_symmetry(0)["centering"] == "I"
+    base = cell_to_Ar(30.0, 50.0, 90.0, 90, 90, 90)
+    drv = _driver(base, adaptive_relock=True, laue="mmm",
+                  stream_symmetry=dict(lattice_type="orthorhombic", centering="C"))
+    _relock(drv, ortho, np.random.default_rng(7))
+    assert drv.n_relock == 1, drv.n_relock
+    st = drv._chunk_symmetry(1)
+    assert (st.get("lattice_type"), st.get("centering")) == ("orthorhombic", "P"), st
+
+
+def test_a_doubled_axis_sample_can_relock():
+    """(e) An index-2 relative votes when no active cell appears among that frame's candidates: a genuine
+    new sample with a doubled axis used to be dropped from every vote and could never relock."""
+    doubled = LYSO @ np.diag([1.0, 1.0, 2.0])
+    drv = _driver(LYSO, adaptive_relock=True)
+    assert len(drv._relock_votes([doubled], drv._all_cells())) == 1
+    assert len(drv._relock_votes([LYSO, doubled], drv._all_cells())) == 0   # the active cell's own alias
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _relock(drv, doubled, np.random.default_rng(8))
+    assert drv.n_relock == 1, (drv.n_relock, drv._watch.leaders()[1:])
+
+
+def test_an_extras_frames_land_in_settings_its_own_class_merges():
+    """(b) An extra merged under its own class gets its frames' setting from that class too. Before, a
+    52/61/71 extra on a 4/mmm driver was merged under -1 while its frames were standardized by the
+    primary's 4/mmm rule, landing in 4 settings that differ by 2-fold flips: one reflection under
+    4/mmm, different ones under -1, so the extra's data split. Every frame's change of basis from the
+    extra's reference must now be one of the extra's own operators."""
+    C = cell_to_Ar(52.0, 61.0, 71.0, 90, 90, 90)
+    drv = _driver(LYSO, adaptive_relock=True)
+    _relock(drv, C, np.random.default_rng(9))
+    assert drv.n_relock == 1, drv.n_relock
+    e = drv.extra[0]
+    ref = e["grid"].Mc_ref
+    seen = []
+
+    class _Stop(Exception):
+        pass
+
+    def predict(M, *a, **k):
+        seen.append(np.asarray(M, float)); raise _Stop
+    e["grid"].predict = predict
+    rng = np.random.default_rng(10)
+    perms = [np.array(p) for p in (
+        [[1, 0, 0], [0, 1, 0], [0, 0, 1]], [[-1, 0, 0], [0, -1, 0], [0, 0, 1]],
+        [[1, 0, 0], [0, -1, 0], [0, 0, -1]], [[-1, 0, 0], [0, 1, 0], [0, 0, -1]],
+        [[0, 1, 0], [1, 0, 0], [0, 0, -1]], [[0, 0, 1], [1, 0, 0], [0, 1, 0]])]
+    Rs = []
+    for j, P in enumerate(perms):
+        R = _rot(rng); Rs.append(R)
+        drv._ring[0][...] = 0; drv._q[0] = np.zeros((10, 3)); drv._idx[0] = j
+        try:
+            drv._integrate_one(0, R @ ref @ P, e["grid"], e["acc"], cell_id=1, known_cell=False)
+        except _Stop:
+            pass
+    assert len(seen) == len(perms), len(seen)
+    T = [np.round(np.linalg.inv(R @ ref) @ M).astype(int) for R, M in zip(Rs, seen)]
+    ok = [sd._is_class_op(t, e["ops"]) or sd._is_class_op(-t, e["ops"]) for t in T]
+    assert all(ok), (e["laue"], [t.tolist() for t in T])
+
+
+def _G(M):
+    R = sd.recip_from_M(np.asarray(M, float))
+    return R @ R.T
+
+
+class _StubRGB:
+    """Stands in for glint.replica_gpu_batch: records the keyword arguments index_fused is called with."""
+    def __init__(self):
+        self.kw = []
+
+    def index_fused(self, qs, Mc, B=32, **kw):
+        self.kw.append(kw)
+        return [None] * len(qs)
+
+
+def test_an_extras_own_low_class_reaches_the_known_cell_engine():
+    """A monoclinic extra (beta 90.6) under a 4/mmm primary is merged under its 2/m class, and the
+    known-cell engines now get that laue for it (the setting step; ede1403 gave {} and installed no wrapper,
+    so 7 of 12 synthetic frames came back flipped by a non-2/m_b operator). The primary still gets none."""
+    old = sd.rgb
+    sd.rgb = stub = _StubRGB()
+    try:
+        drv = _driver(LYSO, adaptive_relock=True)
+        _relock(drv, _cell(50, 60, 70, 90, 90.6, 90), np.random.default_rng(3))
+        assert drv.n_relock == 1, drv.n_relock
+        e = drv.extra[0]
+        assert e["laue"] in ("2/m_uaa", "2/m_uab", "2/m_uac"), e["laue"]
+        assert drv._kc_kw(e["Mc"]) == {"laue": e["laue"]}, drv._kc_kw(e["Mc"])
+        assert drv._kc_kw() == {} and drv._kc_kw(drv.Mc) == {}
+        stub.kw.clear()
+        drv._known_index([np.zeros((5, 3))], e["Mc"], B=1)
+        assert stub.kw and stub.kw[-1].get("laue") == e["laue"], stub.kw
+    finally:
+        sd.rgb = old
+
+
+def test_a_primitive_rhombohedral_extra_merges_under_its_class():
+    """50/50/50 at 75 or 100 degrees fits all 12 -3m_R operators; ede1403 fell through to -1."""
+    for al in (75, 100):
+        drv = _driver(LYSO, adaptive_relock=True)
+        _relock(drv, _cell(50, 50, 50, al, al, al), np.random.default_rng(4))
+        e = drv.extra[0]
+        assert e["laue"] == "-3m_R", (al, e["laue"])
+        assert len(e["acc"].ops) == 12 and drv._metric_fits(_G(e["Mc"]), e["ops"])
+
+
+def test_explicit_ops_keep_the_operators_but_the_stamp_is_tested():
+    """ops= are kept verbatim, but a 40/60/80 extra under a tetragonal-I header is no longer stamped
+    tetragonal I (ede1403 copied the header on the explicit-ops path)."""
+    drv = _driver(LYSO, adaptive_relock=True, ops=sd.laue_ops("-1"),
+                  stream_symmetry=dict(lattice_type="tetragonal", centering="I", unique_axis="c"))
+    _relock(drv, cell_to_Ar(40.0, 60.0, 80.0, 90, 90, 90), np.random.default_rng(5))
+    e = drv.extra[0]
+    assert sd._op_set(e["ops"]) == sd._op_set(sd.laue_ops("-1"))
+    st = drv._chunk_symmetry(1)
+    assert st["lattice_type"] == "triclinic" and st["centering"] == "P", st
+
+
+def test_a_centered_extra_in_a_primitive_basis_keeps_its_lattice_symmetry():
+    """mC as ((a+b)/2, (a-b)/2, c) has a 2-fold swapping the first two axes, and tI as (a, b, (a+b+c)/2)
+    its full 4/mmm group; no axis-aligned class represents either, and ede1403 gave both -1. They now
+    merge under their lattice's group in their own basis."""
+    mC = _cell(60, 90, 70, 90, 105, 90) @ np.array([[.5, .5, 0], [.5, -.5, 0], [0, 0, 1]])
+    tI = cell_to_Ar(79, 79, 38, 90, 90, 90) @ np.array([[1, 0, .5], [0, 1, .5], [0, 0, .5]])
+    for M, n in ((mC, 4), (tI, 16)):
+        drv = _driver(LYSO, adaptive_relock=True)
+        _relock(drv, M, np.random.default_rng(6))
+        e = drv.extra[0]
+        assert len(e["ops"]) == n and e["laue"].endswith("(cell basis)"), (n, e["laue"], len(e["ops"]))
+        assert sd.same_lattice(e["Mc"], M) and drv._metric_fits(_G(e["Mc"]), e["ops"])
+        assert e["nth"] == sd.theoretical_unique(e["Mc"], drv.dmin, e["ops"])
+
+
+def test_an_extras_class_is_chosen_in_its_own_setting():
+    """A hexagonal extra at gamma 60 is 6/mmm (ede1403: 2/m_uac), its basis moved to the setting 6/mmm
+    assumes; a tetragonal extra under an mmm primary is 4/mmm (ede1403: mmm), 4-fold in c."""
+    drv = _driver(LYSO, adaptive_relock=True)
+    _relock(drv, _cell(60, 60, 90, 90, 90, 60), np.random.default_rng(7))
+    e = drv.extra[0]
+    assert e["laue"] == "6/mmm" and drv._metric_fits(_G(e["Mc"]), sd.laue_ops("6/mmm")), e["laue"]
+    assert abs(abs(np.linalg.det(e["Mc"])) - abs(np.linalg.det(_cell(60, 60, 90, 90, 90, 60)))) < 1e-6
+    drv = _driver(cell_to_Ar(40.0, 60.0, 80.0, 90, 90, 90), laue="mmm", adaptive_relock=True)
+    _relock(drv, cell_to_Ar(38.0, 79.0, 79.0, 90, 90, 90), np.random.default_rng(8))
+    e = drv.extra[0]
+    assert e["laue"] == "4/mmm" and drv._metric_fits(_G(e["Mc"]), sd.laue_ops("4/mmm")), e["laue"]
+    assert abs(np.linalg.norm(e["Mc"][:, 2]) - 38.0) < 1e-6, np.linalg.norm(e["Mc"], axis=0)
+
+
+def test_a_relative_is_dropped_only_against_an_active_cell_on_the_frame():
+    """Cells A and B active; a frame showing A and B with c doubled (no B) keeps B2's vote (ede1403: 0)."""
+    drv = _driver(LYSO)
+    A = np.diag([50., 60., 70.]); B = np.diag([45., 62., 90.]); B2 = np.diag([45., 62., 180.])
+    assert len(drv._relock_votes([A, B2], [A, B])) == 1
+    assert len(drv._relock_votes([B, B2], [A, B])) == 0          # the alias case is still dropped
+
+
+def test_a_sheared_extra_is_named_in_the_basis_it_is_moved_to():
+    """name_point_group conjugated each op the reverse way, so the class it named held in M @ inv(T)
+    while _extra_class moved the cell to M @ T (Glint-PR's review). Sheared hexagonal and tetragonal
+    cells in basis (a, b, c + a), where T is not its own inverse."""
+    drv = _driver(LYSO)
+    shear = np.array([[1, 0, 1], [0, 1, 0], [0, 0, 1]])
+    for M, want in ((_cell(60, 60, 90, 90, 90, 60) @ shear, "6/mmm"),
+                    (cell_to_Ar(79.0, 79.0, 38.0, 90, 90, 90) @ shear, "4/mmm")):
+        P = sd.lattice_point_group(M, drv.EXTRA_METRIC_TOL)
+        name, T = sd.name_point_group(P, drv.EXTRA_FALLBACK)
+        assert name == want and drv._metric_fits(_G(M @ T), sd.laue_ops(name)), (want, name, T)
+
+
+def test_a_lattice_point_group_is_closed():
+    """Near the edge of the per-element tolerance the passing operators were not a group: a relock onto
+    50/50.457/50.284, 90.43/89.46/89.03 gave 16 non-closed ones (Glint-PR's review), used as merge ops."""
+    rng = np.random.default_rng(0)
+    cells = [(50, 50.457, 50.284, 90.43, 89.46, 89.03)] + [
+        tuple(50 * (1 + rng.uniform(-0.02, 0.02, 3))) + tuple(90 * (1 + rng.uniform(-0.02, 0.02, 3)))
+        for _ in range(300)]
+    bad = []
+    for c in cells:
+        P = [np.asarray(p, int) for p in sd.lattice_point_group(cell_to_Ar(*c), sd.StreamDriver.EXTRA_METRIC_TOL)]
+        codes = {p.tobytes() for p in P}
+        if not all((a @ b).tobytes() in codes for a in P for b in P) or len(P) not in sd._HOLOHEDRY_BY_ORDER:
+            bad.append((c, len(P)))
+    assert not bad, (len(bad), bad[:3])
+
+
+TESTS = (test_a_relocked_cell_the_class_does_not_fit_is_merged_under_its_own_class,
+         test_a_relocked_cell_the_class_fits_still_inherits_it,
+         test_unrescued_primary_misses_do_not_block_a_new_cells_relock,
+         test_relock_votes_drop_active_cells_and_their_index_two_relatives,
+         test_an_anisotropic_extra_does_not_inherit_a_class_it_does_not_fit,
+         test_the_chunk_stamp_follows_the_header_holohedry_not_the_merge_class,
+         test_a_doubled_axis_sample_can_relock,
+         test_an_extras_frames_land_in_settings_its_own_class_merges,
+         test_an_extras_own_low_class_reaches_the_known_cell_engine,
+         test_a_primitive_rhombohedral_extra_merges_under_its_class,
+         test_explicit_ops_keep_the_operators_but_the_stamp_is_tested,
+         test_a_centered_extra_in_a_primitive_basis_keeps_its_lattice_symmetry,
+         test_an_extras_class_is_chosen_in_its_own_setting,
+         test_a_relative_is_dropped_only_against_an_active_cell_on_the_frame,
+         test_a_sheared_extra_is_named_in_the_basis_it_is_moved_to,
+         test_a_lattice_point_group_is_closed)
+
+if __name__ == "__main__":
+    ok = 0
+    for t in TESTS:
+        try:
+            t(); ok += 1; print(f"PASS  {t.__name__}")
+        except Exception as e:
+            print(f"FAIL  {t.__name__}: {type(e).__name__}: {e}")
+    print(f"{ok}/{len(TESTS)} passed")
+    raise SystemExit(0 if ok == len(TESTS) else 1)

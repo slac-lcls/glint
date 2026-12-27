@@ -333,8 +333,12 @@ def test_relock_extras_inherit_the_ops_and_standardize_under_the_driver_class():
         drv4 = _relock_driver(TET, new_cell)
         drv4._watchdog(_fill_lattice_frames(drv4, new_cell, np.random.default_rng(6)))
         assert drv4.n_relock == 1 and any(c[1] == "4/mmm" for c in calls), (drv4.n_relock, calls)
-        assert _same_ops(drv4.extra[0]["acc"].ops, laue_ops_4mmm())
-        assert drv4.extra[0]["nth"] == theoretical_unique(drv4.extra[0]["Mc"], DMIN, laue_ops_4mmm())
+        # ...but 4/mmm does not fit a 50/30/32 cell's metric, so its extra is merged under the largest
+        # class its own metric fits (mmm) instead of co-merging reflections of different |q|
+        # (adversarial review, see test_streamdriver_review_fixes.py); a cell the class DOES fit
+        # inherits it, as asserted above.
+        assert _same_ops(drv4.extra[0]["acc"].ops, laue_ops("mmm"))
+        assert drv4.extra[0]["nth"] == theoretical_unique(drv4.extra[0]["Mc"], DMIN, laue_ops("mmm"))
     finally:
         sd.standardize_axes = real
 

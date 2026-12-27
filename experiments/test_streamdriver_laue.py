@@ -680,6 +680,55 @@ def test_pseudo_symmetry_is_not_exempted_from_the_ambiguity_refusal():
     assert sd._rebase_like(cell_to_Ar(50.1, 30.0, 49.9, 90, 100.0, 90), equal_axes) is not None
 
 
+def test_consensus_cell_gets_the_monoclinic_2fold_in_the_class_column():
+    """A voted (blind / relock) monoclinic cell arrives length-ordered from the reduction, so its 2-fold
+    sits wherever its length puts it, while 2/m_uab folds about column b. _standardize_consensus moves
+    the 2-fold into the column the class names, by a cyclic shift (handedness kept); a user-supplied
+    cell, explicit ops, and every non-monoclinic class are untouched (Copilot review of glint#186)."""
+    from glint.lattice import monoclinic_unique_axis, place_monoclinic_unique_axis
+    ref = cell_to_Ar(50.0, 30.0, 32.0, 90, 100.0, 90)            # b-unique: alpha = gamma = 90
+    assert monoclinic_unique_axis(ref) == 1
+    length_ordered = ref[:, np.argsort(np.linalg.norm(ref, axis=0), kind="stable")]   # what a vote hands over
+    assert monoclinic_unique_axis(length_ordered) == 0, "fixture: the 2-fold must start outside b"
+    for laue, slot in (("2/m", 1), ("2/m_uab", 1), ("2/m_uaa", 0), ("2/m_uac", 2)):
+        d = _driver(ref, laue=laue)
+        for perm in ([0, 1, 2], [1, 2, 0], [2, 0, 1], [0, 2, 1]):
+            Mp = length_ordered[:, perm]
+            out = d._standardize_consensus(Mp)
+            assert monoclinic_unique_axis(out) == slot, (laue, perm)
+            assert np.isclose(np.linalg.norm(out[:, slot]), 30.0), (laue, perm)
+            assert np.sign(np.linalg.det(out)) == np.sign(np.linalg.det(Mp)), (laue, perm)
+            assert _same_M(d._standardize_consensus(out), out), (laue, perm)       # idempotent
+        assert _same_M(d._standardize(length_ordered), length_ordered)            # frames: unchanged
+    # pseudo-orthorhombic beta (Copilot review of glint#301): every axis is within 2 degrees of
+    # perpendicular, but the 2-fold is still the clearly best one and must be placed
+    d = _driver(ref, laue="2/m_uab")
+    for beta in (90.5, 91.0, 92.0):
+        Mb = cell_to_Ar(50.0, 30.0, 32.0, 90, beta, 90)
+        Mb = Mb[:, np.argsort(np.linalg.norm(Mb, axis=0), kind="stable")]
+        assert monoclinic_unique_axis(Mb) == 0, beta
+        assert monoclinic_unique_axis(d._standardize_consensus(Mb)) == 1, beta
+    # beta within the margin of 90: no choice to make -> refused, with a warning, left as handed in
+    Mt = cell_to_Ar(50.0, 30.0, 32.0, 90, 90.2, 90)
+    Mt = Mt[:, np.argsort(np.linalg.norm(Mt, axis=0), kind="stable")]
+    assert monoclinic_unique_axis(Mt) is None
+    import warnings as _w
+    with _w.catch_warnings(record=True) as caught:
+        _w.simplefilter("always")
+        assert _same_M(d._standardize_consensus(Mt), Mt)
+    assert any("2-fold cannot be located" in str(c.message) for c in caught), [str(c.message) for c in caught]
+    # no single perpendicular axis -> nothing to place
+    tri = cell_to_Ar(50.0, 30.0, 32.0, 95, 100, 105)
+    assert monoclinic_unique_axis(tri) is None and _same_M(place_monoclinic_unique_axis(tri, "2/m_uab"), tri)
+    assert monoclinic_unique_axis(ORTHO) is None
+    # explicit ops: the label is a reporting label only, so nothing moves
+    d_ops = _driver(ref, laue="2/m_uab", ops=laue_ops("2/m_uab"))
+    assert _same_M(d_ops._standardize_consensus(length_ordered), length_ordered)
+    # other classes: place_monoclinic_unique_axis is the identity
+    assert _same_M(place_monoclinic_unique_axis(length_ordered, "-1"), length_ordered)
+    assert _same_M(place_monoclinic_unique_axis(length_ordered, "mmm"), length_ordered)
+
+
 if __name__ == "__main__":
     tests = (test_orthorhombic_set_merges_differently_under_mmm_and_the_default,
              test_default_path_is_bit_identical_to_a_direct_4mmm_accumulator,
@@ -697,7 +746,8 @@ if __name__ == "__main__":
              test_rebase_like_recovers_the_reference_setting_from_a_general_integer_basis,
              test_blind_candidates_are_rebased_into_the_reference_setting,
              test_rebase_refuses_a_setting_only_the_frames_noise_can_choose,
-             test_pseudo_symmetry_is_not_exempted_from_the_ambiguity_refusal)
+             test_pseudo_symmetry_is_not_exempted_from_the_ambiguity_refusal,
+             test_consensus_cell_gets_the_monoclinic_2fold_in_the_class_column)
     ok = 0
     for t in tests:
         try:

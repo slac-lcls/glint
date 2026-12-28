@@ -159,17 +159,35 @@ def test_the_chunk_stamp_follows_the_header_holohedry_not_the_merge_class():
     assert (st.get("lattice_type"), st.get("centering")) == ("orthorhombic", "P"), st
 
 
-def test_a_doubled_axis_sample_can_relock():
-    """(e) An index-2 relative votes when no active cell appears among that frame's candidates: a genuine
-    new sample with a doubled axis used to be dropped from every vote and could never relock."""
+def test_a_doubled_axis_relative_does_not_relock_by_default():
+    """Strict default (28 Dec 2026): an index-2 relative of the active cell never votes, even on frames
+    whose candidates do not include the active cell, so a supercell with 3+ votes does not relock. Under
+    the #306 rule a planted doubled-axis supercell relocked when one real frame already voted for it."""
     doubled = LYSO @ np.diag([1.0, 1.0, 2.0])
     drv = _driver(LYSO, adaptive_relock=True)
+    assert drv._relock_votes([doubled], drv._all_cells()) == []
+    assert drv._relock_votes([LYSO, doubled], drv._all_cells()) == []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _relock(drv, doubled, np.random.default_rng(8), n=5)
+    assert drv.n_relock == 0, (drv.n_relock, drv._watch.leaders()[1:])
+    halved = LYSO @ np.diag([0.5, 1.0, 1.0])                     # a sub-cell is a relative too
+    assert drv._relock_votes([halved], drv._all_cells()) == []
+
+
+def test_a_doubled_axis_sample_can_relock_with_the_opt_in():
+    """(e) relock_votes_lone_relatives=True restores #306's rule: an index-2 relative votes when no active
+    cell appears among that frame's candidates, so a genuine doubled-axis sample can relock."""
+    doubled = LYSO @ np.diag([1.0, 1.0, 2.0])
+    drv = _driver(LYSO, adaptive_relock=True)
+    drv.relock_votes_lone_relatives = True
     assert len(drv._relock_votes([doubled], drv._all_cells())) == 1
     assert len(drv._relock_votes([LYSO, doubled], drv._all_cells())) == 0   # the active cell's own alias
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         _relock(drv, doubled, np.random.default_rng(8))
     assert drv.n_relock == 1, (drv.n_relock, drv._watch.leaders()[1:])
+    assert sd.StreamDriver.relock_votes_lone_relatives is False      # the instance flag did not leak
 
 
 def test_an_extras_frames_land_in_settings_its_own_class_merges():
@@ -274,7 +292,9 @@ def test_a_centered_extra_in_a_primitive_basis_keeps_its_lattice_symmetry():
     its full 4/mmm group; no axis-aligned class represents either, and ede1403 gave both -1. They now
     merge under their lattice's group in their own basis."""
     mC = _cell(60, 90, 70, 90, 105, 90) @ np.array([[.5, .5, 0], [.5, -.5, 0], [0, 0, 1]])
-    tI = cell_to_Ar(79, 79, 38, 90, 90, 90) @ np.array([[1, 0, .5], [0, 1, .5], [0, 0, .5]])
+    # 60/60/100, not 79/79/38: a body-centred cell of the primary's own metric is its index-2 sub-cell,
+    # which the strict relock vote (28 Dec 2026) never lets vote; this test is about the extra's class
+    tI = cell_to_Ar(60, 60, 100, 90, 90, 90) @ np.array([[1, 0, .5], [0, 1, .5], [0, 0, .5]])
     for M, n in ((mC, 4), (tI, 16)):
         drv = _driver(LYSO, adaptive_relock=True)
         _relock(drv, M, np.random.default_rng(6))
@@ -300,9 +320,14 @@ def test_an_extras_class_is_chosen_in_its_own_setting():
 
 
 def test_a_relative_is_dropped_only_against_an_active_cell_on_the_frame():
-    """Cells A and B active; a frame showing A and B with c doubled (no B) keeps B2's vote (ede1403: 0)."""
+    """With the opt-in: cells A and B active; a frame showing A and B with c doubled (no B) keeps B2's vote
+    (ede1403: 0). By default B2 is dropped on both frames."""
     drv = _driver(LYSO)
     A = np.diag([50., 60., 70.]); B = np.diag([45., 62., 90.]); B2 = np.diag([45., 62., 180.])
+    assert len(drv._relock_votes([A, B2], [A, B])) == 0
+    assert len(drv._relock_votes([B, B2], [A, B])) == 0
+    assert len(sd.StreamDriver._relock_votes(None, [A, B2], [A, B])) == 0   # unbound call: the default
+    drv.relock_votes_lone_relatives = True
     assert len(drv._relock_votes([A, B2], [A, B])) == 1
     assert len(drv._relock_votes([B, B2], [A, B])) == 0          # the alias case is still dropped
 
@@ -342,7 +367,8 @@ TESTS = (test_a_relocked_cell_the_class_does_not_fit_is_merged_under_its_own_cla
          test_relock_votes_drop_active_cells_and_their_index_two_relatives,
          test_an_anisotropic_extra_does_not_inherit_a_class_it_does_not_fit,
          test_the_chunk_stamp_follows_the_header_holohedry_not_the_merge_class,
-         test_a_doubled_axis_sample_can_relock,
+         test_a_doubled_axis_relative_does_not_relock_by_default,
+         test_a_doubled_axis_sample_can_relock_with_the_opt_in,
          test_an_extras_frames_land_in_settings_its_own_class_merges,
          test_an_extras_own_low_class_reaches_the_known_cell_engine,
          test_a_primitive_rhombohedral_extra_merges_under_its_class,

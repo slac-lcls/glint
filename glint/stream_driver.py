@@ -3222,27 +3222,39 @@ class StreamDriver:
             sym.update(lattice_type="triclinic", centering="P")
         return ops, laue, sym, Mb
 
+    # Opt-in (class attribute, not a constructor option): let an index-2 relative of an active cell vote
+    # when no active cell appears among that frame's candidates. Off by default since 28 Dec 2026: a
+    # planted doubled-axis supercell relocked under the opt-in rule when one real frame already voted for
+    # it, and sparse frames can hold near-relatives of the primary that fit neither cell above chance;
+    # dropping every relative relocked neither. The cost: a genuine new sample whose cell is an index-2
+    # relative of an active cell cannot relock while this is off.
+    relock_votes_lone_relatives = False
+
     def _relock_votes(self, cands, cells):
         """The candidates a missed frame may vote for in the relock histogram: never an active cell, and
-        not an index-2 sub- or super-cell of one when that frame's candidates also include the active
-        cell itself. A vote for an active cell can never relock (the verdict is discarded when it is
-        one), but it used to stay in the histogram until the next relock, so a long run's unrescued
-        primary misses built a lead a new sample's cell had to out-vote first -- with primary misses
-        arriving faster than the new cell's frames, never. An index-2 relative riding on a frame the
-        active cell also explains is the active cell's own alias (a doubled axis indexes the same
-        peaks) and would lead the histogram on those frames alone; a relative on a frame where no
-        active cell appears is evidence for a genuine doubled-axis sample, and votes."""
+        never an index-2 sub- or super-cell of one. A vote for an active cell can never relock (the verdict
+        is discarded when it is one), but it used to stay in the histogram until the next relock, so a long
+        run's unrescued primary misses built a lead a new sample's cell had to out-vote first -- with
+        primary misses arriving faster than the new cell's frames, never. An index-2 relative is the active
+        cell's alias when it rides on a frame the active cell also explains (a doubled axis indexes the same
+        peaks), and on sparse frames the blind search builds near-relatives from the sample's own spacings
+        without fitting either cell; both would lead the histogram toward a cell no frame supports.
+        With relock_votes_lone_relatives=True, a relative votes when no active cell appears among that
+        frame's candidates (the rule glint#306 shipped), so a genuine doubled-axis sample can relock."""
         from glint.alias_fold import _is_relative
         cands = [np.asarray(c, float) for c in cands]
-        # only the active cells that appear on THIS frame: with A and B active, a frame showing A and a
-        # doubled B (no B) is not B's alias, and its relative votes (Copilot on glint#306)
-        here = [Mk for Mk in cells if any(same_lattice(c, Mk) for c in cands)]
+        if self is not None and getattr(self, "relock_votes_lone_relatives", False):
+            # only the active cells that appear on THIS frame: with A and B active, a frame showing A and a
+            # doubled B (no B) is not B's alias, and its relative votes (Copilot on glint#306)
+            near = [Mk for Mk in cells if any(same_lattice(c, Mk) for c in cands)]
+        else:
+            near = list(cells)
         out = []
         for c in cands:
             if any(same_lattice(c, Mk) for Mk in cells):
                 continue
             dc = abs(np.linalg.det(c))
-            if any(_is_relative(Mk, abs(np.linalg.det(Mk)), c, dc, 2, 0.10) for Mk in here):
+            if any(_is_relative(Mk, abs(np.linalg.det(Mk)), c, dc, 2, 0.10) for Mk in near):
                 continue
             out.append(c)
         return out

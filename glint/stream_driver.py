@@ -3242,7 +3242,9 @@ class StreamDriver:
     #       is taken only when Delta > tau(n_peaks) (relock_evidence_tau). A supercell R votes when it
     #       explains clearly more peaks than A; a subcell R votes when it explains nearly all of A's. Costs
     #       one known-cell fit per relative and per related active cell on frames that hold a relative.
-    #       Without the frame's peaks or a known-cell search it falls back to "strict".
+    #       Without the frame's peaks or a known-cell search it falls back to "strict", warned once and
+    #       counted per frame (stats()["n_relock_evidence_fallback"]); a fit that raises is counted
+    #       (n_relock_evidence_errors) and its relative dropped as under "strict".
     #   "strict": no relative ever votes.
     #   "lone": a relative votes when no active cell appears among that frame's candidates.
     relock_relative_rule = "evidence"
@@ -3275,15 +3277,52 @@ class StreamDriver:
                 and getattr(self, "_known_index", None) is not None)
         nA = {}
         out = []
+        fell_back = False
         for c in cands:
             if any(same_lattice(c, Mk) for Mk in cells):
                 continue
             dc = abs(np.linalg.det(c))
             rel = [k for k, Mk in enumerate(near) if _is_relative(Mk, abs(np.linalg.det(Mk)), c, dc, 2, 0.10)]
-            if rel and not (evid and self._relative_backed(q, c, dc, [near[k] for k in rel], nA, rel)):
-                continue
+            if rel:
+                if not evid:
+                    fell_back = fell_back or rule == "evidence"
+                    continue
+                if not self._relative_backed_guarded(q, c, dc, [near[k] for k in rel], nA, rel):
+                    continue
             out.append(c)
+        if fell_back:
+            self._evidence_fallback(q)
         return out
+
+    def _evidence_fallback(self, q):
+        """A frame whose relative the "evidence" rule could not test, so "strict" dropped it: counted in
+        stats()['n_relock_evidence_fallback'] and warned once per driver, naming what was missing."""
+        self.n_relock_evidence_fallback = getattr(self, "n_relock_evidence_fallback", 0) + 1
+        if getattr(self, "_evidence_fallback_warned", False):
+            return
+        self._evidence_fallback_warned = True
+        if getattr(self, "_known_index", None) is None:
+            why = "there is no known-cell search (torch is not available)"
+        elif getattr(self, "relock_evidence_tau", None) is None:
+            why = "relock_evidence_tau is None"
+        else:
+            why = "the frame's peaks were not passed"
+        warnings.warn(f'relock_relative_rule "evidence" cannot run because {why}: index-2 relatives are '
+                      f'dropped as under "strict" (counted in stats()["n_relock_evidence_fallback"])',
+                      RuntimeWarning, stacklevel=3)
+
+    def _relative_backed_guarded(self, q, c, dc, rel_cells, nA, keys):
+        """_relative_backed, with a raising known-cell search counted (n_relock_evidence_errors), warned,
+        and read as "not backed", so the relative is dropped as under "strict" and the flush batch survives,
+        as the blind fan-out is guarded."""
+        try:
+            return self._relative_backed(q, c, dc, rel_cells, nA, keys)
+        except Exception as exc:
+            self.n_relock_evidence_errors = getattr(self, "n_relock_evidence_errors", 0) + 1
+            warnings.warn(f"relock evidence fit raised ({self.n_relock_evidence_errors} so far): {exc!r} -- "
+                          f'the relative is dropped as under "strict" (see stats()["n_relock_evidence_errors"])',
+                          RuntimeWarning, stacklevel=3)
+            return False
 
     def _evidence_n(self, q, M):
         """Inliers of frame q in cell M after this driver's own known-cell search (B=1); counted."""
@@ -3879,6 +3918,13 @@ class StreamDriver:
             s["n_cells"] = 1 + len(self.extra); s["n_relock"] = self.n_relock
             s["n_rescued"] = self.n_rescued                      # buffered pre-lock misses recovered on relock
             s["n_watchdog_rescued"] = self.n_watchdog_rescued    # same-cell misses the watchdog rescued individually
+            # the relock vote's index-2 relatives (relock_relative_rule): known-cell fits run, relatives they
+            # backed, frames where "evidence" could not run and fell back to "strict", and fits that raised
+            s["relock_relative_rule"] = getattr(self, "relock_relative_rule", "evidence")
+            s["n_relock_evidence_fits"] = getattr(self, "n_relock_evidence_fits", 0)
+            s["n_relock_evidence_kept"] = getattr(self, "n_relock_evidence_kept", 0)
+            s["n_relock_evidence_fallback"] = getattr(self, "n_relock_evidence_fallback", 0)
+            s["n_relock_evidence_errors"] = getattr(self, "n_relock_evidence_errors", 0)
             if self._lock_probe:
                 s["lock_z"] = self.lock_z                        # signal-strength z of the most recent relock
             s["extra_cells"] = [dict(axes=list(np.linalg.norm(e["Mc"], axis=0).round(1)), laue=e.get("laue", self.laue),

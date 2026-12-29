@@ -398,9 +398,52 @@ def test_the_evidence_rule_keeps_a_relative_only_when_the_frame_backs_it():
     assert len(drv._relock_votes([B2], [B], q=q_even)) == 0     # 30 vs 30: the active cell explains it
     assert len(drv._relock_votes([B], [B2], q=q_even)) == 1     # subcell of a wrong supercell primary
     assert len(drv._relock_votes([B], [B2], q=q_odd)) == 0      # the supercell's extra peaks are real
-    assert len(drv._relock_votes([B2], [B])) == 0               # no peaks: falls back to strict
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert len(drv._relock_votes([B2], [B])) == 0           # no peaks: falls back to strict
     assert drv.n_relock_evidence_fits == 8                     # one fit per candidate and per active cell
     assert sd.StreamDriver.relock_evidence_tau == sd.RELOCK_EVIDENCE_TAU
+
+
+def test_the_evidence_rules_fallback_and_failures_are_reported():
+    """When "evidence" cannot run (no known-cell search, or no peaks) the relative is dropped as under
+    "strict", with one warning per driver and a count per frame; a known-cell search that raises is
+    counted, warned and read as not backed. stats() reports the fits, the kept relatives, the fallbacks
+    and the errors."""
+    B = np.diag([45., 62., 90.]); B2 = np.diag([45., 62., 180.])
+    q = np.random.default_rng(0).integers(-6, 7, (30, 3)) @ np.linalg.inv(B2)
+    drv = _driver(LYSO, adaptive_relock=True)
+    drv._known_index = None
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        assert drv._relock_votes([B2], [B], q=q) == []
+        assert drv._relock_votes([B2], [B], q=q) == []
+        assert len(drv._relock_votes([np.diag([40., 50., 60.])], [B], q=q)) == 1   # no relative: no fallback
+    msgs = [str(x.message) for x in w if "cannot run" in str(x.message)]
+    assert len(msgs) == 1 and "known-cell search" in msgs[0], msgs
+    assert drv.n_relock_evidence_fallback == 2
+    drv.relock_relative_rule = "strict"                          # chosen, not a fallback
+    assert drv._relock_votes([B2], [B], q=q) == [] and drv.n_relock_evidence_fallback == 2
+
+    drv = _driver(LYSO, adaptive_relock=True)
+    def boom(qs, M, B=32, **k):
+        raise RuntimeError("dead indexer")
+    drv._known_index = boom
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        kept = drv._relock_votes([B2, np.diag([40., 50., 60.])], [B], q=q)
+    assert len(kept) == 1 and np.allclose(kept[0], np.diag([40., 50., 60.]))
+    assert drv.n_relock_evidence_errors == 1
+    assert any("dead indexer" in str(x.message) for x in w)
+
+    drv._known_index = lambda qs, M, B=32, **k: [np.asarray(M, float) for _ in qs]
+    drv.relock_evidence_tau = (2.0, 0.5)
+    h = np.random.default_rng(1).integers(-6, 7, (30, 3)); h[:, 2] = 2 * h[:, 2] + (np.arange(30) < 15)
+    assert len(drv._relock_votes([B2], [B], q=h @ np.linalg.inv(B2))) == 1
+    s = drv.stats()
+    assert s["relock_relative_rule"] == "evidence"
+    assert (s["n_relock_evidence_fits"], s["n_relock_evidence_kept"]) == (3, 1), s   # the raising fit counts
+    assert (s["n_relock_evidence_fallback"], s["n_relock_evidence_errors"]) == (0, 1), s
 
 
 def test_a_sheared_extra_is_named_in_the_basis_it_is_moved_to():
@@ -451,6 +494,7 @@ TESTS = (test_a_relocked_cell_the_class_does_not_fit_is_merged_under_its_own_cla
          test_a_centered_extra_in_a_primitive_basis_keeps_its_lattice_symmetry,
          test_an_extras_class_is_chosen_in_its_own_setting,
          test_a_relative_is_dropped_only_against_an_active_cell_on_the_frame,
+         test_the_evidence_rules_fallback_and_failures_are_reported,
          test_a_sheared_extra_is_named_in_the_basis_it_is_moved_to,
          test_a_lattice_point_group_is_closed)
 

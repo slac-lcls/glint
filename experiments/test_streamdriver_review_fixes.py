@@ -580,7 +580,7 @@ def test_a_wrong_index_three_subcell_primary_gains_the_true_cell():
 def test_the_primarys_tripled_alias_does_not_vote_when_the_search_misses_the_primary():
     """As the index-2 test above, with c tripled and the driver's real known-cell search (skipped without
     one): the alias does not vote on frames of the primary the search missed, and frames of a genuine
-    tripled-c sample do."""
+    tripled-c sample do. Before index-3 relatives were relatives, the alias voted on all 10 missed frames."""
     drv = _driver(LYSO, adaptive_relock=True, min_inliers=10, min_inlier_frac=0.25)
     if drv._known_index is None:
         print("SKIP  no known-cell search (torch not available)")

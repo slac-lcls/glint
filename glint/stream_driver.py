@@ -64,6 +64,7 @@ from glint.multishot import same_lattice
 from glint.multilattice import deflate_peaks
 from glint.retry_cascade import DEFAULT_NBEST, arm_blind_nbest, arm_known_perframe
 from glint.spurious_meter import HKL_TOL as _SPURIOUS_HKL_TOL
+from glint.primary_check import PRIMARY_CHECK_MODES, PRIMARY_CHECK_TAU, PrimaryCheck, subcell as _subcell
 
 # _inliers' near-integer window on q @ M -- the tolerance THE live gate (_fits) counts peaks at.
 # spurious_meter.HKL_TOL declares itself "== stream_driver._inliers near-integer window"; that
@@ -1530,6 +1531,8 @@ class StreamDriver:
             self.null_floor = tuple(float(v) for v in vals) + (0.0,) * (3 - len(vals))
         self.n_null_floor_refused = 0                   # registrations the floor alone turned down
         self.extra = []; self._watch = None; self.n_relock = 0
+        self._retired = set()                           # active cells no frame may join (primary_check replace)
+        self._pchk = None; self._pchk_due = False; self.primary_check_log = []
         if (self.adaptive_relock or retry_cascade) and not hasattr(self, "_blind_index"):
             try:
                 from glint.glint_fast import index_blind_nbest
@@ -2713,6 +2716,8 @@ class StreamDriver:
         Mcan = self._standardize(M, ref=ref if known_cell and not reference_setting else None, k=cell_id)
         if not retro:
             self._attribute(cell_id, self._idx[i])          # registry: this cell took this frame
+            if cell_id == 0:
+                self._primary_check_frame(self._q[i], Mcan)
         pl_on = getattr(self, "per_lattice", False)
         if (self.double_hit or pl_on) and not retro:        # deflate-and-reindex: a 2nd crystal in this shot?
             q = self._q[i]
@@ -2997,6 +3002,8 @@ class StreamDriver:
         for k, Mk in enumerate(self._all_cells()):
             if not still:
                 break
+            if k in self._retired:
+                continue
 
             def gate(M, q, Mk=Mk):
                 return abs(np.linalg.det(M)) >= 1.0 and self._fits(q, M) and same_lattice(M, Mk)
@@ -3039,7 +3046,10 @@ class StreamDriver:
         qs = [self._q[i] for i in slots]
         cells = self._all_cells()
         fits = []                                              # fits[k][j] = (M or None, n_inliers) for cell k, slot j
-        for Mk in cells:
+        for k, Mk in enumerate(cells):
+            if k in self._retired:                             # a retired cell takes no frame
+                fits.append([(None, 0)] * len(slots))
+                continue
             Ms = rgb.index_fused(qs, Mk, B=max(len(qs), 1), **self._depth_kw(), **self._kc_kw(Mk))
             row = []
             for i, M in zip(slots, Ms):
@@ -3378,6 +3388,131 @@ class StreamDriver:
         self.n_relock_evidence_kept = getattr(self, "n_relock_evidence_kept", 0) + 1
         return True
 
+    def _append_cell(self, Mn, source, lock_z=None):
+        """Make Mn a new active cell (an extra) and count it as a relock. Returns (its id, Mn in its setting)."""
+        k_new = len(self.extra) + 1
+        ops_e, laue_e, sym_e, Mn = self._extra_class(Mn)     # Mn in the setting its class assumes
+        if not self._ops_explicit:                              # its frames are standardized by its own class
+            Mn = standardize_axes(Mn, laue=laue_e, centering=sym_e.get("centering"))   # (_cell_sym); so is it
+        self.extra.append(dict(Mc=Mn, grid=HKLGrid(Mn, self.dmin, gpu=self.gpu, panels=self.panels,
+                                                   clen_m=self.clen_m, wavelength_A=self.wavelength_A,
+                                                   ),
+                               nth=theoretical_unique(Mn, self.dmin, ops_e),
+                               acc=MergeAccumulator(self.snr_bins, ops_e), lock_z=lock_z,
+                               ops=ops_e, laue=laue_e, stream_symmetry=sym_e,
+                               name=self._cell_name(Mn, k_new)))
+        self.n_relock += 1
+        self._register_cell(k_new, Mn, source, lock_z=lock_z)
+        if self._events_on:
+            self._emit_relock(k_new, source, lock_z)
+        return k_new, Mn
+
+    # The primary subcell check (class attributes, not constructor options): is the primary an index-2
+    # supercell of the crystal's true cell? See glint/primary_check.py. It scores the primary's accepted
+    # frames as they are merged, screens a window of them every so often, and confirms a firing with a
+    # known-cell refit of the subcell on that window. A confirmed firing has two readings the data cannot
+    # tell apart: a wrong index-2 supercell lock, or a right cell whose odd reflections are too weak to find.
+    #   "report" (default): warn, and record it in stats()["primary_check"] and the event stream.
+    #   "replace": also make the subcell an active cell and retire the primary, so new frames merge under
+    #       the subcell (frames already merged stay in the primary's merge). Needs adaptive_relock. Only when
+    #       exactly one subcell fired; with more than one it reports.
+    #   "off": no check.
+    primary_check = "report"
+    primary_check_tau = PRIMARY_CHECK_TAU
+    _pchk = None; _pchk_due = False; _retired = frozenset(); primary_check_log = ()   # set per driver in __init__
+
+    def _primary_check_mode(self):
+        mode = getattr(self, "primary_check", "report")
+        if mode not in PRIMARY_CHECK_MODES:
+            raise ValueError(f"primary_check {mode!r}: expected one of {PRIMARY_CHECK_MODES}")
+        if mode == "replace" and not self.adaptive_relock:
+            raise ValueError("primary_check='replace' needs adaptive_relock=True: the subcell becomes an active "
+                             "cell and the primary is retired")
+        return mode
+
+    def _primary_check_frame(self, q, M):
+        """One accepted frame of the primary, in the merge setting, into the check's window."""
+        if q is None or 0 in self._retired or self._primary_check_mode() == "off" or self._pchk == "done":
+            return
+        if self._pchk is None:
+            nf = getattr(self, "null_floor", None) or NULL_FLOOR_CXIDB17
+            cen = (self._cell_sym(0)[2] or "P")
+            self._pchk = PrimaryCheck(self.Mc, tau=self.primary_check_tau,
+                                      floors=(self.min_inliers, self.min_inlier_frac, nf), centering=cen)
+        if self._pchk.add(q, M):
+            self._pchk_due = True
+
+    def _primary_check_stats(self):
+        pc = self._pchk
+        out = dict(mode=getattr(self, "primary_check", "report"), retired=sorted(self._retired),
+                   fired=[dict(parity=r["parity"], screen=r["screen"], confirm=r["confirm"],
+                               confirmed=r["confirmed"], action=r.get("action"),
+                               subcell=np.sort(np.linalg.norm(r["subcell"], axis=0)).round(2).tolist())
+                          for r in self.primary_check_log])
+        if isinstance(pc, PrimaryCheck):
+            out.update(frames=pc.n_seen, checks=pc.n_checks, abstain_basis=pc.n_abstain_basis)
+        return out
+
+    def _primary_check_run(self):
+        """Screen the window; confirm what fires; report, and replace when asked and only one subcell fired."""
+        self._pchk_due = False
+        pc = self._pchk
+        if not isinstance(pc, PrimaryCheck):
+            return
+        fired = pc.screen()
+        if not fired:
+            return
+        mode = self._primary_check_mode()
+        if getattr(self, "_known_index", None) is None:       # the screen alone is never acted on
+            return
+        qs = [w[0] for w in pc.win]
+        confirmed = []
+        for j, sb, dec in fired:
+            nS = np.zeros((len(qs), len(pc.orbits[j])), int)
+            for m, v in enumerate(pc.orbits[j]):
+                Ms = self._known_index(qs, _subcell(pc.P, v), B=max(len(qs), 1))
+                for t, (q, Mo) in enumerate(zip(qs, Ms)):
+                    nS[t, m] = 0 if Mo is None else self._inliers(q, Mo)
+            best = nS.max(1)
+            ok, sb2, dec2 = pc.fires([pc.verdict(npk, n_p, n_p - b) for (_, npk, n_p, _), b in zip(pc.win, best)])
+            v = pc.orbits[j][int(np.argmax(nS.sum(0)))]
+            rec = dict(at=self.n_pushed, parity=v, screen=(sb, dec), confirm=(sb2, dec2), confirmed=bool(ok),
+                       subcell=_subcell(pc.P, v))
+            self.primary_check_log = list(self.primary_check_log) + [rec]
+            if ok:
+                confirmed.append(rec)
+        if not confirmed:
+            return
+        act = ("replace" if mode == "replace" and len(fired) == 1 and len(confirmed) == 1
+               else "report")
+        cellP = np.linalg.norm(pc.P, axis=0).round(2).tolist()
+        for rec in confirmed:
+            cellS = np.sort(np.linalg.norm(rec["subcell"], axis=0)).round(2).tolist()
+            what = {"replace": "the subcell is now an active cell and the primary is retired; frames already "
+                               "merged stay in the primary's merge",
+                    "report": ("more than one subcell fired, so it is reported only, never replaced"
+                               if mode == "replace" else
+                               "reported only (primary_check='replace' merges new frames under the subcell)")}[act]
+            warnings.warn(f"primary cell {cellP}: {rec['screen'][0]} of {rec['screen'][1]} decisive recent frames "
+                          f"back its index-2 subcell {cellS} (parity {rec['parity']}), and a refit of the subcell "
+                          f"backs it on {rec['confirm'][0]} of {rec['confirm'][1]}. Either the primary is a wrong "
+                          f"index-2 supercell lock, or it is right and its odd reflections are too weak to find; "
+                          f"these frames cannot tell the two apart. The check covers index-2 subcells only. "
+                          f"{what[0].upper()}{what[1:]}.", RuntimeWarning, stacklevel=2)
+            rec["action"] = act
+            if self._events_on:
+                ev = max(self._idx[:self._n]) if self._n > 0 else max(self.n_pushed - 1, 0)
+                e = self._event_base(ev, "primary_check", 0)
+                e.update(parity=list(rec["parity"]), screen=list(rec["screen"]), confirm=list(rec["confirm"]),
+                         action=act, subcell=cellS)
+                self._emit(e)
+        if self.registry:
+            self.registry[0]["primary_check"] = [dict(parity=r["parity"], action=r["action"]) for r in confirmed]
+        if act == "replace":
+            k, _ = self._append_cell(confirmed[0]["subcell"], "primary_check")
+            self._retired = set(self._retired) | {0}
+        self._pchk = "done"
+
     def _rescue_matrix(self, q, M, Mk, grid, k=0):
         """A blind candidate as a registration of active cell Mk: (matrix, reference_setting), or
         (None, False) when it is not one. Same gates as `_cascade_accept`, and where the reference
@@ -3443,6 +3578,8 @@ class StreamDriver:
                 A candidate that cannot be put in that cell's reference setting is not a match:
                 leave N-best and the known-cell arm free to try the next registration."""
                 for k, Mk in enumerate(cells):
+                    if k in self._retired:
+                        continue
                     grid, _ = self._cell_sink(k)
                     checked, reference_setting = self._rescue_matrix(q, c, Mk, grid, k)
                     if checked is not None:
@@ -3462,6 +3599,8 @@ class StreamDriver:
             if M is None and self._known_perframe is not None:
                 arm = "known_perframe"                       # arm 2: PER-FRAME known-cell registration
                 for k, Mk in enumerate(cells):
+                    if k in self._retired:
+                        continue
                     M = arm_known_perframe(q, Mk, lambda c, Mk=Mk: self._cascade_accept(q, c, Mk),
                                            self._known_perframe)
                     if M is not None:
@@ -3613,6 +3752,8 @@ class StreamDriver:
             for c, _ in nb:
                 c = np.asarray(c, float)
                 for k, Mk in enumerate(cells):
+                    if k in self._retired:
+                        continue
                     grid, acc = self._cell_sink(k)
                     checked, reference_setting = self._rescue_matrix(q, c, Mk, grid, k)
                     if checked is not None:
@@ -3702,21 +3843,7 @@ class StreamDriver:
             self.lock_z = lock_z
             if self._lock_min_z is not None and lock_z < self._lock_min_z:
                 return
-        k_new = len(self.extra) + 1
-        ops_e, laue_e, sym_e, Mn = self._extra_class(Mn)     # Mn in the setting its class assumes
-        if not self._ops_explicit:                              # its frames are standardized by its own class
-            Mn = standardize_axes(Mn, laue=laue_e, centering=sym_e.get("centering"))   # (_cell_sym); so is it
-        self.extra.append(dict(Mc=Mn, grid=HKLGrid(Mn, self.dmin, gpu=self.gpu, panels=self.panels,
-                                                   clen_m=self.clen_m, wavelength_A=self.wavelength_A,
-                                                   ),
-                               nth=theoretical_unique(Mn, self.dmin, ops_e),
-                               acc=MergeAccumulator(self.snr_bins, ops_e), lock_z=lock_z,
-                               ops=ops_e, laue=laue_e, stream_symmetry=sym_e,
-                               name=self._cell_name(Mn, k_new)))
-        self.n_relock += 1
-        self._register_cell(k_new, Mn, "relock", lock_z=lock_z)
-        if self._events_on:
-            self._emit_relock(k_new, "relock", lock_z)
+        k_new, Mn = self._append_cell(Mn, "relock", lock_z)
         if self._missbuf:                                       # retroactive INDEX-ONLY rescue of buffered misses
             # Re-index the buffered pre-lock misses against the newly locked cell Mn with the same
             # q-only fast-path indexer the batch uses (rgb.index_fused: q in, [M or None] out, no
@@ -3809,7 +3936,8 @@ class StreamDriver:
                     self._buffer_misses(remaining)
                 self._watchdog(remaining, cached_nbest)
         elif slots:
-            remaining = self._index_integrate(slots, self.Mc, self.grid, self.acc, gate=True)
+            remaining = (slots if 0 in self._retired
+                         else self._index_integrate(slots, self.Mc, self.grid, self.acc, gate=True))
             for k, e in enumerate(self.extra, 1):               # try each additional active cell in turn
                 if not remaining:
                     break
@@ -3829,6 +3957,8 @@ class StreamDriver:
                     self._buffer_misses(remaining)
                 # hand over the cascade's blind solves so these frames are not indexed a second time
                 self._watchdog(remaining, cached_nbest)
+        if self._pchk_due:                                      # after the batch: a replace must not split it
+            self._primary_check_run()
 
     def _reset_ring(self):
         self._n = 0
@@ -3941,6 +4071,7 @@ class StreamDriver:
             s["stream_out"] = self.stream_out
             s["stream_chunks"] = self._writer.n_chunks
             s["stream_indexed"] = self._writer.n_indexed
+        s["primary_check"] = self._primary_check_stats()
         if self.adaptive_relock:                                # adaptive: report the active cell set
             s["n_cells"] = 1 + len(self.extra); s["n_relock"] = self.n_relock
             s["n_rescued"] = self.n_rescued                      # buffered pre-lock misses recovered on relock

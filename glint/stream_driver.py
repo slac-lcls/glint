@@ -89,8 +89,9 @@ NULL_FLOOR_CXIDB17 = (0.0224, 5.32, 1.211)
 # The relock vote's evidence threshold for an index-2 pair (StreamDriver.relock_evidence_tau): tau(n) = c0 +
 # c1*sqrt(n) on Delta = n_inl(larger cell) - n_inl(smaller cell), both fitted on one frame by the driver's
 # known-cell search. The 99th percentile of Delta between a true cell and each of its index-2 sub- and
-# super-cells on azimuth-scrambled copies of real frames, fitted against sqrt(n_peaks); chance exceeds it on
-# about 1 % of pairs. Re-fit for another detector, peak finder or search depth, as for the floor above.
+# super-cells on azimuth-scrambled copies of real frames, each cell fitted on its own (B=1, laue -1); the
+# per-bin 99th percentile fitted by least squares against sqrt(median n_peaks). Chance exceeds it on about
+# 1 % of pairs. Re-fit for another detector, peak finder or search depth, as for the floor above.
 RELOCK_EVIDENCE_TAU = (0.556, 0.51)
 RELOCK_RELATIVE_RULES = ("evidence", "strict", "lone")
 
@@ -3240,8 +3241,12 @@ class StreamDriver:
     #       live gate's floors (min_inliers, min_inlier_frac, and null_floor, else NULL_FLOOR_CXIDB17), and
     #       the pair is settled by Delta = n_inl(larger) - n_inl(smaller), both fitted here: the larger cell
     #       is taken only when Delta > tau(n_peaks) (relock_evidence_tau). A supercell R votes when it
-    #       explains clearly more peaks than A; a subcell R votes when it explains nearly all of A's. Costs
-    #       one known-cell fit per relative and per related active cell on frames that hold a relative.
+    #       explains clearly more peaks than A; a subcell R votes when it explains nearly all of A's. A is
+    #       counted both by its own fit and in R's orientation (R's index-2 derivatives that are A's
+    #       lattice), because the frame reached the vote by a missed fit of A and a second fit misses it
+    #       again. Costs one known-cell fit (B=1) per relative and per related active cell on frames that
+    #       hold a relative, plus inlier counts on up to 28 index-2 derivatives of R as given and as fitted (no search).
+    #       NULL_FLOOR_CXIDB17 was fitted on one detector and peak finder; set null_floor for another.
     #       Without the frame's peaks or a known-cell search it falls back to "strict", warned once and
     #       counted per frame (stats()["n_relock_evidence_fallback"]); a fit that raises is counted
     #       (n_relock_evidence_errors) and its relative dropped as under "strict".
@@ -3266,6 +3271,11 @@ class StreamDriver:
         rule = "strict" if self is None else getattr(self, "relock_relative_rule", "evidence")
         if rule not in RELOCK_RELATIVE_RULES:
             raise ValueError(f"relock_relative_rule {rule!r}: expected one of {RELOCK_RELATIVE_RULES}")
+        tau = getattr(self, "relock_evidence_tau", None) if rule == "evidence" else None
+        if tau is not None and (np.ndim(tau) != 1 or len(tau) != 2 or not np.all(np.isfinite(tau))):
+            # checked here, outside the fit guard, so a mis-set threshold raises once instead of reading as a
+            # failed fit on every frame and silently turning the rule into "strict"
+            raise ValueError(f"relock_evidence_tau {tau!r}: expected (c0, c1), tau(n) = c0 + c1*sqrt(n)")
         if rule == "lone":
             # only the active cells that appear on THIS frame: with A and B active, a frame showing A and a
             # doubled B (no B) is not B's alias, and its relative votes (Copilot on glint#306)
@@ -3324,28 +3334,43 @@ class StreamDriver:
                           RuntimeWarning, stacklevel=3)
             return False
 
-    def _evidence_n(self, q, M):
-        """Inliers of frame q in cell M after this driver's own known-cell search (B=1); counted."""
+    def _evidence_fit(self, q, M):
+        """(inliers, fitted cell) of frame q in cell M after this driver's own known-cell search (B=1), the
+        cell None when the search finds nothing; counted in n_relock_evidence_fits."""
         self.n_relock_evidence_fits = getattr(self, "n_relock_evidence_fits", 0) + 1
         Mo = self._known_index([q], M, B=1)[0]
-        return 0 if Mo is None else self._inliers(q, Mo)
+        return (0, None) if Mo is None else (self._inliers(q, Mo), Mo)
+
+    def _evidence_n(self, q, M):
+        """Inliers of frame q in cell M after this driver's own known-cell search (B=1); counted."""
+        return self._evidence_fit(q, M)[0]
 
     def _relative_backed(self, q, c, dc, rel_cells, nA, keys):
         """The evidence rule for relative c of the active cells rel_cells on frame q: see
-        relock_relative_rule. nA caches the active cells' counts on this frame (key = index in near)."""
+        relock_relative_rule. nA caches the active cells' search counts on this frame (key = index in near).
+
+        Each active cell A is also counted in the relative's own orientation: the index-2 derivatives of c
+        (as given and as fitted) that are A's lattice. A frame reaches the vote because the search missed
+        A, and asked again it misses A again, while the alias of A fitted in its own orientation explains
+        every peak A does; without this count the alias wins Delta on exactly the frames that vote. The
+        count only ever raises A's, so it makes the larger cell harder to take and the smaller one harder
+        to keep: it never makes a relative vote that would not have voted."""
+        from glint.alias_gate import derivative_lattices
         q = np.asarray(q, float); npk = len(q)
-        nR = self._evidence_n(q, c)
+        nR, Ro = self._evidence_fit(q, c)
         nf = getattr(self, "null_floor", None) or NULL_FLOOR_CXIDB17
         if nR < self.min_inliers or (self.min_inlier_frac and nR < self.min_inlier_frac * npk) \
                 or nR < nf[0] * npk + nf[1] + nf[2] * np.sqrt(npk):
             return False
         c0, c1 = self.relock_evidence_tau
         tau = c0 + c1 * np.sqrt(npk)
+        ders = [D for R in ((c,) if Ro is None else (c, Ro)) for D in derivative_lattices(R, 2)[1:]]
         for k, Mk in zip(keys, rel_cells):
             if k not in nA:
                 nA[k] = self._evidence_n(q, Mk)
+            nAk = max([nA[k]] + [self._inliers(q, D) for D in ders if same_lattice(D, Mk)])
             sup = dc > abs(np.linalg.det(Mk))           # c is the larger cell of the pair
-            delta = (nR - nA[k]) if sup else (nA[k] - nR)
+            delta = (nR - nAk) if sup else (nAk - nR)
             if (delta > tau) != sup:                    # the larger cell wins only when delta > tau
                 return False
         self.n_relock_evidence_kept = getattr(self, "n_relock_evidence_kept", 0) + 1

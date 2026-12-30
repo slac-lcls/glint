@@ -349,7 +349,7 @@ def test_a_centered_extra_in_a_primitive_basis_keeps_its_lattice_symmetry():
     merge under their lattice's group in their own basis."""
     mC = _cell(60, 90, 70, 90, 105, 90) @ np.array([[.5, .5, 0], [.5, -.5, 0], [0, 0, 1]])
     # 60/60/100, not 79/79/38: a body-centred cell of the primary's own metric is its index-2 sub-cell,
-    # which the strict relock vote (28 Dec 2026) never lets vote; this test is about the extra's class
+    # which the relock vote lets vote only when its frame's peaks back it; this test is about the extra's class
     tI = cell_to_Ar(60, 60, 100, 90, 90, 90) @ np.array([[1, 0, .5], [0, 1, .5], [0, 0, .5]])
     for M, n in ((mC, 4), (tI, 16)):
         drv = _driver(LYSO, adaptive_relock=True)
@@ -454,6 +454,69 @@ def test_the_evidence_rules_fallback_and_failures_are_reported():
     assert (s["n_relock_evidence_fallback"], s["n_relock_evidence_errors"]) == (0, 1), s
 
 
+def _ewald_frame(M, rng, n, junk, dmin=2.5, lam=1.3, sig=2e-4):
+    """n reflections of cell M nearest the Ewald sphere in a random orientation, plus `junk` lattice-free
+    peaks on the sphere; returns (q, oriented cell)."""
+    K = 1.0 / lam; Mo = _rot(rng) @ M
+    hm = np.ceil(np.linalg.norm(M, axis=0) / dmin).astype(int)
+    g = np.stack(np.meshgrid(*[np.arange(-m, m + 1) for m in hm], indexing="ij"), -1).reshape(-1, 3)
+    q = g[np.any(g != 0, 1)] @ np.linalg.inv(Mo); q = q[np.linalg.norm(q, axis=1) < 1 / dmin]
+    q = q[np.argsort(np.abs(np.linalg.norm(q + [0, 0, K], axis=1) - K))[:n]] + rng.normal(scale=sig, size=(n, 3))
+    th = np.arccos(1 - rng.uniform(0, 1 - np.cos(2 * np.arcsin(lam / (2 * dmin))), junk))
+    ph = rng.uniform(0, 2 * np.pi, junk)
+    s1 = K * np.c_[np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)] - [0, 0, K]
+    return np.r_[q, s1], Mo
+
+
+def test_the_primarys_alias_does_not_vote_when_the_search_misses_the_primary():
+    """With the driver's real known-cell search (skipped without one): a frame reaches the relock vote
+    because the search missed the active cell, and asked again it misses it again, while the active cell
+    with c doubled, in the frame's orientation, explains every lattice peak. Counting the active cell in
+    the alias's orientation keeps the alias from voting; frames of a genuine doubled-c sample still vote."""
+    drv = _driver(LYSO, adaptive_relock=True, min_inliers=10, min_inlier_frac=0.25)
+    if drv._known_index is None:
+        print("SKIP  no known-cell search (torch not available)")
+        return
+    cells, D2, rng = drv._all_cells(), np.diag([1.0, 1.0, 2.0]), np.random.default_rng(6)
+    al = n_miss = 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        while n_miss < 10:
+            q, Mo = _ewald_frame(LYSO, rng, 15, 15)
+            if not drv._fits(q, Mo):
+                continue
+            r = drv._known_index([q], LYSO, B=1)[0]
+            if r is not None and drv._fits(q, r):
+                continue
+            n_miss += 1; al += len(drv._relock_votes([Mo @ D2], cells, q=q))
+        gen = n_gen = 0
+        while n_gen < 5:
+            q, Mo = _ewald_frame(LYSO @ D2, rng, 30, 10)
+            r = drv._known_index([q], LYSO, B=1)[0]
+            if r is not None and drv._fits(q, r):
+                continue
+            n_gen += 1; gen += len(drv._relock_votes([Mo], cells, q=q))
+    assert al == 0, (al, n_miss)                                 # 81e3571: 3 of these 10 voted
+    assert gen == n_gen, (gen, n_gen)
+
+
+def test_a_mis_set_evidence_threshold_raises():
+    """relock_evidence_tau must be (c0, c1): a single number raised inside the fit guard on every frame and
+    read as a failed fit, so the rule acted as "strict"; it is now refused before any fit."""
+    drv = _exact_known_index(_driver(LYSO))
+    B = np.diag([45., 62., 90.]); B2 = np.diag([45., 62., 180.])
+    q = np.random.default_rng(0).integers(-6, 7, (30, 3)) @ np.linalg.inv(B2)
+    for bad in (3.0, (1.0,), (1.0, np.nan)):
+        drv.relock_evidence_tau = bad
+        try:
+            drv._relock_votes([B2], [B], q=q)
+        except ValueError as e:
+            assert "relock_evidence_tau" in str(e)
+        else:
+            raise AssertionError(f"relock_evidence_tau={bad!r} was accepted")
+    assert getattr(drv, "n_relock_evidence_errors", 0) == 0
+
+
 def test_a_sheared_extra_is_named_in_the_basis_it_is_moved_to():
     """name_point_group conjugated each op the reverse way, so the class it named held in M @ inv(T)
     while _extra_class moved the cell to M @ T (Glint-PR's review). Sheared hexagonal and tetragonal
@@ -503,6 +566,8 @@ TESTS = (test_a_relocked_cell_the_class_does_not_fit_is_merged_under_its_own_cla
          test_an_extras_class_is_chosen_in_its_own_setting,
          test_a_relative_is_dropped_only_against_an_active_cell_on_the_frame,
          test_the_evidence_rules_fallback_and_failures_are_reported,
+         test_the_primarys_alias_does_not_vote_when_the_search_misses_the_primary,
+         test_a_mis_set_evidence_threshold_raises,
          test_a_sheared_extra_is_named_in_the_basis_it_is_moved_to,
          test_a_lattice_point_group_is_closed)
 

@@ -517,6 +517,97 @@ def test_a_mis_set_evidence_threshold_raises():
     assert getattr(drv, "n_relock_evidence_errors", 0) == 0
 
 
+# ---- index-3 relatives (the #310 rule extended) ----------------------------------------------------
+def test_index_three_relatives_are_relatives_too():
+    """An index-3 sub- or super-cell of the active cell is a relative: "strict" drops it, as at index 2, and
+    relock_relative_index = 2 restores the earlier set, where an index-3 relative votes as any cell."""
+    tripled = LYSO @ np.diag([1.0, 1.0, 3.0]); third = LYSO @ np.diag([1.0, 1.0, 1 / 3])
+    drv = _driver(LYSO, adaptive_relock=True)
+    drv.relock_relative_rule = "strict"
+    assert drv._relock_votes([tripled], drv._all_cells()) == []
+    assert drv._relock_votes([third], drv._all_cells()) == []
+    drv.relock_relative_index = 2
+    assert len(drv._relock_votes([tripled], drv._all_cells())) == 1
+    drv.relock_relative_index = 4
+    try:
+        drv._relock_votes([tripled], drv._all_cells())
+    except ValueError as e:
+        assert "relock_relative_index" in str(e)
+    else:
+        raise AssertionError("relock_relative_index=4 was accepted")
+
+
+def test_the_primarys_tripled_alias_does_not_relock_by_default():
+    """Default "evidence" rule: frames the primary explains, whose blind candidate is the primary with c
+    tripled, give the supercell no vote, so 5 such frames do not relock it."""
+    tripled = LYSO @ np.diag([1.0, 1.0, 3.0])
+    drv = _exact_known_index(_driver(LYSO, adaptive_relock=True))
+    rng = np.random.default_rng(8)
+    for i in range(5):
+        drv._q[i] = rng.integers(-5, 6, (40, 3)) @ np.linalg.inv(LYSO); drv._idx[i] = i
+    drv._fanout = lambda Q, k: [[(tripled, 1.0)] for _ in Q]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        drv._watchdog(list(range(5)))
+    assert drv.n_relock == 0, (drv.n_relock, drv._watch.leaders()[1:])
+    assert drv.n_relock_evidence_fits > 0
+
+
+def test_a_tripled_axis_sample_relocks_when_its_frames_back_it():
+    """Default "evidence" rule: frames of a genuine tripled-c sample (two thirds of the peaks at l not a
+    multiple of 3, which the primary cannot index) back the supercell, so it relocks."""
+    tripled = LYSO @ np.diag([1.0, 1.0, 3.0])
+    drv = _exact_known_index(_driver(LYSO, adaptive_relock=True))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _relock(drv, tripled, np.random.default_rng(8))
+    assert drv.n_relock == 1, (drv.n_relock, drv._watch.leaders()[1:])
+    assert sd.same_lattice(drv.extra[0]["Mc"], tripled)
+
+
+def test_a_wrong_index_three_subcell_primary_gains_the_true_cell():
+    """Default "evidence" rule: locked on the true cell with c divided by 3, frames of the true cell let the
+    true cell, its index-3 supercell, vote and relock."""
+    third = LYSO @ np.diag([1.0, 1.0, 1 / 3])
+    drv = _exact_known_index(_driver(third, adaptive_relock=True))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _relock(drv, LYSO, np.random.default_rng(9))
+    assert drv.n_relock == 1, (drv.n_relock, drv._watch.leaders()[1:])
+    assert sd.same_lattice(drv.extra[0]["Mc"], LYSO)
+
+
+def test_the_primarys_tripled_alias_does_not_vote_when_the_search_misses_the_primary():
+    """As the index-2 test above, with c tripled and the driver's real known-cell search (skipped without
+    one): the alias does not vote on frames of the primary the search missed, and frames of a genuine
+    tripled-c sample do. Before index-3 relatives were relatives, the alias voted on all 10 missed frames."""
+    drv = _driver(LYSO, adaptive_relock=True, min_inliers=10, min_inlier_frac=0.25)
+    if drv._known_index is None:
+        print("SKIP  no known-cell search (torch not available)")
+        return
+    cells, D3, rng = drv._all_cells(), np.diag([1.0, 1.0, 3.0]), np.random.default_rng(6)
+    al = n_miss = 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        while n_miss < 10:
+            q, Mo = _ewald_frame(LYSO, rng, 15, 15)
+            if not drv._fits(q, Mo):
+                continue
+            r = drv._known_index([q], LYSO, B=1)[0]
+            if r is not None and drv._fits(q, r):
+                continue
+            n_miss += 1; al += len(drv._relock_votes([Mo @ D3], cells, q=q))
+        gen = n_gen = 0
+        while n_gen < 5:
+            q, Mo = _ewald_frame(LYSO @ D3, rng, 30, 10)
+            r = drv._known_index([q], LYSO, B=1)[0]
+            if r is not None and drv._fits(q, r):
+                continue
+            n_gen += 1; gen += len(drv._relock_votes([Mo], cells, q=q))
+    assert al == 0, (al, n_miss)
+    assert gen == n_gen, (gen, n_gen)
+
+
 def test_a_sheared_extra_is_named_in_the_basis_it_is_moved_to():
     """name_point_group conjugated each op the reverse way, so the class it named held in M @ inv(T)
     while _extra_class moved the cell to M @ T (Glint-PR's review). Sheared hexagonal and tetragonal
@@ -569,7 +660,12 @@ TESTS = (test_a_relocked_cell_the_class_does_not_fit_is_merged_under_its_own_cla
          test_the_primarys_alias_does_not_vote_when_the_search_misses_the_primary,
          test_a_mis_set_evidence_threshold_raises,
          test_a_sheared_extra_is_named_in_the_basis_it_is_moved_to,
-         test_a_lattice_point_group_is_closed)
+         test_a_lattice_point_group_is_closed,
+         test_index_three_relatives_are_relatives_too,
+         test_the_primarys_tripled_alias_does_not_relock_by_default,
+         test_a_tripled_axis_sample_relocks_when_its_frames_back_it,
+         test_a_wrong_index_three_subcell_primary_gains_the_true_cell,
+         test_the_primarys_tripled_alias_does_not_vote_when_the_search_misses_the_primary)
 
 if __name__ == "__main__":
     ok = 0

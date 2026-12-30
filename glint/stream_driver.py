@@ -92,6 +92,8 @@ NULL_FLOOR_CXIDB17 = (0.0224, 5.32, 1.211)
 # super-cells on azimuth-scrambled copies of real frames, each cell fitted on its own (B=1, laue -1); the
 # per-bin 99th percentile fitted by least squares against sqrt(median n_peaks). Chance exceeds it on about
 # 1 % of pairs. Re-fit for another detector, peak finder or search depth, as for the floor above.
+# It was fitted on refined geometry: with a large geometry error a larger relative can fit more of the
+# displaced peaks than tau allows and relock. Refine the geometry first, or use "strict".
 RELOCK_EVIDENCE_TAU = (0.556, 0.51)
 RELOCK_RELATIVE_RULES = ("evidence", "strict", "lone")
 

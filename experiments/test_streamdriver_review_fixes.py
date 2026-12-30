@@ -60,6 +60,14 @@ def _rot(rng):
     return Q * np.sign(np.linalg.det(Q))
 
 
+def _exact_known_index(drv):
+    """The known-cell search as a fake that returns the cell itself: the synthetic frames are unrotated, so
+    the evidence rule's counts are exact, and the tests run the same with or without torch (CPU-only CI
+    has no known-cell search, where "evidence" falls back to "strict")."""
+    drv._known_index = lambda qs, M, B=32, **k: [np.asarray(M, float) for _ in qs]
+    return drv
+
+
 def _relock(drv, C, rng, n=3):
     for i in range(n):
         h = rng.integers(-5, 6, (40, 3))
@@ -179,7 +187,7 @@ def test_the_primarys_alias_does_not_relock_by_default():
     """Default "evidence" rule: frames the primary explains, whose blind candidate is the primary with c
     doubled, give the supercell no vote, so 5 such frames do not relock it."""
     doubled = LYSO @ np.diag([1.0, 1.0, 2.0])
-    drv = _driver(LYSO, adaptive_relock=True)
+    drv = _exact_known_index(_driver(LYSO, adaptive_relock=True))
     assert drv.relock_relative_rule == "evidence"
     rng = np.random.default_rng(8)
     for i in range(5):
@@ -196,7 +204,7 @@ def test_a_doubled_axis_sample_relocks_when_its_frames_back_it():
     """Default "evidence" rule: frames of a genuine doubled-c sample (half the peaks at odd l, which the
     primary cannot index) back the supercell, so it relocks at the vote's threshold."""
     doubled = LYSO @ np.diag([1.0, 1.0, 2.0])
-    drv = _driver(LYSO, adaptive_relock=True)
+    drv = _exact_known_index(_driver(LYSO, adaptive_relock=True))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         _relock(drv, doubled, np.random.default_rng(8))
@@ -208,7 +216,7 @@ def test_a_wrong_subcell_primary_gains_the_true_cell():
     """Default "evidence" rule: locked on the true cell with c halved, frames of the true cell (odd-l peaks
     the subcell cannot index) let the true cell, its index-2 supercell, vote and relock."""
     halved = LYSO @ np.diag([1.0, 1.0, 0.5])
-    drv = _driver(halved, adaptive_relock=True)
+    drv = _exact_known_index(_driver(halved, adaptive_relock=True))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         _relock(drv, LYSO, np.random.default_rng(9))

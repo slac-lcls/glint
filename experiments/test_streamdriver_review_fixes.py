@@ -60,6 +60,14 @@ def _rot(rng):
     return Q * np.sign(np.linalg.det(Q))
 
 
+def _exact_known_index(drv):
+    """The known-cell search as a fake that returns the cell itself: the synthetic frames are unrotated, so
+    the evidence rule's counts are exact, and the tests run the same with or without torch (CPU-only CI
+    has no known-cell search, where "evidence" falls back to "strict")."""
+    drv._known_index = lambda qs, M, B=32, **k: [np.asarray(M, float) for _ in qs]
+    return drv
+
+
 def _relock(drv, C, rng, n=3):
     for i in range(n):
         h = rng.integers(-5, 6, (40, 3))
@@ -159,17 +167,83 @@ def test_the_chunk_stamp_follows_the_header_holohedry_not_the_merge_class():
     assert (st.get("lattice_type"), st.get("centering")) == ("orthorhombic", "P"), st
 
 
-def test_a_doubled_axis_sample_can_relock():
-    """(e) An index-2 relative votes when no active cell appears among that frame's candidates: a genuine
-    new sample with a doubled axis used to be dropped from every vote and could never relock."""
+def test_a_doubled_axis_relative_does_not_relock_under_the_strict_rule():
+    """relock_relative_rule = "strict": an index-2 relative of the active cell never votes, even on frames
+    whose candidates do not include the active cell, so a supercell with 3+ votes does not relock."""
     doubled = LYSO @ np.diag([1.0, 1.0, 2.0])
     drv = _driver(LYSO, adaptive_relock=True)
+    drv.relock_relative_rule = "strict"
+    assert drv._relock_votes([doubled], drv._all_cells()) == []
+    assert drv._relock_votes([LYSO, doubled], drv._all_cells()) == []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _relock(drv, doubled, np.random.default_rng(8), n=5)
+    assert drv.n_relock == 0, (drv.n_relock, drv._watch.leaders()[1:])
+    halved = LYSO @ np.diag([0.5, 1.0, 1.0])                     # a sub-cell is a relative too
+    assert drv._relock_votes([halved], drv._all_cells()) == []
+
+
+def test_the_primarys_alias_does_not_relock_by_default():
+    """Default "evidence" rule: frames the primary explains, whose blind candidate is the primary with c
+    doubled, give the supercell no vote, so 5 such frames do not relock it."""
+    doubled = LYSO @ np.diag([1.0, 1.0, 2.0])
+    drv = _exact_known_index(_driver(LYSO, adaptive_relock=True))
+    assert drv.relock_relative_rule == "evidence"
+    rng = np.random.default_rng(8)
+    for i in range(5):
+        drv._q[i] = rng.integers(-5, 6, (40, 3)) @ np.linalg.inv(LYSO); drv._idx[i] = i
+    drv._fanout = lambda Q, k: [[(doubled, 1.0)] for _ in Q]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        drv._watchdog(list(range(5)))
+    assert drv.n_relock == 0, (drv.n_relock, drv._watch.leaders()[1:])
+    assert drv.n_relock_evidence_fits > 0
+
+
+def test_a_doubled_axis_sample_relocks_when_its_frames_back_it():
+    """Default "evidence" rule: frames of a genuine doubled-c sample (half the peaks at odd l, which the
+    primary cannot index) back the supercell, so it relocks at the vote's threshold."""
+    doubled = LYSO @ np.diag([1.0, 1.0, 2.0])
+    drv = _exact_known_index(_driver(LYSO, adaptive_relock=True))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _relock(drv, doubled, np.random.default_rng(8))
+    assert drv.n_relock == 1, (drv.n_relock, drv._watch.leaders()[1:])
+    assert sd.same_lattice(drv.extra[0]["Mc"], doubled)
+
+
+def test_a_wrong_subcell_primary_gains_the_true_cell():
+    """Default "evidence" rule: locked on the true cell with c halved, frames of the true cell (odd-l peaks
+    the subcell cannot index) let the true cell, its index-2 supercell, vote and relock."""
+    halved = LYSO @ np.diag([1.0, 1.0, 0.5])
+    drv = _exact_known_index(_driver(halved, adaptive_relock=True))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _relock(drv, LYSO, np.random.default_rng(9))
+    assert drv.n_relock == 1, (drv.n_relock, drv._watch.leaders()[1:])
+    assert sd.same_lattice(drv.extra[0]["Mc"], LYSO)
+
+
+def test_a_doubled_axis_sample_can_relock_with_the_lone_rule():
+    """(e) relock_relative_rule = "lone" restores #306's rule: an index-2 relative votes when no active
+    cell appears among that frame's candidates."""
+    doubled = LYSO @ np.diag([1.0, 1.0, 2.0])
+    drv = _driver(LYSO, adaptive_relock=True)
+    drv.relock_relative_rule = "lone"
     assert len(drv._relock_votes([doubled], drv._all_cells())) == 1
     assert len(drv._relock_votes([LYSO, doubled], drv._all_cells())) == 0   # the active cell's own alias
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         _relock(drv, doubled, np.random.default_rng(8))
     assert drv.n_relock == 1, (drv.n_relock, drv._watch.leaders()[1:])
+    assert sd.StreamDriver.relock_relative_rule == "evidence"      # the instance setting did not leak
+    drv.relock_relative_rule = "lenient"
+    try:
+        drv._relock_votes([doubled], drv._all_cells())
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an unknown relock_relative_rule was accepted")
 
 
 def test_an_extras_frames_land_in_settings_its_own_class_merges():
@@ -274,7 +348,9 @@ def test_a_centered_extra_in_a_primitive_basis_keeps_its_lattice_symmetry():
     its full 4/mmm group; no axis-aligned class represents either, and ede1403 gave both -1. They now
     merge under their lattice's group in their own basis."""
     mC = _cell(60, 90, 70, 90, 105, 90) @ np.array([[.5, .5, 0], [.5, -.5, 0], [0, 0, 1]])
-    tI = cell_to_Ar(79, 79, 38, 90, 90, 90) @ np.array([[1, 0, .5], [0, 1, .5], [0, 0, .5]])
+    # 60/60/100, not 79/79/38: a body-centred cell of the primary's own metric is its index-2 sub-cell,
+    # which the relock vote lets vote only when its frame's peaks back it; this test is about the extra's class
+    tI = cell_to_Ar(60, 60, 100, 90, 90, 90) @ np.array([[1, 0, .5], [0, 1, .5], [0, 0, .5]])
     for M, n in ((mC, 4), (tI, 16)):
         drv = _driver(LYSO, adaptive_relock=True)
         _relock(drv, M, np.random.default_rng(6))
@@ -300,11 +376,145 @@ def test_an_extras_class_is_chosen_in_its_own_setting():
 
 
 def test_a_relative_is_dropped_only_against_an_active_cell_on_the_frame():
-    """Cells A and B active; a frame showing A and B with c doubled (no B) keeps B2's vote (ede1403: 0)."""
+    """With the "lone" rule: cells A and B active; a frame showing A and B with c doubled (no B) keeps B2's
+    vote (ede1403: 0). Without the frame's peaks the default rule drops B2 on both frames."""
     drv = _driver(LYSO)
     A = np.diag([50., 60., 70.]); B = np.diag([45., 62., 90.]); B2 = np.diag([45., 62., 180.])
+    assert len(drv._relock_votes([A, B2], [A, B])) == 0
+    assert len(drv._relock_votes([B, B2], [A, B])) == 0
+    assert len(sd.StreamDriver._relock_votes(None, [A, B2], [A, B])) == 0   # unbound call: the default
+    drv.relock_relative_rule = "lone"
     assert len(drv._relock_votes([A, B2], [A, B])) == 1
     assert len(drv._relock_votes([B, B2], [A, B])) == 0          # the alias case is still dropped
+
+
+def test_the_evidence_rule_keeps_a_relative_only_when_the_frame_backs_it():
+    """The "evidence" rule: a doubled-c supercell votes on a frame where half the peaks have odd l (it
+    explains clearly more than the active cell) and not on a frame whose peaks the active cell explains as
+    well; a subcell of a wrong supercell primary votes when it explains the same peaks. The known-cell search
+    is a fake that returns the cell itself, so the counts are exact."""
+    drv = _driver(LYSO)
+    drv._known_index = lambda qs, M, B=32, **k: [np.asarray(M, float) for _ in qs]
+    drv.relock_evidence_tau = (2.0, 0.5)
+    rng = np.random.default_rng(0)
+    B = np.diag([45., 62., 90.]); B2 = np.diag([45., 62., 180.])
+    def frame(M, odd):
+        h = rng.integers(-6, 7, (30, 3)); h[:, 2] = 2 * rng.integers(-4, 5, 30) + (np.arange(30) < odd)
+        return h @ np.linalg.inv(M)
+    q_odd, q_even = frame(B2, 15), frame(B2, 0)
+    assert len(drv._relock_votes([B2], [B], q=q_odd)) == 1      # 30 vs 15 inliers: the supercell is backed
+    assert len(drv._relock_votes([B2], [B], q=q_even)) == 0     # 30 vs 30: the active cell explains it
+    assert len(drv._relock_votes([B], [B2], q=q_even)) == 1     # subcell of a wrong supercell primary
+    assert len(drv._relock_votes([B], [B2], q=q_odd)) == 0      # the supercell's extra peaks are real
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert len(drv._relock_votes([B2], [B])) == 0           # no peaks: falls back to strict
+    assert drv.n_relock_evidence_fits == 8                     # one fit per candidate and per active cell
+    assert sd.StreamDriver.relock_evidence_tau == sd.RELOCK_EVIDENCE_TAU
+
+
+def test_the_evidence_rules_fallback_and_failures_are_reported():
+    """When "evidence" cannot run (no known-cell search, or no peaks) the relative is dropped as under
+    "strict", with one warning per driver and a count per frame; a known-cell search that raises is
+    counted, warned and read as not backed. stats() reports the fits, the kept relatives, the fallbacks
+    and the errors."""
+    B = np.diag([45., 62., 90.]); B2 = np.diag([45., 62., 180.])
+    q = np.random.default_rng(0).integers(-6, 7, (30, 3)) @ np.linalg.inv(B2)
+    drv = _driver(LYSO, adaptive_relock=True)
+    drv._known_index = None
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        assert drv._relock_votes([B2], [B], q=q) == []
+        assert drv._relock_votes([B2], [B], q=q) == []
+        assert len(drv._relock_votes([np.diag([40., 50., 60.])], [B], q=q)) == 1   # no relative: no fallback
+    msgs = [str(x.message) for x in w if "cannot run" in str(x.message)]
+    assert len(msgs) == 1 and "known-cell search" in msgs[0], msgs
+    assert drv.n_relock_evidence_fallback == 2
+    drv.relock_relative_rule = "strict"                          # chosen, not a fallback
+    assert drv._relock_votes([B2], [B], q=q) == [] and drv.n_relock_evidence_fallback == 2
+
+    drv = _driver(LYSO, adaptive_relock=True)
+    def boom(qs, M, B=32, **k):
+        raise RuntimeError("dead indexer")
+    drv._known_index = boom
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        kept = drv._relock_votes([B2, np.diag([40., 50., 60.])], [B], q=q)
+    assert len(kept) == 1 and np.allclose(kept[0], np.diag([40., 50., 60.]))
+    assert drv.n_relock_evidence_errors == 1
+    assert any("dead indexer" in str(x.message) for x in w)
+
+    drv._known_index = lambda qs, M, B=32, **k: [np.asarray(M, float) for _ in qs]
+    drv.relock_evidence_tau = (2.0, 0.5)
+    h = np.random.default_rng(1).integers(-6, 7, (30, 3)); h[:, 2] = 2 * h[:, 2] + (np.arange(30) < 15)
+    assert len(drv._relock_votes([B2], [B], q=h @ np.linalg.inv(B2))) == 1
+    s = drv.stats()
+    assert s["relock_relative_rule"] == "evidence"
+    assert (s["n_relock_evidence_fits"], s["n_relock_evidence_kept"]) == (3, 1), s   # the raising fit counts
+    assert (s["n_relock_evidence_fallback"], s["n_relock_evidence_errors"]) == (0, 1), s
+
+
+def _ewald_frame(M, rng, n, junk, dmin=2.5, lam=1.3, sig=2e-4):
+    """n reflections of cell M nearest the Ewald sphere in a random orientation, plus `junk` lattice-free
+    peaks on the sphere; returns (q, oriented cell)."""
+    K = 1.0 / lam; Mo = _rot(rng) @ M
+    hm = np.ceil(np.linalg.norm(M, axis=0) / dmin).astype(int)
+    g = np.stack(np.meshgrid(*[np.arange(-m, m + 1) for m in hm], indexing="ij"), -1).reshape(-1, 3)
+    q = g[np.any(g != 0, 1)] @ np.linalg.inv(Mo); q = q[np.linalg.norm(q, axis=1) < 1 / dmin]
+    q = q[np.argsort(np.abs(np.linalg.norm(q + [0, 0, K], axis=1) - K))[:n]] + rng.normal(scale=sig, size=(n, 3))
+    th = np.arccos(1 - rng.uniform(0, 1 - np.cos(2 * np.arcsin(lam / (2 * dmin))), junk))
+    ph = rng.uniform(0, 2 * np.pi, junk)
+    s1 = K * np.c_[np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)] - [0, 0, K]
+    return np.r_[q, s1], Mo
+
+
+def test_the_primarys_alias_does_not_vote_when_the_search_misses_the_primary():
+    """With the driver's real known-cell search (skipped without one): a frame reaches the relock vote
+    because the search missed the active cell, and asked again it misses it again, while the active cell
+    with c doubled, in the frame's orientation, explains every lattice peak. Counting the active cell in
+    the alias's orientation keeps the alias from voting; frames of a genuine doubled-c sample still vote."""
+    drv = _driver(LYSO, adaptive_relock=True, min_inliers=10, min_inlier_frac=0.25)
+    if drv._known_index is None:
+        print("SKIP  no known-cell search (torch not available)")
+        return
+    cells, D2, rng = drv._all_cells(), np.diag([1.0, 1.0, 2.0]), np.random.default_rng(6)
+    al = n_miss = 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        while n_miss < 10:
+            q, Mo = _ewald_frame(LYSO, rng, 15, 15)
+            if not drv._fits(q, Mo):
+                continue
+            r = drv._known_index([q], LYSO, B=1)[0]
+            if r is not None and drv._fits(q, r):
+                continue
+            n_miss += 1; al += len(drv._relock_votes([Mo @ D2], cells, q=q))
+        gen = n_gen = 0
+        while n_gen < 5:
+            q, Mo = _ewald_frame(LYSO @ D2, rng, 30, 10)
+            r = drv._known_index([q], LYSO, B=1)[0]
+            if r is not None and drv._fits(q, r):
+                continue
+            n_gen += 1; gen += len(drv._relock_votes([Mo], cells, q=q))
+    assert al == 0, (al, n_miss)                                 # 81e3571: 3 of these 10 voted
+    assert gen == n_gen, (gen, n_gen)
+
+
+def test_a_mis_set_evidence_threshold_raises():
+    """relock_evidence_tau must be (c0, c1): a single number raised inside the fit guard on every frame and
+    read as a failed fit, so the rule acted as "strict"; it is now refused before any fit."""
+    drv = _exact_known_index(_driver(LYSO))
+    B = np.diag([45., 62., 90.]); B2 = np.diag([45., 62., 180.])
+    q = np.random.default_rng(0).integers(-6, 7, (30, 3)) @ np.linalg.inv(B2)
+    for bad in (3.0, (1.0,), (1.0, np.nan)):
+        drv.relock_evidence_tau = bad
+        try:
+            drv._relock_votes([B2], [B], q=q)
+        except ValueError as e:
+            assert "relock_evidence_tau" in str(e)
+        else:
+            raise AssertionError(f"relock_evidence_tau={bad!r} was accepted")
+    assert getattr(drv, "n_relock_evidence_errors", 0) == 0
 
 
 def test_a_sheared_extra_is_named_in_the_basis_it_is_moved_to():
@@ -337,12 +547,17 @@ def test_a_lattice_point_group_is_closed():
 
 
 TESTS = (test_a_relocked_cell_the_class_does_not_fit_is_merged_under_its_own_class,
+         test_the_evidence_rule_keeps_a_relative_only_when_the_frame_backs_it,
          test_a_relocked_cell_the_class_fits_still_inherits_it,
          test_unrescued_primary_misses_do_not_block_a_new_cells_relock,
          test_relock_votes_drop_active_cells_and_their_index_two_relatives,
          test_an_anisotropic_extra_does_not_inherit_a_class_it_does_not_fit,
          test_the_chunk_stamp_follows_the_header_holohedry_not_the_merge_class,
-         test_a_doubled_axis_sample_can_relock,
+         test_a_doubled_axis_relative_does_not_relock_under_the_strict_rule,
+         test_the_primarys_alias_does_not_relock_by_default,
+         test_a_doubled_axis_sample_relocks_when_its_frames_back_it,
+         test_a_wrong_subcell_primary_gains_the_true_cell,
+         test_a_doubled_axis_sample_can_relock_with_the_lone_rule,
          test_an_extras_frames_land_in_settings_its_own_class_merges,
          test_an_extras_own_low_class_reaches_the_known_cell_engine,
          test_a_primitive_rhombohedral_extra_merges_under_its_class,
@@ -350,6 +565,9 @@ TESTS = (test_a_relocked_cell_the_class_does_not_fit_is_merged_under_its_own_cla
          test_a_centered_extra_in_a_primitive_basis_keeps_its_lattice_symmetry,
          test_an_extras_class_is_chosen_in_its_own_setting,
          test_a_relative_is_dropped_only_against_an_active_cell_on_the_frame,
+         test_the_evidence_rules_fallback_and_failures_are_reported,
+         test_the_primarys_alias_does_not_vote_when_the_search_misses_the_primary,
+         test_a_mis_set_evidence_threshold_raises,
          test_a_sheared_extra_is_named_in_the_basis_it_is_moved_to,
          test_a_lattice_point_group_is_closed)
 

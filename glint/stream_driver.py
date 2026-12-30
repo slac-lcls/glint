@@ -86,6 +86,17 @@ if HKL_TOL != _SPURIOUS_HKL_TOL:
 # another detector, peak finder, cell family or search depth.
 NULL_FLOOR_CXIDB17 = (0.0224, 5.32, 1.211)
 
+# The relock vote's evidence threshold for an index-2 pair (StreamDriver.relock_evidence_tau): tau(n) = c0 +
+# c1*sqrt(n) on Delta = n_inl(larger cell) - n_inl(smaller cell), both fitted on one frame by the driver's
+# known-cell search. The 99th percentile of Delta between a true cell and each of its index-2 sub- and
+# super-cells on azimuth-scrambled copies of real frames, each cell fitted on its own (B=1, laue -1); the
+# per-bin 99th percentile fitted by least squares against sqrt(median n_peaks). Chance exceeds it on about
+# 1 % of pairs. Re-fit for another detector, peak finder or search depth, as for the floor above.
+# It was fitted on refined geometry: with a large geometry error a larger relative can fit more of the
+# displaced peaks than tau allows and relock. Refine the geometry first, or use "strict".
+RELOCK_EVIDENCE_TAU = (0.556, 0.51)
+RELOCK_RELATIVE_RULES = ("evidence", "strict", "lone")
+
 try:
     import glint.replica_gpu_batch as rgb                     # the q-only batch indexer (needs torch)
 except Exception:                                            # pragma: no cover - CPU-only unit env (no torch)
@@ -3222,30 +3233,150 @@ class StreamDriver:
             sym.update(lattice_type="triclinic", centering="P")
         return ops, laue, sym, Mb
 
-    def _relock_votes(self, cands, cells):
-        """The candidates a missed frame may vote for in the relock histogram: never an active cell, and
-        not an index-2 sub- or super-cell of one when that frame's candidates also include the active
-        cell itself. A vote for an active cell can never relock (the verdict is discarded when it is
-        one), but it used to stay in the histogram until the next relock, so a long run's unrescued
-        primary misses built a lead a new sample's cell had to out-vote first -- with primary misses
-        arriving faster than the new cell's frames, never. An index-2 relative riding on a frame the
-        active cell also explains is the active cell's own alias (a doubled axis indexes the same
-        peaks) and would lead the histogram on those frames alone; a relative on a frame where no
-        active cell appears is evidence for a genuine doubled-axis sample, and votes."""
+    # How an index-2 sub- or super-cell R of an active cell A votes in the relock histogram (class attributes,
+    # not constructor options). R is A's alias when it rides on a frame A explains (a doubled axis indexes
+    # the same peaks), and sparse frames can hold near-relatives built from the sample's own spacings that
+    # fit neither cell above chance; both would lead the vote toward a cell no frame supports. But R is also
+    # the true cell when A is a wrong lock, so dropping every relative leaves a wrong primary without a way
+    # out. The rules:
+    #   "evidence" (default): R votes when this frame's own peaks back it. R must fit the frame above the
+    #       live gate's floors (min_inliers, min_inlier_frac, and null_floor, else NULL_FLOOR_CXIDB17), and
+    #       the pair is settled by Delta = n_inl(larger) - n_inl(smaller), both fitted here: the larger cell
+    #       is taken only when Delta > tau(n_peaks) (relock_evidence_tau). A supercell R votes when it
+    #       explains clearly more peaks than A; a subcell R votes when it explains nearly all of A's. A is
+    #       counted both by its own fit and in R's orientation (R's index-2 derivatives that are A's
+    #       lattice), because the frame reached the vote by a missed fit of A and a second fit misses it
+    #       again. Costs one known-cell fit (B=1) per relative and per related active cell on frames that
+    #       hold a relative, plus inlier counts on up to 28 index-2 derivatives of R as given and as fitted (no search).
+    #       NULL_FLOOR_CXIDB17 was fitted on one detector and peak finder; set null_floor for another.
+    #       Without the frame's peaks or a known-cell search it falls back to "strict", warned once and
+    #       counted per frame (stats()["n_relock_evidence_fallback"]); a fit that raises is counted
+    #       (n_relock_evidence_errors) and its relative dropped as under "strict".
+    #   "strict": no relative ever votes.
+    #   "lone": a relative votes when no active cell appears among that frame's candidates.
+    relock_relative_rule = "evidence"
+    relock_evidence_tau = RELOCK_EVIDENCE_TAU
+
+    def _relock_votes(self, cands, cells, q=None):
+        """The candidates a missed frame may vote for in the relock histogram: never an active cell, and an
+        index-2 sub- or super-cell of one only when the frame's own peaks back it. A vote for an active cell can never relock (the verdict
+        is discarded when it is one), but it used to stay in the histogram until the next relock, so a long
+        run's unrescued primary misses built a lead a new sample's cell had to out-vote first -- with
+        primary misses arriving faster than the new cell's frames, never. An index-2 relative is the active
+        cell's alias when it rides on a frame the active cell also explains (a doubled axis indexes the same
+        peaks), and on sparse frames the blind search builds near-relatives from the sample's own spacings
+        without fitting either cell; both would lead the histogram toward a cell no frame supports.
+        Which relatives may vote is relock_relative_rule (see there); q is the frame's peaks, which the
+        default "evidence" rule fits."""
         from glint.alias_fold import _is_relative
         cands = [np.asarray(c, float) for c in cands]
-        # only the active cells that appear on THIS frame: with A and B active, a frame showing A and a
-        # doubled B (no B) is not B's alias, and its relative votes (Copilot on glint#306)
-        here = [Mk for Mk in cells if any(same_lattice(c, Mk) for c in cands)]
+        rule = "strict" if self is None else getattr(self, "relock_relative_rule", "evidence")
+        if rule not in RELOCK_RELATIVE_RULES:
+            raise ValueError(f"relock_relative_rule {rule!r}: expected one of {RELOCK_RELATIVE_RULES}")
+        tau = getattr(self, "relock_evidence_tau", None) if rule == "evidence" else None
+        if tau is not None and (np.ndim(tau) != 1 or len(tau) != 2 or not np.all(np.isfinite(tau))):
+            # checked here, outside the fit guard, so a mis-set threshold raises once instead of reading as a
+            # failed fit on every frame and silently turning the rule into "strict"
+            raise ValueError(f"relock_evidence_tau {tau!r}: expected (c0, c1), tau(n) = c0 + c1*sqrt(n)")
+        if rule == "lone":
+            # only the active cells that appear on THIS frame: with A and B active, a frame showing A and a
+            # doubled B (no B) is not B's alias, and its relative votes (Copilot on glint#306)
+            near = [Mk for Mk in cells if any(same_lattice(c, Mk) for c in cands)]
+        else:
+            near = list(cells)
+        evid = (rule == "evidence" and q is not None and len(q) > 0
+                and getattr(self, "relock_evidence_tau", None) is not None
+                and getattr(self, "_known_index", None) is not None)
+        nA = {}
         out = []
+        fell_back = False
         for c in cands:
             if any(same_lattice(c, Mk) for Mk in cells):
                 continue
             dc = abs(np.linalg.det(c))
-            if any(_is_relative(Mk, abs(np.linalg.det(Mk)), c, dc, 2, 0.10) for Mk in here):
-                continue
+            rel = [k for k, Mk in enumerate(near) if _is_relative(Mk, abs(np.linalg.det(Mk)), c, dc, 2, 0.10)]
+            if rel:
+                if not evid:
+                    fell_back = fell_back or rule == "evidence"
+                    continue
+                if not self._relative_backed_guarded(q, c, dc, [near[k] for k in rel], nA, rel):
+                    continue
             out.append(c)
+        if fell_back:
+            self._evidence_fallback(q)
         return out
+
+    def _evidence_fallback(self, q):
+        """A frame whose relative the "evidence" rule could not test, so "strict" dropped it: counted in
+        stats()['n_relock_evidence_fallback'] and warned once per driver, naming what was missing."""
+        self.n_relock_evidence_fallback = getattr(self, "n_relock_evidence_fallback", 0) + 1
+        if getattr(self, "_evidence_fallback_warned", False):
+            return
+        self._evidence_fallback_warned = True
+        if getattr(self, "_known_index", None) is None:
+            why = "there is no known-cell search (torch is not available)"
+        elif getattr(self, "relock_evidence_tau", None) is None:
+            why = "relock_evidence_tau is None"
+        else:
+            why = "the frame's peaks were not passed"
+        warnings.warn(f'relock_relative_rule "evidence" cannot run because {why}: index-2 relatives are '
+                      f'dropped as under "strict" (counted in stats()["n_relock_evidence_fallback"])',
+                      RuntimeWarning, stacklevel=3)
+
+    def _relative_backed_guarded(self, q, c, dc, rel_cells, nA, keys):
+        """_relative_backed, with a raising known-cell search counted (n_relock_evidence_errors), warned,
+        and read as "not backed", so the relative is dropped as under "strict" and the flush batch survives,
+        as the blind fan-out is guarded."""
+        try:
+            return self._relative_backed(q, c, dc, rel_cells, nA, keys)
+        except Exception as exc:
+            self.n_relock_evidence_errors = getattr(self, "n_relock_evidence_errors", 0) + 1
+            warnings.warn(f"relock evidence fit raised ({self.n_relock_evidence_errors} so far): {exc!r} -- "
+                          f'the relative is dropped as under "strict" (see stats()["n_relock_evidence_errors"])',
+                          RuntimeWarning, stacklevel=3)
+            return False
+
+    def _evidence_fit(self, q, M):
+        """(inliers, fitted cell) of frame q in cell M after this driver's own known-cell search (B=1), the
+        cell None when the search finds nothing; counted in n_relock_evidence_fits."""
+        self.n_relock_evidence_fits = getattr(self, "n_relock_evidence_fits", 0) + 1
+        Mo = self._known_index([q], M, B=1)[0]
+        return (0, None) if Mo is None else (self._inliers(q, Mo), Mo)
+
+    def _evidence_n(self, q, M):
+        """Inliers of frame q in cell M after this driver's own known-cell search (B=1); counted."""
+        return self._evidence_fit(q, M)[0]
+
+    def _relative_backed(self, q, c, dc, rel_cells, nA, keys):
+        """The evidence rule for relative c of the active cells rel_cells on frame q: see
+        relock_relative_rule. nA caches the active cells' search counts on this frame (key = index in near).
+
+        Each active cell A is also counted in the relative's own orientation: the index-2 derivatives of c
+        (as given and as fitted) that are A's lattice. A frame reaches the vote because the search missed
+        A, and asked again it misses A again, while the alias of A fitted in its own orientation explains
+        every peak A does; without this count the alias wins Delta on exactly the frames that vote. The
+        count only ever raises A's, so it makes the larger cell harder to take and the smaller one harder
+        to keep: it never makes a relative vote that would not have voted."""
+        from glint.alias_gate import derivative_lattices
+        q = np.asarray(q, float); npk = len(q)
+        nR, Ro = self._evidence_fit(q, c)
+        nf = getattr(self, "null_floor", None) or NULL_FLOOR_CXIDB17
+        if nR < self.min_inliers or (self.min_inlier_frac and nR < self.min_inlier_frac * npk) \
+                or nR < nf[0] * npk + nf[1] + nf[2] * np.sqrt(npk):
+            return False
+        c0, c1 = self.relock_evidence_tau
+        tau = c0 + c1 * np.sqrt(npk)
+        ders = [D for R in ((c,) if Ro is None else (c, Ro)) for D in derivative_lattices(R, 2)[1:]]
+        for k, Mk in zip(keys, rel_cells):
+            if k not in nA:
+                nA[k] = self._evidence_n(q, Mk)
+            nAk = max([nA[k]] + [self._inliers(q, D) for D in ders if same_lattice(D, Mk)])
+            sup = dc > abs(np.linalg.det(Mk))           # c is the larger cell of the pair
+            delta = (nR - nAk) if sup else (nAk - nR)
+            if (delta > tau) != sup:                    # the larger cell wins only when delta > tau
+                return False
+        self.n_relock_evidence_kept = getattr(self, "n_relock_evidence_kept", 0) + 1
+        return True
 
     def _rescue_matrix(self, q, M, Mk, grid, k=0):
         """A blind candidate as a registration of active cell Mk: (matrix, reference_setting), or
@@ -3502,7 +3633,7 @@ class StreamDriver:
             # rebinding it here made every later frame check itself against the previous frame's blind
             # candidates instead -- a self-match that "rescued" the frame into cell 0's accumulator and
             # kept it out of watch_ev, starving the gate below of the frames its min_frames needs.
-            vote_cells = self._relock_votes([c for c, _ in nb if c is not None], cells)
+            vote_cells = self._relock_votes([c for c, _ in nb if c is not None], cells, q=q)
             self._watch.add_frame(vote_cells)
             if q is not None:
                 watch_ev.append((q, vote_cells))        # per-frame evidence for the gate below
@@ -3814,6 +3945,13 @@ class StreamDriver:
             s["n_cells"] = 1 + len(self.extra); s["n_relock"] = self.n_relock
             s["n_rescued"] = self.n_rescued                      # buffered pre-lock misses recovered on relock
             s["n_watchdog_rescued"] = self.n_watchdog_rescued    # same-cell misses the watchdog rescued individually
+            # the relock vote's index-2 relatives (relock_relative_rule): known-cell fits run, relatives they
+            # backed, frames where "evidence" could not run and fell back to "strict", and fits that raised
+            s["relock_relative_rule"] = getattr(self, "relock_relative_rule", "evidence")
+            s["n_relock_evidence_fits"] = getattr(self, "n_relock_evidence_fits", 0)
+            s["n_relock_evidence_kept"] = getattr(self, "n_relock_evidence_kept", 0)
+            s["n_relock_evidence_fallback"] = getattr(self, "n_relock_evidence_fallback", 0)
+            s["n_relock_evidence_errors"] = getattr(self, "n_relock_evidence_errors", 0)
             if self._lock_probe:
                 s["lock_z"] = self.lock_z                        # signal-strength z of the most recent relock
             s["extra_cells"] = [dict(axes=list(np.linalg.norm(e["Mc"], axis=0).round(1)), laue=e.get("laue", self.laue),
